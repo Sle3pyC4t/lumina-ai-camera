@@ -49,11 +49,11 @@ public enum SpeechRecognizerError: Error, LocalizedError, Sendable {
         case .unauthorized:
             return "未获得麦克风或语音识别权限，请在“设置”中开启。"
         case .recognizerUnavailable(let localeID):
-            return "当前语言 (\(localeID)) 的语音识别服务暂不可用。"
+            return "当前语言 (\(localeID)) 的语音识别暂不可用。"
         case .invalidAudioInputFormat:
-            return "无法初始化麦克风音频采集格式。"
+            return "麦克风暂时不可用，请重试。"
         case .audioEngineStartFailed(let reason):
-            return "语音采集引擎启动失败：\(reason)"
+            return "无法开启语音输入：\(reason)"
         }
     }
 }
@@ -62,14 +62,15 @@ public enum SpeechRecognizerError: Error, LocalizedError, Sendable {
 
 /// Production push-to-talk on-device speech recognizer built on `SFSpeechRecognizer` + `AVAudioEngine`.
 ///
-/// Key production guarantees:
+/// Key production guarantees (including P0-6 & P1-10 crash/race fixes):
 /// - Enables `requiresOnDeviceRecognition = true` automatically whenever the locale supports on-device
-///   Apple Neural Engine speech models (sub-100ms latency, works offline, zero cloud audio leakage).
-/// - Uses `.playAndRecord` + `.mixWithOthers` audio session coordination (paired with
-///   `AVCaptureSession.automaticallyConfiguresApplicationAudioSession = false` in `CameraEngine`)
-///   so pressing the voice button NEVER interrupts the 60fps camera video preview!
-/// - Supports seamless Chinese (`zh-CN`) and English (`en-US`) switching with photography domain
-///   contextual hints.
+///   Apple Neural Engine speech models.
+/// - Calls `audioEngine.reset()` after activating `AVAudioSession`, removes any stale tap before
+///   installing a new tap with `format: nil` (native bus hardware format), and listens for
+///   `AVAudioEngineConfigurationChange` + `AVAudioSession.routeChangeNotification` so Bluetooth /
+///   AirPods HFP sample-rate switches never crash CoreAudio.
+/// - Uses a monotonic `listenGeneration` counter so releasing push-to-talk during an async system
+///   permission prompt aborts startup cleanly and never leaves the microphone stuck recording.
 @MainActor
 public final class SpeechCommandRecognizer: ObservableObject {
 
@@ -91,23 +92,32 @@ public final class SpeechCommandRecognizer: ObservableObject {
     private var recognitionTask: SFSpeechRecognitionTask?
     private var isTapInstalled = false
     private var activeSessionToken = UUID()
+    private var listenGeneration: UInt64 = 0
+    private nonisolated(unsafe) var audioObserverTokens: [NSObjectProtocol] = []
 
     /// Photography domain hints boosting on-device recognition accuracy for camera/darkroom commands.
     private static let photographyContextualStrings: [String] = [
         "光圈", "快门", "色温", "曝光", "高光", "暗部", "阴影", "胶片", "富士", "柯达",
         "暖金", "青橙", "复古", "日落", "逆光", "人像", "虚化", "景深", "拉近", "拉远",
-        "构图", "裁剪", "拉直", "黑白", "颗粒", "光晕", "ProRAW", "Classic Chrome",
+        "构图", "裁剪", "拉直", "黑白", "颗粒", "光晕", "ProRAW", "亮一点", "暖一点",
         "aperture", "shutter", "exposure", "highlights", "shadows", "golden hour",
         "bokeh", "film grain", "halation", "cinematic", "warmer", "cooler", "zoom in"
     ]
 
-    // MARK: - Initialization
+    // MARK: - Initialization & Teardown
 
     public init(locale: SpeechLocaleOption = .systemDefault) {
         self.selectedLocale = locale
         self.speechRecognizer = SFSpeechRecognizer(locale: locale.locale)
         self.isUsingOnDeviceRecognition = speechRecognizer?.supportsOnDeviceRecognition ?? false
         refreshAuthorizationStatus()
+        registerAudioRouteObservers()
+    }
+
+    deinit {
+        for token in audioObserverTokens {
+            NotificationCenter.default.removeObserver(token)
+        }
     }
 
     // MARK: - Locale & Permissions
@@ -181,13 +191,19 @@ public final class SpeechCommandRecognizer: ObservableObject {
     /// Begins live microphone capture and real-time partial transcription without interrupting camera video.
     public func startListening() async throws {
         errorMessage = nil
+        listenGeneration &+= 1
+        let myGeneration = listenGeneration
 
         if authorizationStatus != .authorized {
             let granted = await requestPermissions()
+            // Abort immediately if the user released push-to-talk or cancelled while permission alert was open.
+            guard myGeneration == listenGeneration, !Task.isCancelled else { return }
             guard granted else {
                 throw SpeechRecognizerError.unauthorized
             }
         }
+
+        guard myGeneration == listenGeneration, !Task.isCancelled else { return }
 
         // Clean up any stale prior recognition session.
         teardownAudioAndTask(deactivateSession: false)
@@ -215,6 +231,10 @@ public final class SpeechCommandRecognizer: ObservableObject {
             throw wrapped
         }
 
+        // Reset AVAudioEngine graph AFTER session activation so Bluetooth / route sample rates stay in sync.
+        audioEngine.stop()
+        audioEngine.reset()
+
         let request = SFSpeechAudioBufferRecognitionRequest()
         request.shouldReportPartialResults = true
         request.contextualStrings = Self.photographyContextualStrings
@@ -229,8 +249,14 @@ public final class SpeechCommandRecognizer: ObservableObject {
         }
 
         let inputNode = audioEngine.inputNode
-        let recordingFormat = inputNode.outputFormat(forBus: 0)
-        guard recordingFormat.sampleRate > 0, recordingFormat.channelCount > 0 else {
+        let hwInputFormat = inputNode.inputFormat(forBus: 0)
+        let busOutputFormat = inputNode.outputFormat(forBus: 0)
+        let activeFormat = (hwInputFormat.sampleRate > 0 && hwInputFormat.channelCount > 0)
+            ? hwInputFormat
+            : busOutputFormat
+
+        guard activeFormat.sampleRate > 0, activeFormat.channelCount > 0 else {
+            try? audioSession.setActive(false, options: .notifyOthersOnDeactivation)
             let err = SpeechRecognizerError.invalidAudioInputFormat
             errorMessage = err.localizedDescription
             throw err
@@ -242,9 +268,9 @@ public final class SpeechCommandRecognizer: ObservableObject {
         transcript = ""
         audioLevel = 0.0
 
-        // Install non-isolated audio tap forwarding PCM buffers directly to SFSpeechRecognizer
-        // and computing normalized RMS microphone level for VoiceCommandBar visualization.
-        inputNode.installTap(onBus: 0, bufferSize: 1024, format: recordingFormat) { [weak self] buffer, _ in
+        // Defensively clear any residual tap before installing with `format: nil` (native hardware bus format).
+        inputNode.removeTap(onBus: 0)
+        inputNode.installTap(onBus: 0, bufferSize: 1024, format: nil) { [weak self] buffer, _ in
             request.append(buffer)
             let rms = Self.computeNormalizedAudioLevel(from: buffer)
             Task { @MainActor [weak self] in
@@ -264,6 +290,12 @@ public final class SpeechCommandRecognizer: ObservableObject {
             throw wrapped
         }
 
+        // Final race guard in case stop/cancel arrived right as audioEngine started.
+        guard myGeneration == listenGeneration, !Task.isCancelled else {
+            teardownAudioAndTask(deactivateSession: true)
+            return
+        }
+
         isListening = true
 
         recognitionTask = recognizer.recognitionTask(with: request) { [weak self] result, error in
@@ -278,7 +310,6 @@ public final class SpeechCommandRecognizer: ObservableObject {
                 }
 
                 if let error = error {
-                    // Ignore expected cancellation errors when user stops push-to-talk cleanly.
                     let nsError = error as NSError
                     let isCancellation = nsError.domain == "kAFAssistantErrorDomain" && (nsError.code == 216 || nsError.code == 209)
                     if !isCancellation && self.transcript.isEmpty {
@@ -290,17 +321,18 @@ public final class SpeechCommandRecognizer: ObservableObject {
         }
     }
 
-    /// Stops microphone capture, allows the on-device model a brief final flush, and returns
-    /// the trimmed final transcript ready for DeepSeek Director / Darkroom submission.
+    /// Stops microphone capture, invalidates any pending startup, allows the on-device model a brief
+    /// final flush, and returns the trimmed final transcript.
     public func stopListening() async -> String {
+        listenGeneration &+= 1
         guard isListening else {
+            teardownAudioAndTask(deactivateSession: false)
             return transcript.trimmingCharacters(in: .whitespacesAndNewlines)
         }
 
         stopAudioInputOnly()
         recognitionRequest?.endAudio()
 
-        // Allow on-device recognizer up to 180ms to finalize trailing syllables after button release.
         let tokenAtStop = activeSessionToken
         try? await Task.sleep(nanoseconds: 180_000_000)
 
@@ -311,13 +343,49 @@ public final class SpeechCommandRecognizer: ObservableObject {
         return transcript.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    /// Immediately cancels listening and discards active recognition state.
+    /// Immediately cancels listening (including any in-flight permission startup) and discards active state.
     public func cancelListening() {
+        listenGeneration &+= 1
         activeSessionToken = UUID()
         teardownAudioAndTask(deactivateSession: true)
         isListening = false
         audioLevel = 0.0
         transcript = ""
+    }
+
+    // MARK: - Audio Route / Engine Configuration Observers
+
+    private func registerAudioRouteObservers() {
+        let center = NotificationCenter.default
+
+        let configToken = center.addObserver(
+            forName: NSNotification.Name.AVAudioEngineConfigurationChange,
+            object: audioEngine,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self = self, self.isListening else { return }
+                self.finishSessionCleanup()
+            }
+        }
+
+        let routeToken = center.addObserver(
+            forName: AVAudioSession.routeChangeNotification,
+            object: AVAudioSession.sharedInstance(),
+            queue: .main
+        ) { [weak self] notification in
+            let reasonRaw = notification.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt
+            let reason = reasonRaw.flatMap { AVAudioSession.RouteChangeReason(rawValue: $0) }
+            guard reason == .oldDeviceUnavailable || reason == .newDeviceAvailable || reason == .categoryChange else {
+                return
+            }
+            Task { @MainActor [weak self] in
+                guard let self = self, self.isListening else { return }
+                self.finishSessionCleanup()
+            }
+        }
+
+        audioObserverTokens = [configToken, routeToken]
     }
 
     // MARK: - Private Audio Teardown & RMS Helper
@@ -368,7 +436,6 @@ public final class SpeechCommandRecognizer: ObservableObject {
             idx += 1
         }
         let rms = sqrt(sumSquares / Float(frameLength))
-        // Convert linear RMS to perceptual dBFS scale mapped into [0, 1].
         let decibels = 20.0 * log10(max(rms, 1e-5))
         let normalized = (decibels + 50.0) / 45.0
         return min(max(normalized, 0.0), 1.0)

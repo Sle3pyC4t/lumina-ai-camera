@@ -859,4 +859,250 @@ final class GradingEngineTests: XCTestCase {
             XCTAssertEqual(subject.extent, blank.extent)
         }
     }
+
+    // MARK: - 12. V2 Built-In Presets, Portrait 1080x1440 CVPixelBuffer, applyGeometry, frameSeed & Concurrency
+
+    private func makePortraitScenePixelBuffer(width: Int = 1080, height: Int = 1440) -> CVPixelBuffer {
+        var buffer: CVPixelBuffer?
+        let status = CVPixelBufferCreate(
+            kCFAllocatorDefault,
+            width,
+            height,
+            kCVPixelFormatType_32BGRA,
+            nil,
+            &buffer
+        )
+        XCTAssertEqual(status, kCVReturnSuccess)
+        let pixelBuffer = buffer!
+        CVPixelBufferLockBaseAddress(pixelBuffer, [])
+        defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, []) }
+        let base = CVPixelBufferGetBaseAddress(pixelBuffer)!.assumingMemoryBound(to: UInt8.self)
+        let bytesPerRow = CVPixelBufferGetBytesPerRow(pixelBuffer)
+        for y in 0..<height {
+            let row = base.advanced(by: y * bytesPerRow)
+            let isBrightBand = y < height / 6
+            let isDarkBand = y > (height * 5) / 6
+            for x in 0..<width {
+                let p = row.advanced(by: x * 4)
+                if isBrightBand {
+                    p[0] = 248; p[1] = 250; p[2] = 255; p[3] = 255 // BGRA bright sky/highlight
+                } else if isDarkBand {
+                    p[0] = 28; p[1] = 24; p[2] = 22; p[3] = 255    // BGRA deep shadow
+                } else {
+                    // Warm midtone color gradient (R > G > B) so B&W vs color is cleanly measurable
+                    p[0] = 95; p[1] = 140; p[2] = 210; p[3] = 255
+                }
+            }
+        }
+        return pixelBuffer
+    }
+
+    private func renderFloatBuffer(of image: CIImage, rect: CGRect) -> [Float] {
+        let bounds = rect.integral
+        let w = max(1, Int(bounds.width))
+        let h = max(1, Int(bounds.height))
+        var rgba = [Float](repeating: 0, count: w * h * 4)
+        rgba.withUnsafeMutableBytes { raw in
+            engine.context.render(
+                image,
+                toBitmap: raw.baseAddress!,
+                rowBytes: w * 4 * MemoryLayout<Float>.stride,
+                bounds: bounds,
+                format: .RGBAf,
+                colorSpace: engine.outputColorSpace
+            )
+        }
+        return rgba
+    }
+
+    func testAllBuiltInPresetsOnCIImageAndPortraitPixelBufferAtMultipleStrengths() throws {
+        let presets = UserPresetDTO.builtInPresets
+        XCTAssertEqual(presets.count, 6)
+
+        let ciInput = CIImage(cgImage: makeSolidCGImage(width: 160, height: 213, r: 210, g: 140, b: 95))
+        let portraitBuffer = makePortraitScenePixelBuffer(width: 1080, height: 1440)
+        let strengths: [Double] = [0.0, 0.5, 1.0]
+
+        for (index, preset) in presets.enumerated() {
+            for strength in strengths {
+                let interpolated = preset.recipe.interpolated(strength: strength)
+
+                // 1. CIImage path
+                let ciOut = engine.renderPreview(
+                    ciImage: ciInput,
+                    recipe: interpolated,
+                    applyGeometry: false,
+                    frameSeed: index + 1
+                )
+                XCTAssertFalse(ciOut.extent.isEmpty)
+                XCTAssertFalse(ciOut.extent.isInfinite)
+                XCTAssertEqual(ciOut.extent.width, 160, accuracy: 0.5)
+                XCTAssertEqual(ciOut.extent.height, 213, accuracy: 0.5)
+
+                let ciCG = try engine.createCGImage(from: ciOut)
+                XCTAssertEqual(ciCG.width, 160)
+                XCTAssertEqual(ciCG.height, 213)
+                XCTAssertEqual(ciCG.colorSpace?.name as String?, CGColorSpace.displayP3 as String)
+
+                // 2. Portrait 1080x1440 CVPixelBuffer (32BGRA) path
+                let pbOut = engine.renderPreview(
+                    pixelBuffer: portraitBuffer,
+                    recipe: interpolated,
+                    applyGeometry: false,
+                    frameSeed: index * 7 + Int(strength * 10)
+                )
+                XCTAssertFalse(pbOut.extent.isEmpty)
+                XCTAssertFalse(pbOut.extent.isInfinite)
+                XCTAssertEqual(pbOut.extent.width, 1080, accuracy: 0.5)
+                XCTAssertEqual(pbOut.extent.height, 1440, accuracy: 0.5)
+
+                // Export full 1080x1440 Display P3 CGImage on full-strength & zero-strength passes
+                if strength == 1.0 || strength == 0.0 {
+                    let pbCG = try engine.createCGImage(from: pbOut)
+                    XCTAssertEqual(pbCG.width, 1080)
+                    XCTAssertEqual(pbCG.height, 1440)
+                    XCTAssertEqual(pbCG.colorSpace?.name as String?, CGColorSpace.displayP3 as String)
+                }
+
+                // Verify 高级黑白 transitions cleanly from color (0.0) to monochrome (1.0)
+                if preset.name == "高级黑白" {
+                    let stats = sampleRegionStats(of: ciOut)
+                    if strength == 1.0 {
+                        XCTAssertEqual(stats.meanR, stats.meanB, accuracy: 0.025)
+                    } else if strength == 0.0 {
+                        XCTAssertGreaterThan(stats.meanR, stats.meanB + 0.20)
+                    }
+                }
+            }
+        }
+    }
+
+    func testRenderPreviewApplyGeometryFalsePreservesPortraitDimensions() throws {
+        let portraitBuffer = makePortraitScenePixelBuffer(width: 1080, height: 1440)
+        var croppedPreset = ColorRecipe.identity
+        croppedPreset.global.contrast = 1.12
+        croppedPreset.geometry = GeometryAdjustments(
+            straightenDegrees: -7.5,
+            aspectRatio: .ratio16x9,
+            cropCenterOffset: NormalizedPoint(x: 0.05, y: -0.05),
+            cropScale: 0.80
+        )
+
+        let liveOut = engine.renderPreview(
+            pixelBuffer: portraitBuffer,
+            recipe: croppedPreset,
+            applyGeometry: false
+        )
+        XCTAssertEqual(liveOut.extent.width, 1080, accuracy: 0.5)
+        XCTAssertEqual(liveOut.extent.height, 1440, accuracy: 0.5)
+
+        let liveCG = try engine.createCGImage(from: liveOut)
+        XCTAssertEqual(liveCG.width, 1080)
+        XCTAssertEqual(liveCG.height, 1440)
+
+        let croppedOut = engine.renderPreview(
+            pixelBuffer: portraitBuffer,
+            recipe: croppedPreset,
+            applyGeometry: true
+        )
+        XCTAssertGreaterThan(croppedOut.extent.width, croppedOut.extent.height)
+        XCTAssertEqual(Double(croppedOut.extent.width / croppedOut.extent.height), 16.0 / 9.0, accuracy: 0.03)
+    }
+
+    func testAnimatedFrameSeedVariesGrainPixelsPerFrame() {
+        let cg = makeSolidCGImage(width: 128, height: 128, r: 128, g: 128, b: 128)
+        let input = CIImage(cgImage: cg)
+
+        var grainyRecipe = ColorRecipe.identity
+        grainyRecipe.film.grainAmount = 0.65
+        grainyRecipe.film.grainSize = 1.1
+
+        let frame1 = engine.renderPreview(ciImage: input, recipe: grainyRecipe, frameSeed: 1)
+        let frame2 = engine.renderPreview(ciImage: input, recipe: grainyRecipe, frameSeed: 2)
+        let frame1Repeat = engine.renderPreview(ciImage: input, recipe: grainyRecipe, frameSeed: 1)
+        let frameNeg = engine.renderPreview(ciImage: input, recipe: grainyRecipe, frameSeed: -42)
+
+        let buf1 = renderFloatBuffer(of: frame1, rect: input.extent)
+        let buf2 = renderFloatBuffer(of: frame2, rect: input.extent)
+        let buf1Repeat = renderFloatBuffer(of: frame1Repeat, rect: input.extent)
+        let bufNeg = renderFloatBuffer(of: frameNeg, rect: input.extent)
+
+        var sqDiff12: Double = 0
+        var sqDiff11: Double = 0
+        var sqDiff1Neg: Double = 0
+        let pixelCount = 128 * 128
+        for i in 0..<pixelCount {
+            let d12 = Double(buf1[i * 4] - buf2[i * 4])
+            let d11 = Double(buf1[i * 4] - buf1Repeat[i * 4])
+            let d1n = Double(buf1[i * 4] - bufNeg[i * 4])
+            sqDiff12 += d12 * d12
+            sqDiff11 += d11 * d11
+            sqDiff1Neg += d1n * d1n
+        }
+        let rms12 = sqrt(sqDiff12 / Double(pixelCount))
+        let rms11 = sqrt(sqDiff11 / Double(pixelCount))
+        let rms1Neg = sqrt(sqDiff1Neg / Double(pixelCount))
+
+        XCTAssertGreaterThan(rms12, 0.025, "Different frameSeed values must produce animated per-frame grain")
+        XCTAssertGreaterThan(rms1Neg, 0.025, "Negative frameSeed must produce distinct valid grain without overflow")
+        XCTAssertLessThan(rms11, 0.0005, "Identical frameSeed must remain deterministic")
+    }
+
+    func testConcurrentMultiTaskRenderingSafety() async throws {
+        let presets = UserPresetDTO.builtInPresets
+        let sharedEngine = GradingEngine()
+        let baseCG = makeSolidCGImage(width: 240, height: 320, r: 190, g: 150, b: 120)
+
+        try await withThrowingTaskGroup(of: (Int, Int, String?).self) { group in
+            for idx in 0..<(presets.count * 2) {
+                let preset = presets[idx % presets.count]
+                let strength = (idx < presets.count) ? 1.0 : 0.5
+                let seed = idx + 100
+                group.addTask {
+                    let recipe = preset.recipe.interpolated(strength: strength)
+                    let ciOut = sharedEngine.renderPreview(
+                        ciImage: CIImage(cgImage: baseCG),
+                        recipe: recipe,
+                        applyGeometry: false,
+                        frameSeed: seed
+                    )
+                    let cg = try sharedEngine.createCGImage(from: ciOut)
+                    return (cg.width, cg.height, cg.colorSpace?.name as String?)
+                }
+            }
+
+            var completed = 0
+            for try await (w, h, colorSpaceName) in group {
+                XCTAssertEqual(w, 240)
+                XCTAssertEqual(h, 320)
+                XCTAssertEqual(colorSpaceName, CGColorSpace.displayP3 as String)
+                completed += 1
+            }
+            XCTAssertEqual(completed, presets.count * 2)
+        }
+    }
+
+    func testQuarterResHalationTinyExtentAndNonFiniteParameterSafety() throws {
+        // Tiny < 16px extent fallback path + non-zero origin
+        let tinyCG = makeBrightSquareOnDarkCGImage(width: 12, height: 12, squareSize: 4)
+        let offsetTiny = CIImage(cgImage: tinyCG).transformed(by: CGAffineTransform(translationX: 30, y: 15))
+        let tinyOut = FilmEffects.applyHalation(offsetTiny, amount: 0.8)
+        XCTAssertEqual(tinyOut.extent, offsetTiny.extent)
+        let tinyExport = try engine.createCGImage(from: tinyOut)
+        XCTAssertEqual(tinyExport.width, 12)
+        XCTAssertEqual(tinyExport.height, 12)
+
+        // Non-finite virtualApertureBlurRadius must never poison extent
+        let base = CIImage(cgImage: makeSolidCGImage(width: 64, height: 64, r: 140, g: 140, b: 140))
+        let mask = makeLeftWhiteRightBlackMask(width: 64, height: 64)
+        let nanOut = engine.renderPreview(
+            ciImage: base,
+            recipe: UserPresetDTO.builtInPresets[3].recipe,
+            masks: SemanticMasks(subjectMask: mask),
+            virtualApertureBlurRadius: .nan
+        )
+        XCTAssertFalse(nanOut.extent.isEmpty)
+        XCTAssertFalse(nanOut.extent.isInfinite)
+        XCTAssertEqual(nanOut.extent, base.extent)
+    }
 }

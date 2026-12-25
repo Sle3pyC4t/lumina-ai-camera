@@ -288,9 +288,20 @@ final class DeepSeekClientTests: XCTestCase {
         let rawModelJSON = """
         {
           "sceneType": "sunset_portrait",
-          "compositionScore": 142,
-          "tip": "向右移半步避开背景路灯，机位略低更显修长",
+          "compositionScore": 74,
+          "tip": "往右移",
           "guideBox": { "x": 0.80, "y": -0.20, "w": 0.50, "h": 0.60 },
+          "guidance": {
+            "direction": "right",
+            "amount": "small",
+            "currentSubjectPoint": { "x": 0.42, "y": 0.48 },
+            "targetPoint": { "x": 0.52, "y": 0.46 },
+            "pitchDeltaDegrees": 0.5,
+            "rollDeltaDegrees": 0.0,
+            "yawDeltaDegrees": 4.5,
+            "shortLabel": "往右移",
+            "isAligned": false
+          },
           "hardware": {
             "mode": "aperturePriority",
             "zoomFactor": 2.0,
@@ -303,7 +314,7 @@ final class DeepSeekClientTests: XCTestCase {
             "focusPoint": { "x": 0.51, "y": 1.25 },
             "focusLensPosition": null
           },
-          "suggestedPresetName": "日落暖金胶片",
+          "suggestedPresetName": "温柔日落",
           "livePreviewRecipe": null
         }
         """
@@ -390,10 +401,16 @@ final class DeepSeekClientTests: XCTestCase {
             XCTFail("Expected image_url part second")
         }
 
-        // Verify parsed & clamped DirectorDecision
+        // Verify parsed & clamped DirectorDecision + SpatialGuidance
         XCTAssertEqual(decision.sceneType, "sunset_portrait")
-        XCTAssertEqual(decision.compositionScore, 100) // clamped from 142
-        XCTAssertEqual(decision.tip, "向右移半步避开背景路灯，机位略低更显修长")
+        XCTAssertEqual(decision.compositionScore, 74)
+        XCTAssertEqual(decision.tip, "往右移")
+        let guidance = try XCTUnwrap(decision.guidance)
+        XCTAssertEqual(guidance.direction, .right)
+        XCTAssertEqual(guidance.amount, .small)
+        XCTAssertEqual(guidance.shortLabel, "往右移")
+        XCTAssertFalse(guidance.isAligned)
+        XCTAssertEqual(guidance.yawDeltaDegrees, 4.5, accuracy: 0.0001)
         XCTAssertEqual(decision.hardware.mode, .aperturePriority)
         XCTAssertEqual(decision.hardware.zoomFactor, 2.0)
         XCTAssertEqual(decision.hardware.evBias, -0.7)
@@ -404,7 +421,7 @@ final class DeepSeekClientTests: XCTestCase {
         XCTAssertEqual(guideBox.x, 0.80, accuracy: 0.0001)
         XCTAssertEqual(guideBox.y, 0.0, accuracy: 0.0001) // clamped from -0.20
         XCTAssertEqual(guideBox.w, 0.20, accuracy: 0.0001) // clamped to 1.0 - 0.80
-        XCTAssertEqual(decision.suggestedPresetName, "日落暖金胶片")
+        XCTAssertEqual(decision.suggestedPresetName, "温柔日落")
 
         let usage = await client.lastUsage
         XCTAssertEqual(usage?.totalTokens, 460)
@@ -715,13 +732,13 @@ final class DeepSeekClientTests: XCTestCase {
 
     func testMarkdownWrappedAndThinkPrefixedJSONRecovery() async throws {
         let messyResponse = """
-        <think>Evaluating sunset exposure and composition...</think>
+        <think>Evaluating sunset lighting and framing...</think>
         Here is your photography direction:
         ```json
         {
           "sceneType": "golden_hour",
-          "compositionScore": 88,
-          "tip": "保留 {黄金分割} \\"暖光\\" 剪影",
+          "compositionScore": 72,
+          "tip": "保留 {金色} \\"暖光\\" 剪影",
           "hardware": {
             "mode": "autoWithBias",
             "evBias": -0.3
@@ -744,8 +761,8 @@ final class DeepSeekClientTests: XCTestCase {
         )
 
         XCTAssertEqual(decision.sceneType, "golden_hour")
-        XCTAssertEqual(decision.compositionScore, 88)
-        XCTAssertEqual(decision.tip, #"保留 {黄金分割} "暖光" 剪影"#)
+        XCTAssertEqual(decision.compositionScore, 72)
+        XCTAssertEqual(decision.tip, #"保留 {金色} "暖光" 剪影"#)
         XCTAssertEqual(decision.hardware.evBias, -0.3)
     }
 
@@ -1112,5 +1129,199 @@ final class DeepSeekClientTests: XCTestCase {
         XCTAssertTrue(ok)
         XCTAssertEqual(capturedAuth.get(), "Bearer sk-updated-live")
         XCTAssertEqual(capturedModel.get(), "deepseek-flash-custom")
+    }
+
+    // MARK: - 10. V2 SpatialGuidance, Jargon Sanitization & Localized Chinese Errors
+
+    func testSpatialGuidanceParsingClampingAutoAlignAndJargonSanitization() async throws {
+        let img = try makeSyntheticPNGData(width: 400, height: 300)
+
+        // 1) Extreme angles/points clamped AND jargon-laden shortLabel/tip sanitized to exact 2-4 char Chinese label
+        let jargonJSON = """
+        {
+          "sceneType": "street_portrait",
+          "compositionScore": 65,
+          "tip": "按三分法黄金分割调整构图和高光曝光",
+          "guidance": {
+            "direction": "left",
+            "amount": "medium",
+            "currentSubjectPoint": { "x": 1.4, "y": -0.2 },
+            "targetPoint": { "x": -0.3, "y": 1.5 },
+            "pitchDeltaDegrees": 65.0,
+            "rollDeltaDegrees": -90.0,
+            "yawDeltaDegrees": -42.0,
+            "shortLabel": "三分法构图",
+            "isAligned": false
+          },
+          "hardware": { "mode": "autoWithBias", "evBias": -0.3 }
+        }
+        """
+        let (jargonClient, _) = makeMockClient { request, _ in
+            return try Self.makeChatCompletionResponse(content: jargonJSON, url: request.url!)
+        }
+        let sanitized = try await jargonClient.analyzeViewfinder(
+            imageData: img,
+            telemetry: .neutral,
+            capabilities: .iPhone16Main,
+            userIntent: nil
+        )
+        let g1 = try XCTUnwrap(sanitized.guidance)
+        XCTAssertEqual(g1.direction, .left)
+        XCTAssertEqual(g1.amount, .medium)
+        XCTAssertEqual(g1.shortLabel, "往左移")
+        XCTAssertEqual(sanitized.tip, "往左移")
+        XCTAssertFalse(PromptBuilder.containsBannedJargon(g1.shortLabel))
+        XCTAssertFalse(PromptBuilder.containsBannedJargon(sanitized.tip))
+        XCTAssertEqual(g1.pitchDeltaDegrees, 30.0, accuracy: 0.0001)
+        XCTAssertEqual(g1.rollDeltaDegrees, -30.0, accuracy: 0.0001)
+        XCTAssertEqual(g1.yawDeltaDegrees, -30.0, accuracy: 0.0001)
+        XCTAssertEqual(g1.currentSubjectPoint, NormalizedPoint(x: 1.0, y: 0.0))
+        XCTAssertEqual(g1.targetPoint, NormalizedPoint(x: 0.0, y: 1.0))
+
+        // 2) Auto-align threshold (score >= 82 clamps score to 100 & forces holdStill / "完美")
+        let alignedJSON = """
+        {
+          "sceneType": "portrait",
+          "compositionScore": 142,
+          "tip": "往右移一点",
+          "guidance": {
+            "direction": "right",
+            "amount": "small",
+            "pitchDeltaDegrees": 4.0,
+            "rollDeltaDegrees": 0.0,
+            "yawDeltaDegrees": 5.0,
+            "shortLabel": "往右移",
+            "isAligned": false
+          },
+          "hardware": { "mode": "autoWithBias" }
+        }
+        """
+        let (alignedClient, _) = makeMockClient { request, _ in
+            return try Self.makeChatCompletionResponse(content: alignedJSON, url: request.url!)
+        }
+        let aligned = try await alignedClient.analyzeViewfinder(
+            imageData: img,
+            telemetry: .neutral,
+            capabilities: .iPhone18ProMain,
+            userIntent: nil
+        )
+        XCTAssertEqual(aligned.compositionScore, 100)
+        let g2 = try XCTUnwrap(aligned.guidance)
+        XCTAssertEqual(g2.direction, .holdStill)
+        XCTAssertEqual(g2.amount, .none)
+        XCTAssertTrue(g2.isAligned)
+        XCTAssertEqual(g2.shortLabel, "完美")
+        XCTAssertEqual(aligned.tip, "完美")
+    }
+
+    func testPromptsEnforceV2SpatialGuidanceAndBanPhotographyJargon() throws {
+        let directorPrompt = PromptBuilder.directorSystemPrompt
+
+        // Must declare structured SpatialGuidance fields & auto-align threshold
+        for requiredToken in [
+            "guidance", "shortLabel", "isAligned",
+            "currentSubjectPoint", "targetPoint",
+            "pitchDeltaDegrees", "rollDeltaDegrees", "yawDeltaDegrees",
+            "compositionScore >= 82"
+        ] {
+            XCTAssertTrue(
+                directorPrompt.contains(requiredToken),
+                "directorSystemPrompt missing token: \(requiredToken)"
+            )
+        }
+
+        // Must explicitly ban every required photography jargon term
+        for jargon in PromptBuilder.bannedPhotographyJargon {
+            XCTAssertTrue(
+                directorPrompt.contains(jargon),
+                "directorSystemPrompt must explicitly ban jargon term: \(jargon)"
+            )
+        }
+
+        // Must list every plain-Chinese label from the allowed copy table
+        for direction in MoveDirection.allCases {
+            XCTAssertTrue(
+                directorPrompt.contains(direction.defaultShortLabel),
+                "directorSystemPrompt missing label \(direction.defaultShortLabel)"
+            )
+        }
+
+        // Validate EXAMPLE OUTPUT JSON in all 3 prompts decodes cleanly and has zero banned jargon
+        let directorExampleMarker = try XCTUnwrap(directorPrompt.range(of: "EXAMPLE OUTPUT:"))
+        let directorExample = try JSONSanitizer.decode(
+            DirectorDecision.self,
+            from: String(directorPrompt[directorExampleMarker.upperBound...])
+        )
+        let exampleGuidance = try XCTUnwrap(directorExample.guidance)
+        XCTAssertEqual(directorExample.tip, exampleGuidance.shortLabel)
+        XCTAssertFalse(PromptBuilder.containsBannedJargon(exampleGuidance.shortLabel))
+        XCTAssertFalse(PromptBuilder.containsBannedJargon(directorExample.tip))
+        XCTAssertNil(directorExample.hardware.zoomFactor)
+
+        let darkroomExampleMarker = try XCTUnwrap(PromptBuilder.darkroomSystemPrompt.range(of: "EXAMPLE OUTPUT:"))
+        let darkroomExample = try JSONSanitizer.decode(
+            ColorRecipe.self,
+            from: String(PromptBuilder.darkroomSystemPrompt[darkroomExampleMarker.upperBound...])
+        )
+        XCTAssertFalse(PromptBuilder.containsBannedJargon(darkroomExample.styleName))
+        XCTAssertFalse(PromptBuilder.containsBannedJargon(darkroomExample.explanation))
+
+        let burstExampleMarker = try XCTUnwrap(PromptBuilder.burstSelectionSystemPrompt.range(of: "EXAMPLE OUTPUT:"))
+        let burstExample = try JSONSanitizer.decode(
+            BurstSelectionResult.self,
+            from: String(PromptBuilder.burstSelectionSystemPrompt[burstExampleMarker.upperBound...])
+        )
+        XCTAssertFalse(PromptBuilder.containsBannedJargon(burstExample.summary))
+        for rank in burstExample.rankings {
+            XCTAssertFalse(PromptBuilder.containsBannedJargon(rank.note))
+        }
+    }
+
+    func testDeepSeekErrorDescriptionsAreFriendlyPlainChinese() {
+        XCTAssertEqual(DeepSeekError.missingAPIKey.errorDescription, "请先在设置中填写 AI 密钥")
+        XCTAssertEqual(DeepSeekError.unauthorized(message: "Invalid key").errorDescription, "AI 密钥无效，请在设置中检查")
+        XCTAssertEqual(DeepSeekError.networkError("offline").errorDescription, "当前无网络，滤镜和拍照仍可正常使用")
+        XCTAssertEqual(DeepSeekError.timeout.errorDescription, "AI 响应超时，再点一下试试")
+        XCTAssertEqual(
+            DeepSeekError.rateLimited(retryAfterSeconds: nil, message: nil).errorDescription,
+            "请求太频繁了，稍等几秒再试"
+        )
+        XCTAssertEqual(
+            DeepSeekError.rateLimited(retryAfterSeconds: 15, message: "Too many").errorDescription,
+            "请求太频繁了，请 15 秒后再试"
+        )
+        XCTAssertEqual(DeepSeekError.emptyResponse.errorDescription, "AI 这次没看清画面，再试一次")
+        XCTAssertEqual(DeepSeekError.invalidJSON(rawContent: "{", reason: "bad").errorDescription, "AI 这次没看清画面，再试一次")
+        XCTAssertEqual(DeepSeekError.decodingFailed(rawContent: "{}", reason: "type").errorDescription, "AI 这次没看清画面，再试一次")
+
+        let allErrors: [DeepSeekError] = [
+            .missingAPIKey,
+            .invalidBaseURL("bad://url"),
+            .invalidRequest("empty"),
+            .imageEncodingFailed("bad image"),
+            .cancelled,
+            .timeout,
+            .networkError("NSURLErrorNotConnectedToInternet"),
+            .unauthorized(message: "401 invalid_api_key"),
+            .forbidden(message: "403 forbidden"),
+            .rateLimited(retryAfterSeconds: 10, message: "429"),
+            .serverError(statusCode: 500, message: "Internal Server Error"),
+            .httpError(statusCode: 400, message: "Bad Request"),
+            .emptyResponse,
+            .invalidJSON(rawContent: "", reason: "Unexpected EOF"),
+            .decodingFailed(rawContent: "", reason: "Key not found")
+        ]
+
+        let bannedRawTerms = ["DeepSeek", "HTTP", "JSON", "API key", "401", "429", "500", "timeout", "NSURLError"]
+        for err in allErrors {
+            let text = err.errorDescription ?? ""
+            XCTAssertFalse(text.isEmpty)
+            for raw in bannedRawTerms {
+                XCTAssertFalse(
+                    text.localizedCaseInsensitiveContains(raw),
+                    "DeepSeekError.\(err) leaked raw technical term '\(raw)': \(text)"
+                )
+            }
+        }
     }
 }

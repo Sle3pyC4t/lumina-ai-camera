@@ -176,7 +176,7 @@ public actor DeepSeekClient: DeepSeekClientProtocol {
             timeout: configuration.directorTimeout
         )
         let decoded: DirectorDecision = try decodeSanitizedJSON(DirectorDecision.self, from: rawContent)
-        return decoded.clamped()
+        return normalizeDirectorDecision(decoded)
     }
 
     // MARK: - Protocol B (Initial): Darkroom Color Grading
@@ -481,6 +481,53 @@ public actor DeepSeekClient: DeepSeekClientProtocol {
             }
         }
         return nil
+    }
+
+    private func normalizeDirectorDecision(_ rawDecision: DirectorDecision) -> DirectorDecision {
+        var decision = rawDecision.clamped()
+
+        if var guidance = decision.guidance {
+            let tinyAngles = abs(guidance.pitchDeltaDegrees) < 2.5
+                && abs(guidance.rollDeltaDegrees) < 2.0
+                && abs(guidance.yawDeltaDegrees) < 3.0
+            let hasSpatialOffset: Bool = {
+                guard let current = guidance.currentSubjectPoint,
+                      let target = guidance.targetPoint else {
+                    return false
+                }
+                let dx = abs(target.x - current.x)
+                let dy = abs(target.y - current.y)
+                return max(dx, dy) >= 0.04
+            }()
+
+            if guidance.direction == .holdStill
+                || guidance.isAligned
+                || decision.compositionScore >= 82
+                || (tinyAngles && !hasSpatialOffset && guidance.direction != .closer && guidance.direction != .back && guidance.direction != .up && guidance.direction != .down) {
+                guidance.direction = .holdStill
+                guidance.amount = .none
+                guidance.isAligned = true
+                guidance.shortLabel = MoveDirection.holdStill.defaultShortLabel
+            } else {
+                let label = guidance.shortLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+                if label.isEmpty
+                    || label.count > 6
+                    || PromptBuilder.containsBannedJargon(label) {
+                    guidance.shortLabel = guidance.direction.defaultShortLabel
+                }
+            }
+
+            let clampedGuidance = guidance.clamped()
+            decision.guidance = clampedGuidance
+            decision.tip = clampedGuidance.shortLabel
+        } else if decision.compositionScore >= 82 {
+            decision.guidance = .aligned
+            decision.tip = MoveDirection.holdStill.defaultShortLabel
+        } else if PromptBuilder.containsBannedJargon(decision.tip) {
+            decision.tip = ""
+        }
+
+        return decision
     }
 
     private func decodeSanitizedJSON<T: Decodable>(_ type: T.Type, from rawContent: String) throws -> T {

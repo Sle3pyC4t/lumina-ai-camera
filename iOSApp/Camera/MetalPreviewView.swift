@@ -18,11 +18,24 @@ public enum PreviewContentMode: Equatable, Sendable {
 
 /// Zero-copy GPU Display P3 Metal renderer consuming live `CVPixelBuffer` camera frames at 60fps
 /// and rendering them through `LuminaCore.GradingEngine` directly into an `MTKView` drawable texture.
+///
+/// V2 Production Hardening:
+/// - **P0-3 (Zero Background Metal Crashes)**: Automatically observes `UIApplication.willResignActiveNotification`
+///   / `didEnterBackgroundNotification` / `didBecomeActiveNotification`, supports external `isPaused` gating
+///   (for Darkroom/Burst full-screen covers), and guards `UIApplication.shared.applicationState == .active`
+///   before acquiring drawables or committing command buffers.
+/// - **P1-9 (Zero `CIContext` Contention)**: Owns a dedicated `CIContext(mtlCommandQueue:)` strictly for live
+///   60fps viewfinder presentation so histogram analysis, thumbnail baking, and 48MP export never stall frames.
+/// - **P1-6 (Exact `.aspectFill` Coordinate Mapping)**: Exposes `viewPointToNormalizedImagePoint(_:in:)` and
+///   `normalizedImageRectToViewRect(_:in:)` matching the exact scale & crop offset rendered onto the drawable.
+/// - **P2-9 & P2-10**: Passes `applyGeometry: false` (so `16:9` saved presets never distort portrait viewfinder)
+///   and an incrementing per-frame `frameSeed` (organic animated film grain).
 public final class MetalPreviewRenderer: NSObject, MTKViewDelegate, @unchecked Sendable {
 
     public let gradingEngine: GradingEngine
     public let metalDevice: MTLDevice?
     private let commandQueue: MTLCommandQueue?
+    private let previewCIContext: CIContext
 
     private struct RenderState {
         var latestPixelBuffer: CVPixelBuffer?
@@ -35,26 +48,121 @@ public final class MetalPreviewRenderer: NSObject, MTKViewDelegate, @unchecked S
         var isGradingSuspended: Bool = false
         var isMirrored: Bool = false
         var contentMode: PreviewContentMode = .aspectFill
+        var lastSourceSize: CGSize = .zero
     }
 
     private let stateLock = NSLock()
     private var state = RenderState()
     private var currentDrawableSize: CGSize = .zero
 
+    @MainActor private weak var attachedView: MTKView?
+    @MainActor private var isAppActive: Bool = true
+    @MainActor private var isExternallyPaused: Bool = false
+    private var lifecycleObservers: [NSObjectProtocol] = []
+
     public init(gradingEngine: GradingEngine = .shared) {
         self.gradingEngine = gradingEngine
         let device = gradingEngine.mtlDevice ?? MTLCreateSystemDefaultDevice()
         self.metalDevice = device
-        self.commandQueue = device?.makeCommandQueue()
+        let queue = device?.makeCommandQueue()
+        self.commandQueue = queue
+
+        // Dedicated CIContext bound to this renderer's own MTLCommandQueue (P1-9 fix: zero contention).
+        let contextOptions: [CIContextOption: Any] = [
+            .workingColorSpace: gradingEngine.workingColorSpace,
+            .outputColorSpace: gradingEngine.outputColorSpace,
+            .cacheIntermediates: false
+        ]
+        if let queue = queue {
+            self.previewCIContext = CIContext(mtlCommandQueue: queue, options: contextOptions)
+        } else if let device = device {
+            self.previewCIContext = CIContext(mtlDevice: device, options: contextOptions)
+        } else {
+            self.previewCIContext = gradingEngine.context
+        }
+
         super.init()
+        registerAppLifecycleObservers()
+    }
+
+    deinit {
+        for token in lifecycleObservers {
+            NotificationCenter.default.removeObserver(token)
+        }
+    }
+
+    // MARK: - App Lifecycle & Overlay Pause Control (P0-3 Fix)
+
+    /// Externally pauses or resumes Metal rendering (e.g., while full-screen Darkroom/Burst covers are visible).
+    @MainActor
+    public func setExternallyPaused(_ paused: Bool) {
+        isExternallyPaused = paused
+        syncViewPauseState()
+    }
+
+    private func registerAppLifecycleObservers() {
+        let center = NotificationCenter.default
+
+        let resignToken = center.addObserver(
+            forName: UIApplication.willResignActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.isAppActive = false
+                self?.syncViewPauseState()
+            }
+        }
+
+        let backgroundToken = center.addObserver(
+            forName: UIApplication.didEnterBackgroundNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.isAppActive = false
+                self?.syncViewPauseState()
+            }
+        }
+
+        let activeToken = center.addObserver(
+            forName: UIApplication.didBecomeActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.isAppActive = true
+                self?.markDirty()
+                self?.syncViewPauseState()
+            }
+        }
+
+        lifecycleObservers = [resignToken, backgroundToken, activeToken]
+    }
+
+    @MainActor
+    private func syncViewPauseState() {
+        let shouldPause = !isAppActive || isExternallyPaused
+        attachedView?.isPaused = shouldPause
+    }
+
+    private func markDirty() {
+        stateLock.lock()
+        state.stateDirty = true
+        stateLock.unlock()
     }
 
     // MARK: - Thread-Safe Frame & Parameter Updates
 
     /// Called directly from `camera.video.queue` at 60fps with zero CPU copies.
     public func enqueueFrame(_ pixelBuffer: CVPixelBuffer) {
+        let width = CGFloat(CVPixelBufferGetWidth(pixelBuffer))
+        let height = CGFloat(CVPixelBufferGetHeight(pixelBuffer))
         stateLock.lock()
         state.latestPixelBuffer = pixelBuffer
+        if width > 0 && height > 0 {
+            state.lastSourceSize = CGSize(width: width, height: height)
+        }
         state.frameSequence &+= 1
         stateLock.unlock()
     }
@@ -138,15 +246,80 @@ public final class MetalPreviewRenderer: NSObject, MTKViewDelegate, @unchecked S
         stateLock.unlock()
     }
 
+    // MARK: - Exact `.aspectFill` / `.aspectFit` Coordinate Mapping (P1-6 Fix)
+
+    /// Converts a point in SwiftUI/UIKit view coordinates (top-left origin) into exact normalized
+    /// `[0, 1]` sensor-image coordinates accounting for `.aspectFill` / `.aspectFit` scaling & crop.
+    public func viewPointToNormalizedImagePoint(_ viewPoint: CGPoint, in viewSize: CGSize) -> CGPoint {
+        guard viewSize.width > 0, viewSize.height > 0 else {
+            return CGPoint(x: 0.5, y: 0.5)
+        }
+        let contentRect = renderedContentRect(in: viewSize)
+        guard contentRect.width > 0, contentRect.height > 0 else {
+            let nx = min(max(viewPoint.x / viewSize.width, 0.0), 1.0)
+            let ny = min(max(viewPoint.y / viewSize.height, 0.0), 1.0)
+            return CGPoint(x: nx, y: ny)
+        }
+        let nx = min(max((viewPoint.x - contentRect.origin.x) / contentRect.width, 0.0), 1.0)
+        let ny = min(max((viewPoint.y - contentRect.origin.y) / contentRect.height, 0.0), 1.0)
+        return CGPoint(x: nx, y: ny)
+    }
+
+    /// Converts a normalized `[0, 1]` rect in sensor-image coordinates (e.g., AI `GuideBox`) into
+    /// exact SwiftUI/UIKit view coordinates matching the `.aspectFill` / `.aspectFit` presentation.
+    public func normalizedImageRectToViewRect(_ normalizedRect: CGRect, in viewSize: CGSize) -> CGRect {
+        guard viewSize.width > 0, viewSize.height > 0 else { return .zero }
+        let contentRect = renderedContentRect(in: viewSize)
+        guard contentRect.width > 0, contentRect.height > 0 else {
+            return CGRect(
+                x: normalizedRect.origin.x * viewSize.width,
+                y: normalizedRect.origin.y * viewSize.height,
+                width: normalizedRect.size.width * viewSize.width,
+                height: normalizedRect.size.height * viewSize.height
+            )
+        }
+        return CGRect(
+            x: contentRect.origin.x + normalizedRect.origin.x * contentRect.width,
+            y: contentRect.origin.y + normalizedRect.origin.y * contentRect.height,
+            width: normalizedRect.size.width * contentRect.width,
+            height: normalizedRect.size.height * contentRect.height
+        )
+    }
+
+    /// Computes the exact scaled & centered image rectangle inside `viewSize` (top-left origin).
+    public func renderedContentRect(in viewSize: CGSize) -> CGRect {
+        guard viewSize.width > 0, viewSize.height > 0 else { return .zero }
+
+        stateLock.lock()
+        let srcSize = state.lastSourceSize
+        let mode = state.contentMode
+        stateLock.unlock()
+
+        guard srcSize.width > 0, srcSize.height > 0 else {
+            return CGRect(origin: .zero, size: viewSize)
+        }
+
+        let scaleX = viewSize.width / srcSize.width
+        let scaleY = viewSize.height / srcSize.height
+        let scale = (mode == .aspectFill) ? max(scaleX, scaleY) : min(scaleX, scaleY)
+        let scaledW = srcSize.width * scale
+        let scaledH = srcSize.height * scale
+        let originX = (viewSize.width - scaledW) * 0.5
+        let originY = (viewSize.height - scaledH) * 0.5
+        return CGRect(x: originX, y: originY, width: scaledW, height: scaledH)
+    }
+
     /// Configures an `MTKView` for zero-copy Display P3 Core Image rendering.
     @MainActor
     public func configure(view: MTKView) {
+        attachedView = view
+        isAppActive = (UIApplication.shared.applicationState == .active)
+
         view.device = metalDevice
         view.delegate = self
         view.framebufferOnly = false
         view.colorPixelFormat = .bgra8Unorm
         view.preferredFramesPerSecond = 60
-        view.isPaused = false
         view.enableSetNeedsDisplay = false
         view.autoResizeDrawable = true
         view.clearColor = MTLClearColor(red: 0.0, green: 0.0, blue: 0.0, alpha: 1.0)
@@ -156,6 +329,16 @@ public final class MetalPreviewRenderer: NSObject, MTKViewDelegate, @unchecked S
             metalLayer.colorspace = gradingEngine.outputColorSpace
             metalLayer.framebufferOnly = false
         }
+        syncViewPauseState()
+    }
+
+    @MainActor
+    public func detach(from view: MTKView) {
+        if attachedView === view {
+            attachedView = nil
+        }
+        view.isPaused = true
+        view.delegate = nil
     }
 
     // MARK: - MTKViewDelegate
@@ -175,10 +358,17 @@ public final class MetalPreviewRenderer: NSObject, MTKViewDelegate, @unchecked S
 
     @MainActor
     private func renderFrame(in view: MTKView) {
+        // P0-3 fix: NEVER touch Metal drawables or commit command buffers outside active foreground state.
+        guard isAppActive,
+              !isExternallyPaused,
+              !view.isPaused,
+              UIApplication.shared.applicationState == .active else {
+            return
+        }
         guard let commandQueue = commandQueue else { return }
 
-        let drawableSize = view.drawableSize
-        guard drawableSize.width > 1, drawableSize.height > 1 else { return }
+        let reportedSize = view.drawableSize
+        guard reportedSize.width > 1, reportedSize.height > 1 else { return }
 
         // Snapshot frame + grading state atomically under lock.
         stateLock.lock()
@@ -191,7 +381,8 @@ public final class MetalPreviewRenderer: NSObject, MTKViewDelegate, @unchecked S
             stateLock.unlock()
             return
         }
-        state.lastRenderedSequence = state.frameSequence
+        let currentFrameSequence = state.frameSequence
+        state.lastRenderedSequence = currentFrameSequence
         state.stateDirty = false
         let recipe = state.recipe
         let masks = state.masks
@@ -202,35 +393,51 @@ public final class MetalPreviewRenderer: NSObject, MTKViewDelegate, @unchecked S
         stateLock.unlock()
 
         autoreleasepool {
-            guard let drawable = view.currentDrawable,
-                  let commandBuffer = commandQueue.makeCommandBuffer() else {
-                return
-            }
-
-            // Build Core Image graph (zero-copy CVPixelBuffer wrapper).
+            // Build Core Image graph BEFORE acquiring `view.currentDrawable` (P1-9 fix: zero drawable starvation).
+            // P2-9 fix: `applyGeometry: false` keeps live portrait viewfinder immune to 16:9/cropped presets.
+            // P2-10 fix: per-frame `frameSeed` animates film grain organically at 60fps.
             var image: CIImage
             if isSuspended {
                 image = CIImage(cvPixelBuffer: pixelBuffer)
             } else {
+                let frameSeed = Int(currentFrameSequence & 0x7FFF_FFFF)
                 image = gradingEngine.renderPreview(
                     pixelBuffer: pixelBuffer,
                     recipe: recipe,
                     masks: masks,
                     depthMap: nil,
-                    virtualApertureBlurRadius: blurRadius
+                    virtualApertureBlurRadius: blurRadius,
+                    applyGeometry: false,
+                    frameSeed: frameSeed
                 )
             }
 
-            guard !image.extent.isEmpty, !image.extent.isInfinite else { return }
+            guard !image.extent.isEmpty,
+                  !image.extent.isInfinite,
+                  image.extent.width > 1,
+                  image.extent.height > 1 else {
+                return
+            }
 
-            // Normalize origin to (0, 0).
+            // Acquire drawable only after input image is verified valid.
+            guard let drawable = view.currentDrawable,
+                  let commandBuffer = commandQueue.makeCommandBuffer() else {
+                return
+            }
+
+            // P1-9 fix: use actual acquired drawable texture pixel dimensions.
+            let textureSize = CGSize(
+                width: CGFloat(drawable.texture.width),
+                height: CGFloat(drawable.texture.height)
+            )
+            guard textureSize.width > 1, textureSize.height > 1 else { return }
+
             if image.extent.origin != .zero {
                 image = image.transformed(
                     by: CGAffineTransform(translationX: -image.extent.origin.x, y: -image.extent.origin.y)
                 )
             }
 
-            // Mirror horizontally when using front-facing camera.
             if isMirrored {
                 let width = image.extent.width
                 image = image.transformed(
@@ -239,25 +446,18 @@ public final class MetalPreviewRenderer: NSObject, MTKViewDelegate, @unchecked S
                 )
             }
 
-            // Aspect-fill or aspect-fit into drawable pixel bounds.
             let srcWidth = image.extent.width
             let srcHeight = image.extent.height
-            let scaleX = drawableSize.width / max(srcWidth, 1.0)
-            let scaleY = drawableSize.height / max(srcHeight, 1.0)
-            let scale: CGFloat
-            switch contentMode {
-            case .aspectFill:
-                scale = max(scaleX, scaleY)
-            case .aspectFit:
-                scale = min(scaleX, scaleY)
-            }
+            let scaleX = textureSize.width / max(srcWidth, 1.0)
+            let scaleY = textureSize.height / max(srcHeight, 1.0)
+            let scale: CGFloat = (contentMode == .aspectFill) ? max(scaleX, scaleY) : min(scaleX, scaleY)
 
             let scaledWidth = srcWidth * scale
             let scaledHeight = srcHeight * scale
-            let offsetX = (drawableSize.width - scaledWidth) * 0.5
-            let offsetY = (drawableSize.height - scaledHeight) * 0.5
+            let offsetX = (textureSize.width - scaledWidth) * 0.5
+            let offsetY = (textureSize.height - scaledHeight) * 0.5
 
-            let drawableBounds = CGRect(origin: .zero, size: drawableSize)
+            let drawableBounds = CGRect(origin: .zero, size: textureSize)
             let positioned = image
                 .transformed(by: CGAffineTransform(scaleX: scale, y: scale))
                 .transformed(by: CGAffineTransform(translationX: offsetX, y: offsetY))
@@ -270,7 +470,7 @@ public final class MetalPreviewRenderer: NSObject, MTKViewDelegate, @unchecked S
                 finalImage = positioned.cropped(to: drawableBounds)
             }
 
-            gradingEngine.context.render(
+            previewCIContext.render(
                 finalImage,
                 to: drawable.texture,
                 commandBuffer: commandBuffer,
@@ -287,12 +487,14 @@ public final class MetalPreviewRenderer: NSObject, MTKViewDelegate, @unchecked S
 // MARK: - SwiftUI MetalPreviewView
 
 /// SwiftUI `UIViewRepresentable` hosting a 60fps Display P3 `MTKView` with built-in
-/// tap-to-focus/expose and pinch-to-zoom gestures.
+/// `.aspectFill`-accurate tap-to-focus/expose, pinch-to-zoom, and background/overlay pause gating.
 public struct MetalPreviewView: UIViewRepresentable {
 
     public let renderer: MetalPreviewRenderer
     public var contentMode: PreviewContentMode
-    /// Receives normalized `[0, 1]` tap coordinates (top-left origin, matching SwiftUI layout).
+    /// When `true`, pauses Metal rendering cleanly (e.g. during scenePhase != .active or full-screen covers).
+    public var isPaused: Bool
+    /// Receives exact normalized `[0, 1]` sensor-image tap coordinates (accounting for `.aspectFill` crop).
     public var onTapToFocus: ((CGPoint) -> Void)?
     /// Receives incremental pinch scale deltas (`1.0` = no change) on every gesture update.
     public var onPinchZoomScaleDelta: ((CGFloat) -> Void)?
@@ -302,12 +504,14 @@ public struct MetalPreviewView: UIViewRepresentable {
     public init(
         renderer: MetalPreviewRenderer,
         contentMode: PreviewContentMode = .aspectFill,
+        isPaused: Bool = false,
         onTapToFocus: ((CGPoint) -> Void)? = nil,
         onPinchZoomScaleDelta: ((CGFloat) -> Void)? = nil,
         onPinchZoomEnded: (() -> Void)? = nil
     ) {
         self.renderer = renderer
         self.contentMode = contentMode
+        self.isPaused = isPaused
         self.onTapToFocus = onTapToFocus
         self.onPinchZoomScaleDelta = onPinchZoomScaleDelta
         self.onPinchZoomEnded = onPinchZoomEnded
@@ -319,12 +523,14 @@ public struct MetalPreviewView: UIViewRepresentable {
     public init(
         cameraEngine: CameraEngine,
         contentMode: PreviewContentMode = .aspectFill,
+        isPaused: Bool = false,
         onTapToFocus: ((CGPoint) -> Void)? = nil,
         onPinchZoomScaleDelta: ((CGFloat) -> Void)? = nil,
         onPinchZoomEnded: (() -> Void)? = nil
     ) {
         self.renderer = cameraEngine.previewRenderer
         self.contentMode = contentMode
+        self.isPaused = isPaused
         self.onTapToFocus = { [weak cameraEngine] point in
             Task { @MainActor in
                 cameraEngine?.focusAndExpose(at: point)
@@ -347,6 +553,7 @@ public struct MetalPreviewView: UIViewRepresentable {
     public func makeUIView(context: Context) -> MTKView {
         let mtkView = MTKView(frame: .zero, device: renderer.metalDevice)
         renderer.updateContentMode(contentMode)
+        renderer.setExternallyPaused(isPaused)
         renderer.configure(view: mtkView)
         mtkView.isMultipleTouchEnabled = true
         mtkView.isUserInteractionEnabled = true
@@ -370,14 +577,14 @@ public struct MetalPreviewView: UIViewRepresentable {
     public func updateUIView(_ uiView: MTKView, context: Context) {
         context.coordinator.parent = self
         renderer.updateContentMode(contentMode)
+        renderer.setExternallyPaused(isPaused)
         if uiView.delegate !== renderer {
             renderer.configure(view: uiView)
         }
     }
 
     public static func dismantleUIView(_ uiView: MTKView, coordinator: Coordinator) {
-        uiView.isPaused = true
-        uiView.delegate = nil
+        coordinator.parent.renderer.detach(from: uiView)
     }
 
     // MARK: - Gesture Coordinator
@@ -398,9 +605,12 @@ public struct MetalPreviewView: UIViewRepresentable {
                 return
             }
             let location = recognizer.location(in: view)
-            let normalizedX = min(max(location.x / view.bounds.width, 0.0), 1.0)
-            let normalizedY = min(max(location.y / view.bounds.height, 0.0), 1.0)
-            parent.onTapToFocus?(CGPoint(x: normalizedX, y: normalizedY))
+            // P1-6 fix: map tap through exact .aspectFill content rect!
+            let normalizedPoint = parent.renderer.viewPointToNormalizedImagePoint(
+                location,
+                in: view.bounds.size
+            )
+            parent.onTapToFocus?(normalizedPoint)
         }
 
         @objc func handlePinch(_ recognizer: UIPinchGestureRecognizer) {

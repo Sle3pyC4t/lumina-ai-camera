@@ -68,67 +68,122 @@ public struct UserPresetDTO: Codable, Identifiable, Equatable, Hashable, Sendabl
         self.updatedAt = updatedAt
     }
 
-    /// Curated starter presets for offline viewfinder live preview and unit testing.
+    /// Deterministic UUID for the built-in pinned "原图" (Original) passthrough preset.
+    public static let originalPresetID = UUID(uuidString: "00000000-0000-4000-8000-000000000001")!
+
+    /// 6 curated everyday plain-Chinese looks with deterministic UUIDs and strictly monotonic `createdAt`
+    /// timestamps (`epoch + 0...5`) so SwiftData sorting always keeps `原图` pinned at slot 0.
     public static var builtInPresets: [UserPresetDTO] {
         let epoch = Date(timeIntervalSince1970: 1_735_084_800)
+        let t0 = epoch
+        let t1 = epoch.addingTimeInterval(1)
+        let t2 = epoch.addingTimeInterval(2)
+        let t3 = epoch.addingTimeInterval(3)
+        let t4 = epoch.addingTimeInterval(4)
+        let t5 = epoch.addingTimeInterval(5)
+
         return [
             UserPresetDTO(
-                id: UUID(uuidString: "00000000-0000-4000-8000-000000000001")!,
+                id: originalPresetID,
                 name: "原图",
                 recipe: .identity,
                 isPinnedToViewfinder: true,
-                createdAt: epoch,
-                updatedAt: epoch
+                createdAt: t0,
+                updatedAt: t0
             ),
             UserPresetDTO(
                 id: UUID(uuidString: "00000000-0000-4000-8000-000000000002")!,
-                name: "富士 Classic Chrome",
+                name: "清透人像",
                 recipe: ColorRecipe(
-                    styleName: "富士 Classic Chrome",
-                    explanation: "克制饱和度、压低高光、阴影带微妙冷蓝调的纪实胶片感",
+                    styleName: "清透人像",
+                    explanation: "肤色干净通透，光线柔和显气色",
                     global: GlobalAdjustments(
-                        exposure: -0.05,
-                        contrast: 1.08,
-                        highlights: -0.35,
-                        shadows: 0.20,
-                        blacks: -0.04,
+                        exposure: 0.12,
+                        contrast: 1.03,
+                        highlights: -0.25,
+                        shadows: 0.25,
+                        blacks: 0.0,
                         whites: 0.04,
-                        temperatureDelta: -180,
-                        tintDelta: 4,
-                        vibrance: 0.10,
-                        saturation: -0.12
+                        temperatureDelta: 90,
+                        tintDelta: 5,
+                        vibrance: 0.08,
+                        saturation: -0.04
                     ),
                     splitTone: SplitToneAdjustments(
-                        shadowHue: 210,
-                        shadowSaturation: 0.14,
-                        highlightHue: 42,
-                        highlightSaturation: 0.08,
-                        balance: 0.0
+                        shadowHue: 215,
+                        shadowSaturation: 0.05,
+                        highlightHue: 36,
+                        highlightSaturation: 0.06,
+                        balance: 0.10
                     ),
                     film: FilmAdjustments(
-                        grainAmount: 0.14,
-                        grainSize: 1.05,
-                        halationAmount: 0.12,
-                        vignetteIntensity: 0.22
+                        grainAmount: 0.04,
+                        grainSize: 0.95,
+                        halationAmount: 0.06,
+                        vignetteIntensity: 0.0
+                    ),
+                    local: LocalAdjustments(
+                        subjectExposure: 0.12,
+                        subjectWarmth: 80,
+                        backgroundExposure: 0.0,
+                        backgroundBlurRadius: 0.0,
+                        skyExposure: 0.0,
+                        skySaturation: 0.0
                     )
                 ),
                 isPinnedToViewfinder: true,
-                createdAt: epoch,
-                updatedAt: epoch
+                createdAt: t1,
+                updatedAt: t1
             ),
             UserPresetDTO(
                 id: UUID(uuidString: "00000000-0000-4000-8000-000000000003")!,
-                name: "日落暖金胶片",
+                name: "美食增香",
                 recipe: ColorRecipe(
-                    styleName: "日落暖金胶片",
-                    explanation: "保留落日金色高光与黑柔光晕，暗部柔和不死黑",
+                    styleName: "美食增香",
+                    explanation: "暖润饱满更有食欲，细节清晰有光泽",
                     global: GlobalAdjustments(
-                        exposure: -0.10,
-                        contrast: 1.06,
-                        highlights: -0.40,
-                        shadows: 0.25,
+                        exposure: 0.06,
+                        contrast: 1.10,
+                        highlights: -0.20,
+                        shadows: 0.18,
                         blacks: -0.02,
-                        whites: 0.05,
+                        whites: 0.06,
+                        temperatureDelta: 260,
+                        tintDelta: 4,
+                        vibrance: 0.28,
+                        saturation: 0.10
+                    ),
+                    splitTone: SplitToneAdjustments(
+                        shadowHue: 30,
+                        shadowSaturation: 0.06,
+                        highlightHue: 42,
+                        highlightSaturation: 0.10,
+                        balance: 0.15
+                    ),
+                    film: FilmAdjustments(
+                        grainAmount: 0.03,
+                        grainSize: 1.0,
+                        halationAmount: 0.05,
+                        vignetteIntensity: 0.12
+                    )
+                ),
+                isPinnedToViewfinder: true,
+                createdAt: t2,
+                updatedAt: t2
+            ),
+            UserPresetDTO(
+                id: UUID(uuidString: "00000000-0000-4000-8000-000000000004")!,
+                name: "温柔日落",
+                recipe: ColorRecipe(
+                    styleName: "温柔日落",
+                    explanation: "落日暖金氛围感，亮部柔和、暗部不发黑",
+                    global: GlobalAdjustments(
+                        exposure: -0.08,
+                        contrast: 1.06,
+                        highlights: -0.38,
+                        shadows: 0.24,
+                        blacks: -0.02,
+                        whites: 0.04,
                         temperatureDelta: 420,
                         tintDelta: 8,
                         vibrance: 0.18,
@@ -142,51 +197,81 @@ public struct UserPresetDTO: Codable, Identifiable, Equatable, Hashable, Sendabl
                         balance: 0.15
                     ),
                     film: FilmAdjustments(
-                        grainAmount: 0.16,
-                        grainSize: 1.15,
-                        halationAmount: 0.28,
-                        vignetteIntensity: 0.25
+                        grainAmount: 0.10,
+                        grainSize: 1.10,
+                        halationAmount: 0.22,
+                        vignetteIntensity: 0.18
                     )
                 ),
                 isPinnedToViewfinder: true,
-                createdAt: epoch,
-                updatedAt: epoch
+                createdAt: t3,
+                updatedAt: t3
             ),
             UserPresetDTO(
-                id: UUID(uuidString: "00000000-0000-4000-8000-000000000004")!,
-                name: "雨夜青橙电影",
+                id: UUID(uuidString: "00000000-0000-4000-8000-000000000005")!,
+                name: "复古胶片",
                 recipe: ColorRecipe(
-                    styleName: "雨夜青橙电影",
-                    explanation: "高光霓虹保留色彩与红色光晕，暗部青蓝电影色调",
+                    styleName: "复古胶片",
+                    explanation: "耐看纪实胶片色调，带细腻颗粒与电影暗角",
                     global: GlobalAdjustments(
-                        exposure: -0.15,
-                        contrast: 1.14,
-                        highlights: -0.50,
-                        shadows: 0.30,
-                        blacks: -0.06,
-                        whites: 0.06,
-                        temperatureDelta: -320,
-                        tintDelta: 10,
-                        vibrance: 0.22,
-                        saturation: -0.04
+                        exposure: -0.05,
+                        contrast: 1.10,
+                        highlights: -0.35,
+                        shadows: 0.20,
+                        blacks: -0.04,
+                        whites: 0.04,
+                        temperatureDelta: -140,
+                        tintDelta: 4,
+                        vibrance: 0.10,
+                        saturation: -0.10
                     ),
                     splitTone: SplitToneAdjustments(
-                        shadowHue: 196,
-                        shadowSaturation: 0.24,
-                        highlightHue: 34,
-                        highlightSaturation: 0.18,
-                        balance: -0.10
+                        shadowHue: 205,
+                        shadowSaturation: 0.16,
+                        highlightHue: 44,
+                        highlightSaturation: 0.10,
+                        balance: 0.0
                     ),
                     film: FilmAdjustments(
-                        grainAmount: 0.20,
-                        grainSize: 1.2,
-                        halationAmount: 0.32,
-                        vignetteIntensity: 0.32
+                        grainAmount: 0.18,
+                        grainSize: 1.12,
+                        halationAmount: 0.18,
+                        vignetteIntensity: 0.24
                     )
                 ),
                 isPinnedToViewfinder: true,
-                createdAt: epoch,
-                updatedAt: epoch
+                createdAt: t4,
+                updatedAt: t4
+            ),
+            UserPresetDTO(
+                id: UUID(uuidString: "00000000-0000-4000-8000-000000000006")!,
+                name: "高级黑白",
+                recipe: ColorRecipe(
+                    styleName: "高级黑白",
+                    explanation: "干净利落的经典黑白层次，质感克制高级",
+                    global: GlobalAdjustments(
+                        exposure: 0.0,
+                        contrast: 1.22,
+                        highlights: -0.25,
+                        shadows: 0.10,
+                        blacks: -0.08,
+                        whites: 0.10,
+                        temperatureDelta: 0,
+                        tintDelta: 0,
+                        vibrance: 0.0,
+                        saturation: -1.0
+                    ),
+                    splitTone: .identity,
+                    film: FilmAdjustments(
+                        grainAmount: 0.16,
+                        grainSize: 1.05,
+                        halationAmount: 0.0,
+                        vignetteIntensity: 0.26
+                    )
+                ),
+                isPinnedToViewfinder: true,
+                createdAt: t5,
+                updatedAt: t5
             )
         ]
     }

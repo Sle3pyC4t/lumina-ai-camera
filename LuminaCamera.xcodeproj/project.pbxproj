@@ -12,6 +12,7 @@
 		AA1000030000000000000001 /* CameraControlManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB1000030000000000000001 /* CameraControlManager.swift */; };
 		AA1000040000000000000001 /* CameraEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB1000040000000000000001 /* CameraEngine.swift */; };
 		AA1000050000000000000001 /* MetalPreviewView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB1000050000000000000001 /* MetalPreviewView.swift */; };
+		AA1000180000000000000001 /* MotionGuidanceTracker.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB1000180000000000000001 /* MotionGuidanceTracker.swift */; };
 		AA1000060000000000000001 /* VariableApertureBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB1000060000000000000001 /* VariableApertureBridge.swift */; };
 		AA1000070000000000000001 /* PhotoExporter.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB1000070000000000000001 /* PhotoExporter.swift */; };
 		AA1000080000000000000001 /* BurstPickerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB1000080000000000000001 /* BurstPickerView.swift */; };
@@ -26,6 +27,8 @@
 		AA1000170000000000000001 /* SwiftDataModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB1000170000000000000001 /* SwiftDataModels.swift */; };
 		AA2000010000000000000001 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = BB2000010000000000000001 /* Assets.xcassets */; };
 		AA3000010000000000000001 /* LuminaCore in Frameworks */ = {isa = PBXBuildFile; productRef = FF1000010000000000000001 /* LuminaCore */; };
+		AA3000020000000000000001 /* CoreMotion.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = BB3000010000000000000001 /* CoreMotion.framework */; };
+		AA3000030000000000000001 /* CoreHaptics.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = BB3000020000000000000001 /* CoreHaptics.framework */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -35,6 +38,7 @@
 		BB1000030000000000000001 /* CameraControlManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CameraControlManager.swift; sourceTree = "<group>"; };
 		BB1000040000000000000001 /* CameraEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CameraEngine.swift; sourceTree = "<group>"; };
 		BB1000050000000000000001 /* MetalPreviewView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MetalPreviewView.swift; sourceTree = "<group>"; };
+		BB1000180000000000000001 /* MotionGuidanceTracker.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MotionGuidanceTracker.swift; sourceTree = "<group>"; };
 		BB1000060000000000000001 /* VariableApertureBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VariableApertureBridge.swift; sourceTree = "<group>"; };
 		BB1000070000000000000001 /* PhotoExporter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PhotoExporter.swift; sourceTree = "<group>"; };
 		BB1000080000000000000001 /* BurstPickerView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BurstPickerView.swift; sourceTree = "<group>"; };
@@ -49,6 +53,8 @@
 		BB1000170000000000000001 /* SwiftDataModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SwiftDataModels.swift; sourceTree = "<group>"; };
 		BB2000010000000000000001 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		BB2000020000000000000001 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+		BB3000010000000000000001 /* CoreMotion.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = CoreMotion.framework; path = System/Library/Frameworks/CoreMotion.framework; sourceTree = SDKROOT; };
+		BB3000020000000000000001 /* CoreHaptics.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = CoreHaptics.framework; path = System/Library/Frameworks/CoreHaptics.framework; sourceTree = SDKROOT; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -57,6 +63,8 @@
 			buildActionMask = 2147483647;
 			files = (
 				AA3000010000000000000001 /* LuminaCore in Frameworks */,
+				AA3000020000000000000001 /* CoreMotion.framework in Frameworks */,
+				AA3000030000000000000001 /* CoreHaptics.framework in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -67,6 +75,7 @@
 			isa = PBXGroup;
 			children = (
 				DD1000010000000000000001 /* iOSApp */,
+				DD8000010000000000000001 /* Frameworks */,
 				DD9000010000000000000001 /* Products */,
 			);
 			sourceTree = "<group>";
@@ -100,6 +109,7 @@
 				BB1000030000000000000001 /* CameraControlManager.swift */,
 				BB1000040000000000000001 /* CameraEngine.swift */,
 				BB1000050000000000000001 /* MetalPreviewView.swift */,
+				BB1000180000000000000001 /* MotionGuidanceTracker.swift */,
 				BB1000060000000000000001 /* VariableApertureBridge.swift */,
 			);
 			path = Camera;
@@ -183,6 +193,15 @@
 				BB1000170000000000000001 /* SwiftDataModels.swift */,
 			);
 			path = Storage;
+			sourceTree = "<group>";
+		};
+		DD8000010000000000000001 /* Frameworks */ = {
+			isa = PBXGroup;
+			children = (
+				BB3000010000000000000001 /* CoreMotion.framework */,
+				BB3000020000000000000001 /* CoreHaptics.framework */,
+			);
+			name = Frameworks;
 			sourceTree = "<group>";
 		};
 		DD9000010000000000000001 /* Products */ = {
@@ -274,6 +293,7 @@
 				AA1000030000000000000001 /* CameraControlManager.swift in Sources */,
 				AA1000040000000000000001 /* CameraEngine.swift in Sources */,
 				AA1000050000000000000001 /* MetalPreviewView.swift in Sources */,
+				AA1000180000000000000001 /* MotionGuidanceTracker.swift in Sources */,
 				AA1000060000000000000001 /* VariableApertureBridge.swift in Sources */,
 				AA1000070000000000000001 /* PhotoExporter.swift in Sources */,
 				AA1000080000000000000001 /* BurstPickerView.swift in Sources */,

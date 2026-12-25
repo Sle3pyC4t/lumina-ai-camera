@@ -101,6 +101,222 @@ public struct NormalizedRect: Codable, Equatable, Hashable, Sendable {
 /// Composition guide box in normalized viewfinder coordinates (`0...1`).
 public typealias GuideBox = NormalizedRect
 
+// MARK: - SpatialGuidance (V2 Visual Alignment Protocol)
+
+/// Discrete spatial camera movement instruction for idiot-proof visual arrow guidance.
+public enum MoveDirection: String, Codable, CaseIterable, Equatable, Hashable, Sendable {
+    case left
+    case right
+    case up
+    case down
+    case closer
+    case back
+    case tiltUp
+    case tiltDown
+    case levelLeft
+    case levelRight
+    case holdStill
+
+    /// Concise everyday plain-Chinese label (2–4 chars, zero photography jargon).
+    public var defaultShortLabel: String {
+        switch self {
+        case .left: return "往左移"
+        case .right: return "往右移"
+        case .up: return "举高点"
+        case .down: return "蹲低点"
+        case .closer: return "凑近点"
+        case .back: return "退后点"
+        case .tiltUp: return "抬高镜头"
+        case .tiltDown: return "压低镜头"
+        case .levelLeft, .levelRight: return "拿正一点"
+        case .holdStill: return "完美"
+        }
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        guard let raw = try? container.decode(String.self) else {
+            self = .holdStill
+            return
+        }
+        if let exact = MoveDirection(rawValue: raw) {
+            self = exact
+            return
+        }
+        let normalized = raw
+            .lowercased()
+            .replacingOccurrences(of: "_", with: "")
+            .replacingOccurrences(of: "-", with: "")
+            .replacingOccurrences(of: " ", with: "")
+        switch normalized {
+        case "left", "moveleft", "panleft":
+            self = .left
+        case "right", "moveright", "panright":
+            self = .right
+        case "up", "moveup", "higher":
+            self = .up
+        case "down", "movedown", "lower":
+            self = .down
+        case "closer", "forward", "stepin", "zoomin":
+            self = .closer
+        case "back", "backward", "stepback", "away", "zoomout":
+            self = .back
+        case "tiltup", "pitchup", "lookup":
+            self = .tiltUp
+        case "tiltdown", "pitchdown", "lookdown":
+            self = .tiltDown
+        case "levelleft", "rollleft", "tiltleft", "rotateleft":
+            self = .levelLeft
+        case "levelright", "rollright", "tiltright", "rotateright":
+            self = .levelRight
+        case "holdstill", "hold", "still", "aligned", "perfect", "none", "ok":
+            self = .holdStill
+        default:
+            self = .holdStill
+        }
+    }
+}
+
+/// Qualitative movement magnitude paired with `MoveDirection`.
+public enum MoveAmount: String, Codable, CaseIterable, Equatable, Hashable, Sendable {
+    case none
+    case small
+    case medium
+    case large
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        guard let raw = try? container.decode(String.self) else {
+            self = .none
+            return
+        }
+        if let exact = MoveAmount(rawValue: raw) {
+            self = exact
+            return
+        }
+        switch raw.lowercased().trimmingCharacters(in: .whitespacesAndNewlines) {
+        case "none", "zero", "aligned":
+            self = .none
+        case "small", "slight", "tiny", "little", "subtle":
+            self = .small
+        case "medium", "moderate", "mid", "normal":
+            self = .medium
+        case "large", "big", "far", "major":
+            self = .large
+        default:
+            self = .none
+        }
+    }
+}
+
+/// Structured spatial guidance driving 60fps local motion reticle alignment and concise directional arrows.
+public struct SpatialGuidance: Codable, Equatable, Hashable, Sendable {
+    public var direction: MoveDirection
+    public var amount: MoveAmount
+    /// Current subject center in normalized `[0, 1]` top-left frame coordinates.
+    public var currentSubjectPoint: NormalizedPoint?
+    /// Ideal target point in normalized `[0, 1]` top-left frame coordinates.
+    public var targetPoint: NormalizedPoint?
+    /// Required pitch adjustment in degrees (`-30...30`, `+` tilt up, `-` tilt down).
+    public var pitchDeltaDegrees: Double
+    /// Required roll adjustment in degrees (`-30...30`, `+` CW, `-` CCW).
+    public var rollDeltaDegrees: Double
+    /// Required yaw adjustment in degrees (`-30...30`, `+` pan right, `-` pan left).
+    public var yawDeltaDegrees: Double
+    /// Concise plain-Chinese instruction (2–4 chars), falling back to `direction.defaultShortLabel`.
+    public var shortLabel: String
+    /// True when framing is already aligned and ready to shoot.
+    public var isAligned: Bool
+
+    /// Canonical aligned guidance state (`holdStill` / `none` / `"完美"` / `isAligned: true`).
+    public static let aligned = SpatialGuidance(
+        direction: .holdStill,
+        amount: .none,
+        currentSubjectPoint: nil,
+        targetPoint: nil,
+        pitchDeltaDegrees: 0.0,
+        rollDeltaDegrees: 0.0,
+        yawDeltaDegrees: 0.0,
+        shortLabel: MoveDirection.holdStill.defaultShortLabel,
+        isAligned: true
+    )
+
+    public init(
+        direction: MoveDirection = .holdStill,
+        amount: MoveAmount = .none,
+        currentSubjectPoint: NormalizedPoint? = nil,
+        targetPoint: NormalizedPoint? = nil,
+        pitchDeltaDegrees: Double = 0.0,
+        rollDeltaDegrees: Double = 0.0,
+        yawDeltaDegrees: Double = 0.0,
+        shortLabel: String = "",
+        isAligned: Bool = false
+    ) {
+        self.direction = direction
+        self.amount = amount
+        self.currentSubjectPoint = currentSubjectPoint
+        self.targetPoint = targetPoint
+        self.pitchDeltaDegrees = pitchDeltaDegrees
+        self.rollDeltaDegrees = rollDeltaDegrees
+        self.yawDeltaDegrees = yawDeltaDegrees
+        let trimmed = shortLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.shortLabel = trimmed.isEmpty ? direction.defaultShortLabel : trimmed
+        self.isAligned = isAligned
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case direction
+        case amount
+        case currentSubjectPoint
+        case targetPoint
+        case pitchDeltaDegrees
+        case rollDeltaDegrees
+        case yawDeltaDegrees
+        case shortLabel
+        case isAligned
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let decodedDirection = (try? c.decodeIfPresent(MoveDirection.self, forKey: .direction)) ?? .holdStill
+        let defaultAmount: MoveAmount = (decodedDirection == .holdStill) ? .none : .small
+        let decodedAmount = (try? c.decodeIfPresent(MoveAmount.self, forKey: .amount)) ?? defaultAmount
+        let decodedSubject = try? c.decodeIfPresent(NormalizedPoint.self, forKey: .currentSubjectPoint)
+        let decodedTarget = try? c.decodeIfPresent(NormalizedPoint.self, forKey: .targetPoint)
+        let pitch = c.decodeLossyDouble(forKey: .pitchDeltaDegrees) ?? 0.0
+        let roll = c.decodeLossyDouble(forKey: .rollDeltaDegrees) ?? 0.0
+        let yaw = c.decodeLossyDouble(forKey: .yawDeltaDegrees) ?? 0.0
+        let rawLabel = (try? c.decodeIfPresent(String.self, forKey: .shortLabel))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let decodedAligned = (try? c.decodeIfPresent(Bool.self, forKey: .isAligned)) ?? (decodedDirection == .holdStill && decodedAmount == .none)
+
+        self.direction = decodedDirection
+        self.amount = decodedAmount
+        self.currentSubjectPoint = decodedSubject
+        self.targetPoint = decodedTarget
+        self.pitchDeltaDegrees = pitch
+        self.rollDeltaDegrees = roll
+        self.yawDeltaDegrees = yaw
+        self.shortLabel = rawLabel.isEmpty ? decodedDirection.defaultShortLabel : rawLabel
+        self.isAligned = decodedAligned
+    }
+
+    /// Clamps angular deltas to `-30...30°`, points to `[0, 1]`, and guarantees a non-empty plain-Chinese label.
+    public func clamped() -> SpatialGuidance {
+        let trimmed = shortLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+        return SpatialGuidance(
+            direction: direction,
+            amount: amount,
+            currentSubjectPoint: currentSubjectPoint?.clamped(to: 0.0...1.0),
+            targetPoint: targetPoint?.clamped(to: 0.0...1.0),
+            pitchDeltaDegrees: clampFinite(pitchDeltaDegrees, to: -30.0...30.0, fallback: 0.0),
+            rollDeltaDegrees: clampFinite(rollDeltaDegrees, to: -30.0...30.0, fallback: 0.0),
+            yawDeltaDegrees: clampFinite(yawDeltaDegrees, to: -30.0...30.0, fallback: 0.0),
+            shortLabel: trimmed.isEmpty ? direction.defaultShortLabel : trimmed,
+            isAligned: isAligned
+        )
+    }
+}
+
 // MARK: - ExposurePriorityMode
 
 /// Shooting priority modes supported by `ExposureSolver`.
@@ -222,7 +438,7 @@ public struct HardwareControlCommand: Codable, Equatable, Hashable, Sendable {
 
 // MARK: - DirectorDecision
 
-/// Pre-capture AI director response combining composition guidance and hardware control (Protocol A).
+/// Pre-capture AI director response combining visual spatial guidance and hardware control (Protocol A).
 public struct DirectorDecision: Codable, Equatable, Hashable, Sendable {
     public var sceneType: String
     public var compositionScore: Int
@@ -231,6 +447,7 @@ public struct DirectorDecision: Codable, Equatable, Hashable, Sendable {
     public var hardware: HardwareControlCommand
     public var suggestedPresetName: String?
     public var livePreviewRecipe: ColorRecipe?
+    public var guidance: SpatialGuidance?
 
     public init(
         sceneType: String = "general",
@@ -239,7 +456,8 @@ public struct DirectorDecision: Codable, Equatable, Hashable, Sendable {
         guideBox: GuideBox? = nil,
         hardware: HardwareControlCommand = .automatic,
         suggestedPresetName: String? = nil,
-        livePreviewRecipe: ColorRecipe? = nil
+        livePreviewRecipe: ColorRecipe? = nil,
+        guidance: SpatialGuidance? = nil
     ) {
         self.sceneType = sceneType
         self.compositionScore = compositionScore
@@ -248,6 +466,7 @@ public struct DirectorDecision: Codable, Equatable, Hashable, Sendable {
         self.hardware = hardware
         self.suggestedPresetName = suggestedPresetName
         self.livePreviewRecipe = livePreviewRecipe
+        self.guidance = guidance
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -258,18 +477,35 @@ public struct DirectorDecision: Codable, Equatable, Hashable, Sendable {
         case hardware
         case suggestedPresetName
         case livePreviewRecipe
+        case guidance
     }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         let rawScene = (try? c.decodeIfPresent(String.self, forKey: .sceneType))?.trimmingCharacters(in: .whitespacesAndNewlines)
         self.sceneType = (rawScene?.isEmpty == false) ? rawScene! : "general"
-        self.compositionScore = min(max(c.decodeLossyInt(forKey: .compositionScore) ?? 50, 0), 100)
-        self.tip = (try? c.decodeIfPresent(String.self, forKey: .tip)) ?? ""
+        let clampedScore = min(max(c.decodeLossyInt(forKey: .compositionScore) ?? 50, 0), 100)
+        self.compositionScore = clampedScore
         self.guideBox = try? c.decodeIfPresent(GuideBox.self, forKey: .guideBox)
         self.hardware = (try? c.decodeIfPresent(HardwareControlCommand.self, forKey: .hardware)) ?? .automatic
         self.suggestedPresetName = try? c.decodeIfPresent(String.self, forKey: .suggestedPresetName)
         self.livePreviewRecipe = try? c.decodeIfPresent(ColorRecipe.self, forKey: .livePreviewRecipe)
+
+        let decodedGuidance = try? c.decodeIfPresent(SpatialGuidance.self, forKey: .guidance)
+        if let decodedGuidance {
+            self.guidance = decodedGuidance
+        } else if clampedScore >= 85 {
+            self.guidance = .aligned
+        } else {
+            self.guidance = nil
+        }
+
+        let rawTip = (try? c.decodeIfPresent(String.self, forKey: .tip)) ?? ""
+        if rawTip.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, let decodedGuidance {
+            self.tip = decodedGuidance.shortLabel
+        } else {
+            self.tip = rawTip
+        }
     }
 
     public func clamped() -> DirectorDecision {
@@ -280,7 +516,8 @@ public struct DirectorDecision: Codable, Equatable, Hashable, Sendable {
             guideBox: guideBox?.clamped(),
             hardware: hardware.clamped(),
             suggestedPresetName: suggestedPresetName,
-            livePreviewRecipe: livePreviewRecipe?.clamped()
+            livePreviewRecipe: livePreviewRecipe?.clamped(),
+            guidance: guidance?.clamped()
         )
     }
 }

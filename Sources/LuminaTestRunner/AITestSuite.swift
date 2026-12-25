@@ -156,9 +156,20 @@ public enum AITestSuite {
             let rawModelJSON = """
             {
               "sceneType": "sunset_portrait",
-              "compositionScore": 142,
-              "tip": "向右移半步避开背景路灯，机位略低更显修长",
+              "compositionScore": 74,
+              "tip": "往右移",
               "guideBox": { "x": 0.80, "y": -0.20, "w": 0.50, "h": 0.60 },
+              "guidance": {
+                "direction": "right",
+                "amount": "small",
+                "currentSubjectPoint": { "x": 0.42, "y": 0.48 },
+                "targetPoint": { "x": 0.52, "y": 0.46 },
+                "pitchDeltaDegrees": 0.5,
+                "rollDeltaDegrees": 0.0,
+                "yawDeltaDegrees": 4.5,
+                "shortLabel": "往右移",
+                "isAligned": false
+              },
               "hardware": {
                 "mode": "aperturePriority",
                 "zoomFactor": 2.0,
@@ -171,7 +182,7 @@ public enum AITestSuite {
                 "focusPoint": { "x": 0.51, "y": 1.25 },
                 "focusLensPosition": null
               },
-              "suggestedPresetName": "日落暖金胶片",
+              "suggestedPresetName": "温柔日落",
               "livePreviewRecipe": null
             }
             """
@@ -251,7 +262,14 @@ public enum AITestSuite {
             }
 
             try assertEqual(decision.sceneType, "sunset_portrait")
-            try assertEqual(decision.compositionScore, 100)
+            try assertEqual(decision.compositionScore, 74)
+            try assertEqual(decision.tip, "往右移")
+            let guidance = try assertNotNil(decision.guidance)
+            try assertEqual(guidance.direction, .right)
+            try assertEqual(guidance.amount, .small)
+            try assertEqual(guidance.shortLabel, "往右移")
+            try assertFalse(guidance.isAligned)
+            try assertEqual(guidance.yawDeltaDegrees, 4.5, accuracy: 0.0001)
             try assertEqual(decision.hardware.mode, .aperturePriority)
             try assertEqual(decision.hardware.zoomFactor, 2.0)
             try assertEqual(decision.hardware.evBias, -0.7)
@@ -495,13 +513,13 @@ public enum AITestSuite {
 
         await runner.runAsync("DeepSeekClientTests.markdownWrappedAndThinkPrefixedJSONRecovery") {
             let messyResponse = """
-            <think>Evaluating sunset exposure and composition...</think>
+            <think>Evaluating sunset lighting and framing...</think>
             Here is your photography direction:
             ```json
             {
               "sceneType": "golden_hour",
-              "compositionScore": 88,
-              "tip": "保留 {黄金分割} \\"暖光\\" 剪影",
+              "compositionScore": 72,
+              "tip": "保留 {金色} \\"暖光\\" 剪影",
               "hardware": { "mode": "autoWithBias", "evBias": -0.3 }
             }
             ```
@@ -522,8 +540,8 @@ public enum AITestSuite {
             )
 
             try assertEqual(decision.sceneType, "golden_hour")
-            try assertEqual(decision.compositionScore, 88)
-            try assertEqual(decision.tip, #"保留 {黄金分割} "暖光" 剪影"#)
+            try assertEqual(decision.compositionScore, 72)
+            try assertEqual(decision.tip, #"保留 {金色} "暖光" 剪影"#)
             try assertEqual(decision.hardware.evBias, -0.3)
         }
 
@@ -856,6 +874,192 @@ public enum AITestSuite {
             try assertTrue(ok)
             try assertEqual(capturedAuth.get(), "Bearer sk-updated-live")
             try assertEqual(capturedModel.get(), "deepseek-flash-custom")
+        }
+
+        await runner.runAsync("DeepSeekClientTests.spatialGuidanceClampingAutoAlignAndJargonSanitization") {
+            let img = try makeSyntheticPNGData(width: 400, height: 300)
+
+            let jargonJSON = """
+            {
+              "sceneType": "street_portrait",
+              "compositionScore": 65,
+              "tip": "按三分法黄金分割调整构图和高光曝光",
+              "guidance": {
+                "direction": "left",
+                "amount": "medium",
+                "currentSubjectPoint": { "x": 1.4, "y": -0.2 },
+                "targetPoint": { "x": -0.3, "y": 1.5 },
+                "pitchDeltaDegrees": 65.0,
+                "rollDeltaDegrees": -90.0,
+                "yawDeltaDegrees": -42.0,
+                "shortLabel": "三分法构图",
+                "isAligned": false
+              },
+              "hardware": { "mode": "autoWithBias", "evBias": -0.3 }
+            }
+            """
+            let (jargonClient, jargonHost, _) = makeMockClient { request, _ in
+                return try makeChatCompletionResponse(content: jargonJSON, url: request.url!)
+            }
+            defer { AIMockURLProtocol.unregisterHandler(for: jargonHost) }
+
+            let sanitized = try await jargonClient.analyzeViewfinder(
+                imageData: img,
+                telemetry: .neutral,
+                capabilities: .iPhone16Main,
+                userIntent: nil
+            )
+            let g1 = try assertNotNil(sanitized.guidance)
+            try assertEqual(g1.direction, .left)
+            try assertEqual(g1.amount, .medium)
+            try assertEqual(g1.shortLabel, "往左移")
+            try assertEqual(sanitized.tip, "往左移")
+            try assertFalse(PromptBuilder.containsBannedJargon(g1.shortLabel))
+            try assertFalse(PromptBuilder.containsBannedJargon(sanitized.tip))
+            try assertEqual(g1.pitchDeltaDegrees, 30.0, accuracy: 0.0001)
+            try assertEqual(g1.rollDeltaDegrees, -30.0, accuracy: 0.0001)
+            try assertEqual(g1.yawDeltaDegrees, -30.0, accuracy: 0.0001)
+            try assertEqual(g1.currentSubjectPoint, NormalizedPoint(x: 1.0, y: 0.0))
+            try assertEqual(g1.targetPoint, NormalizedPoint(x: 0.0, y: 1.0))
+
+            let alignedJSON = """
+            {
+              "sceneType": "portrait",
+              "compositionScore": 142,
+              "tip": "往右移一点",
+              "guidance": {
+                "direction": "right",
+                "amount": "small",
+                "pitchDeltaDegrees": 4.0,
+                "rollDeltaDegrees": 0.0,
+                "yawDeltaDegrees": 5.0,
+                "shortLabel": "往右移",
+                "isAligned": false
+              },
+              "hardware": { "mode": "autoWithBias" }
+            }
+            """
+            let (alignedClient, alignedHost, _) = makeMockClient { request, _ in
+                return try makeChatCompletionResponse(content: alignedJSON, url: request.url!)
+            }
+            defer { AIMockURLProtocol.unregisterHandler(for: alignedHost) }
+
+            let aligned = try await alignedClient.analyzeViewfinder(
+                imageData: img,
+                telemetry: .neutral,
+                capabilities: .iPhone18ProMain,
+                userIntent: nil
+            )
+            try assertEqual(aligned.compositionScore, 100)
+            let g2 = try assertNotNil(aligned.guidance)
+            try assertEqual(g2.direction, .holdStill)
+            try assertEqual(g2.amount, .none)
+            try assertTrue(g2.isAligned)
+            try assertEqual(g2.shortLabel, "完美")
+            try assertEqual(aligned.tip, "完美")
+        }
+
+        runner.run("DeepSeekClientTests.promptsEnforceV2SpatialGuidanceAndBanJargon") {
+            let directorPrompt = PromptBuilder.directorSystemPrompt
+            for requiredToken in [
+                "guidance", "shortLabel", "isAligned",
+                "currentSubjectPoint", "targetPoint",
+                "pitchDeltaDegrees", "rollDeltaDegrees", "yawDeltaDegrees",
+                "compositionScore >= 82"
+            ] {
+                try assertTrue(
+                    directorPrompt.contains(requiredToken),
+                    "directorSystemPrompt missing token: \(requiredToken)"
+                )
+            }
+            for jargon in PromptBuilder.bannedPhotographyJargon {
+                try assertTrue(
+                    directorPrompt.contains(jargon),
+                    "directorSystemPrompt must explicitly ban jargon: \(jargon)"
+                )
+            }
+            for direction in MoveDirection.allCases {
+                try assertTrue(
+                    directorPrompt.contains(direction.defaultShortLabel),
+                    "directorSystemPrompt missing allowed label: \(direction.defaultShortLabel)"
+                )
+            }
+
+            let directorMarker = try assertNotNil(directorPrompt.range(of: "EXAMPLE OUTPUT:"))
+            let directorExample = try JSONSanitizer.decode(
+                DirectorDecision.self,
+                from: String(directorPrompt[directorMarker.upperBound...])
+            )
+            let exampleGuidance = try assertNotNil(directorExample.guidance)
+            try assertEqual(directorExample.tip, exampleGuidance.shortLabel)
+            try assertFalse(PromptBuilder.containsBannedJargon(exampleGuidance.shortLabel))
+            try assertFalse(PromptBuilder.containsBannedJargon(directorExample.tip))
+            try assertNil(directorExample.hardware.zoomFactor)
+
+            let darkroomMarker = try assertNotNil(PromptBuilder.darkroomSystemPrompt.range(of: "EXAMPLE OUTPUT:"))
+            let darkroomExample = try JSONSanitizer.decode(
+                ColorRecipe.self,
+                from: String(PromptBuilder.darkroomSystemPrompt[darkroomMarker.upperBound...])
+            )
+            try assertFalse(PromptBuilder.containsBannedJargon(darkroomExample.styleName))
+            try assertFalse(PromptBuilder.containsBannedJargon(darkroomExample.explanation))
+
+            let burstMarker = try assertNotNil(PromptBuilder.burstSelectionSystemPrompt.range(of: "EXAMPLE OUTPUT:"))
+            let burstExample = try JSONSanitizer.decode(
+                BurstSelectionResult.self,
+                from: String(PromptBuilder.burstSelectionSystemPrompt[burstMarker.upperBound...])
+            )
+            try assertFalse(PromptBuilder.containsBannedJargon(burstExample.summary))
+            for rank in burstExample.rankings {
+                try assertFalse(PromptBuilder.containsBannedJargon(rank.note))
+            }
+        }
+
+        runner.run("DeepSeekClientTests.deepSeekErrorDescriptionsArePlainChinese") {
+            try assertEqual(DeepSeekError.missingAPIKey.errorDescription, "请先在设置中填写 AI 密钥")
+            try assertEqual(DeepSeekError.unauthorized(message: "Invalid").errorDescription, "AI 密钥无效，请在设置中检查")
+            try assertEqual(DeepSeekError.networkError("offline").errorDescription, "当前无网络，滤镜和拍照仍可正常使用")
+            try assertEqual(DeepSeekError.timeout.errorDescription, "AI 响应超时，再点一下试试")
+            try assertEqual(
+                DeepSeekError.rateLimited(retryAfterSeconds: nil, message: nil).errorDescription,
+                "请求太频繁了，稍等几秒再试"
+            )
+            try assertEqual(
+                DeepSeekError.rateLimited(retryAfterSeconds: 15, message: "429").errorDescription,
+                "请求太频繁了，请 15 秒后再试"
+            )
+            try assertEqual(DeepSeekError.emptyResponse.errorDescription, "AI 这次没看清画面，再试一次")
+            try assertEqual(DeepSeekError.invalidJSON(rawContent: "{", reason: "bad").errorDescription, "AI 这次没看清画面，再试一次")
+            try assertEqual(DeepSeekError.decodingFailed(rawContent: "{}", reason: "type").errorDescription, "AI 这次没看清画面，再试一次")
+
+            let allErrors: [DeepSeekError] = [
+                .missingAPIKey,
+                .invalidBaseURL("bad://url"),
+                .invalidRequest("empty"),
+                .imageEncodingFailed("bad image"),
+                .cancelled,
+                .timeout,
+                .networkError("NSURLErrorNotConnectedToInternet"),
+                .unauthorized(message: "401 invalid_api_key"),
+                .forbidden(message: "403 forbidden"),
+                .rateLimited(retryAfterSeconds: 10, message: "429"),
+                .serverError(statusCode: 500, message: "Internal Server Error"),
+                .httpError(statusCode: 400, message: "Bad Request"),
+                .emptyResponse,
+                .invalidJSON(rawContent: "", reason: "Unexpected EOF"),
+                .decodingFailed(rawContent: "", reason: "Key not found")
+            ]
+            let bannedRawTerms = ["DeepSeek", "HTTP", "JSON", "API key", "401", "429", "500", "timeout", "NSURLError"]
+            for err in allErrors {
+                let text = err.errorDescription ?? ""
+                try assertFalse(text.isEmpty)
+                for raw in bannedRawTerms {
+                    try assertFalse(
+                        text.localizedCaseInsensitiveContains(raw),
+                        "DeepSeekError leaked raw term '\(raw)': \(text)"
+                    )
+                }
+            }
         }
     }
 

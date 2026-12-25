@@ -5,16 +5,19 @@ import LuminaCore
 /// Coordinates iPhone 16 & iPhone 18 Pro hardware Camera Control (`AVCaptureControl`) bindings
 /// directly against `AVCaptureSession`.
 ///
-/// Managed controls (all synchronized cleanly on `sessionQueue`):
-/// 1. `AVCaptureSystemZoomSlider`: native optical/digital zoom control.
-/// 2. `AVCaptureSystemExposureBiasSlider`: native EV compensation control.
-/// 3. Custom `AVCaptureIndexPicker` (Aperture): dynamically mounted ONLY when the active lens
-///    supports physical variable aperture (e.g. iPhone 18 Pro main camera: `ƒ/1.48 / ƒ/1.8 / ƒ/2.8 / ƒ/4.0`).
-/// 4. Custom `AVCaptureIndexPicker` (Presets): cycles user-pinned real-time AI film recipes.
+/// Crash-safety guarantees (P0-1 & P0-4 fixes):
+/// - Every read/write to `AVCaptureIndexPicker.selectedIndex` runs strictly on `actionQueue`
+///   (never off-queue) and is bounds-checked against `0 ..< picker.numberOfIndexes` plus
+///   active picker identity, eliminating the AVFoundation `NSInvalidArgumentException` crash
+///   when tapping filter pills or aperture stops.
+/// - `AVCaptureSystemZoomSlider` is guarded by `videoMaxZoomFactor > 1.0`,
+///   `minAvailableVideoZoomFactor < maxAvailableVideoZoomFactor`, and
+///   `systemRecommendedVideoZoomRange != nil` (safe on 1x-only front cameras).
+/// - `AVCaptureSystemExposureBiasSlider` is guarded by `minExposureTargetBias < maxExposureTargetBias`.
 @available(iOS 18.0, *)
 public final class CameraControlManager: NSObject, @unchecked Sendable {
 
-    // MARK: - Callbacks (invoked on MainActor / actionQueue)
+    // MARK: - Callbacks (invoked on `actionQueue`; callers dispatch UI work to `@MainActor`)
 
     /// Invoked when the user picks a physical aperture stop from Camera Control on iPhone 18 Pro.
     public var onApertureStopSelected: (@Sendable (Float) -> Void)?
@@ -34,6 +37,7 @@ public final class CameraControlManager: NSObject, @unchecked Sendable {
 
     private let sessionQueue: DispatchQueue
     private let actionQueue: DispatchQueue
+    private let usesSharedSessionActionQueue: Bool
 
     private var zoomSlider: AVCaptureSystemZoomSlider?
     private var exposureBiasSlider: AVCaptureSystemExposureBiasSlider?
@@ -45,12 +49,17 @@ public final class CameraControlManager: NSObject, @unchecked Sendable {
 
     // MARK: - Initialization
 
+    /// Initializes Camera Control management. Passing `actionQueue: sessionQueue` (default) keeps
+    /// session configuration, control state, and `AVCaptureIndexPicker.selectedIndex` strictly
+    /// confined to a single serial queue with zero cross-queue races.
     public init(
         sessionQueue: DispatchQueue,
-        actionQueue: DispatchQueue = .main
+        actionQueue: DispatchQueue? = nil
     ) {
         self.sessionQueue = sessionQueue
-        self.actionQueue = actionQueue
+        let resolvedActionQueue = actionQueue ?? sessionQueue
+        self.actionQueue = resolvedActionQueue
+        self.usesSharedSessionActionQueue = (resolvedActionQueue === sessionQueue)
         super.init()
     }
 
@@ -95,18 +104,22 @@ public final class CameraControlManager: NSObject, @unchecked Sendable {
         // Attach controls delegate on sessionQueue for deterministic lifecycle events.
         session.setControlsDelegate(self, queue: sessionQueue)
 
-        // 1. System Zoom Slider
-        let zoom = AVCaptureSystemZoomSlider(device: device)
-        if session.canAddControl(zoom) {
-            session.addControl(zoom)
-            zoomSlider = zoom
+        // 1. System Zoom Slider (only when the active camera/format genuinely supports zooming)
+        if Self.supportsZoomSlider(for: device) {
+            let zoom = AVCaptureSystemZoomSlider(device: device)
+            if session.canAddControl(zoom) {
+                session.addControl(zoom)
+                zoomSlider = zoom
+            }
         }
 
-        // 2. System Exposure Bias Slider
-        let exposure = AVCaptureSystemExposureBiasSlider(device: device)
-        if session.canAddControl(exposure) {
-            session.addControl(exposure)
-            exposureBiasSlider = exposure
+        // 2. System Exposure Bias Slider (only when EV bias range is non-degenerate)
+        if device.minExposureTargetBias < device.maxExposureTargetBias {
+            let exposure = AVCaptureSystemExposureBiasSlider(device: device)
+            if session.canAddControl(exposure) {
+                session.addControl(exposure)
+                exposureBiasSlider = exposure
+            }
         }
 
         // 3. Physical Variable Aperture Picker (iPhone 18 Pro main lens only)
@@ -155,7 +168,7 @@ public final class CameraControlManager: NSObject, @unchecked Sendable {
         let targetStops = capabilities.supportsVariableAperture ? capabilities.supportedApertureStops : []
         if targetStops == currentApertureStops {
             if let currentAperture = currentAperture {
-                syncSelectedApertureLocked(currentAperture)
+                syncSelectedApertureOnSessionQueue(currentAperture)
             }
             return
         }
@@ -195,7 +208,7 @@ public final class CameraControlManager: NSObject, @unchecked Sendable {
 
         if sameList {
             if let selectedPresetID = selectedPresetID {
-                syncSelectedPresetLocked(id: selectedPresetID)
+                syncSelectedPresetOnSessionQueue(id: selectedPresetID)
             }
             return
         }
@@ -221,17 +234,17 @@ public final class CameraControlManager: NSObject, @unchecked Sendable {
         }
     }
 
-    /// Synchronizes the aperture picker index when aperture is changed from AI Director or UI.
+    /// Synchronizes the aperture picker index safely on `actionQueue` when changed from AI Director or UI.
     public func syncSelectedAperture(_ aperture: Float) {
         sessionQueue.async { [weak self] in
-            self?.syncSelectedApertureLocked(aperture)
+            self?.syncSelectedApertureOnSessionQueue(aperture)
         }
     }
 
-    /// Synchronizes the preset picker index when a preset is selected from the viewfinder strip.
+    /// Synchronizes the preset picker index safely on `actionQueue` when changed from the viewfinder strip.
     public func syncSelectedPreset(id: UUID) {
         sessionQueue.async { [weak self] in
-            self?.syncSelectedPresetLocked(id: id)
+            self?.syncSelectedPresetOnSessionQueue(id: id)
         }
     }
 
@@ -253,7 +266,15 @@ public final class CameraControlManager: NSObject, @unchecked Sendable {
         currentPinnedPresets = []
     }
 
-    // MARK: - Private Builders & Sync
+    // MARK: - Private Builders & Strict Queue-Confined Sync
+
+    private static func supportsZoomSlider(for device: AVCaptureDevice) -> Bool {
+        guard device.activeFormat.videoMaxZoomFactor > 1.0,
+              device.minAvailableVideoZoomFactor < device.maxAvailableVideoZoomFactor else {
+            return false
+        }
+        return device.activeFormat.systemRecommendedVideoZoomRange != nil
+    }
 
     private func makeAperturePicker(
         stops: [Float],
@@ -266,7 +287,11 @@ public final class CameraControlManager: NSObject, @unchecked Sendable {
             localizedIndexTitles: titles
         )
         picker.accessibilityIdentifier = "lumina.cameraControl.aperture"
-        picker.selectedIndex = nearestStopIndex(to: currentAperture, in: stops)
+
+        let initialIndex = nearestStopIndex(to: currentAperture, in: stops)
+        if initialIndex >= 0 && initialIndex < picker.numberOfIndexes {
+            picker.selectedIndex = initialIndex
+        }
 
         let capturedStops = stops
         picker.setActionQueue(actionQueue) { [weak self] selectedIndex in
@@ -286,16 +311,21 @@ public final class CameraControlManager: NSObject, @unchecked Sendable {
             return trimmed.isEmpty ? "原图" : trimmed
         }
         let picker = AVCaptureIndexPicker(
-            "滤镜预设",
+            "滤镜",
             symbolName: "camera.filters",
             localizedIndexTitles: titles
         )
         picker.accessibilityIdentifier = "lumina.cameraControl.presets"
+
+        let initialIndex: Int
         if let targetID = selectedPresetID,
            let idx = presets.firstIndex(where: { $0.id == targetID }) {
-            picker.selectedIndex = idx
+            initialIndex = idx
         } else {
-            picker.selectedIndex = 0
+            initialIndex = 0
+        }
+        if initialIndex >= 0 && initialIndex < picker.numberOfIndexes {
+            picker.selectedIndex = initialIndex
         }
 
         let capturedPresets = presets
@@ -306,21 +336,41 @@ public final class CameraControlManager: NSObject, @unchecked Sendable {
         return picker
     }
 
-    private func syncSelectedApertureLocked(_ aperture: Float) {
+    private func syncSelectedApertureOnSessionQueue(_ aperture: Float) {
         guard let picker = aperturePicker, !currentApertureStops.isEmpty else { return }
-        let index = nearestStopIndex(to: aperture, in: currentApertureStops)
-        if picker.selectedIndex != index {
-            picker.selectedIndex = index
-        }
+        let targetIndex = nearestStopIndex(to: aperture, in: currentApertureStops)
+        applySelectedIndexOnActionQueue(picker: picker, index: targetIndex, isAperturePicker: true)
     }
 
-    private func syncSelectedPresetLocked(id: UUID) {
+    private func syncSelectedPresetOnSessionQueue(id: UUID) {
         guard let picker = presetPicker,
-              let index = currentPinnedPresets.firstIndex(where: { $0.id == id }) else {
+              let targetIndex = currentPinnedPresets.firstIndex(where: { $0.id == id }) else {
             return
         }
-        if picker.selectedIndex != index {
-            picker.selectedIndex = index
+        applySelectedIndexOnActionQueue(picker: picker, index: targetIndex, isAperturePicker: false)
+    }
+
+    /// Guarantees `AVCaptureIndexPicker.selectedIndex` is ONLY read/mutated on `actionQueue`
+    /// with active picker identity and `0 ..< picker.numberOfIndexes` bounds validation.
+    private func applySelectedIndexOnActionQueue(
+        picker: AVCaptureIndexPicker,
+        index: Int,
+        isAperturePicker: Bool
+    ) {
+        let mutate: @Sendable () -> Void = { [weak self, weak picker] in
+            guard let self = self, let picker = picker else { return }
+            let currentActive = isAperturePicker ? self.aperturePicker : self.presetPicker
+            guard currentActive === picker else { return }
+            guard index >= 0 && index < picker.numberOfIndexes else { return }
+            if picker.selectedIndex != index {
+                picker.selectedIndex = index
+            }
+        }
+
+        if usesSharedSessionActionQueue {
+            mutate()
+        } else {
+            actionQueue.async(execute: mutate)
         }
     }
 
@@ -340,7 +390,6 @@ public final class CameraControlManager: NSObject, @unchecked Sendable {
     }
 
     private func sanitizePinnedPresets(_ presets: [UserPresetDTO]) -> [UserPresetDTO] {
-        // Deduplicate by ID while preserving display order; keep up to 12 items for ergonomic wheel scrolling.
         var seen = Set<UUID>()
         var result: [UserPresetDTO] = []
         for preset in presets {

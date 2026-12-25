@@ -489,6 +489,196 @@ public enum GradingTestSuite {
                 try assertEqual(subject.extent, blank.extent)
             }
         }
+
+        // 18. All 6 Built-In Presets on CIImage & Portrait 1080x1440 CVPixelBuffer at strengths 0.0 / 0.5 / 1.0
+        runner.run("GradingEngineTests.testAllBuiltInPresetsOnCIImageAndPortraitPixelBufferAtMultipleStrengths") {
+            let presets = UserPresetDTO.builtInPresets
+            try assertEqual(presets.count, 6)
+
+            let ciInput = CIImage(cgImage: makeSolidCGImage(width: 160, height: 213, r: 210, g: 140, b: 95))
+            let portraitBuffer = try makePortraitScenePixelBuffer(width: 1080, height: 1440)
+            let strengths: [Double] = [0.0, 0.5, 1.0]
+
+            for (index, preset) in presets.enumerated() {
+                for strength in strengths {
+                    let interpolated = preset.recipe.interpolated(strength: strength)
+
+                    let ciOut = engine.renderPreview(
+                        ciImage: ciInput,
+                        recipe: interpolated,
+                        applyGeometry: false,
+                        frameSeed: index + 1
+                    )
+                    try assertFalse(ciOut.extent.isEmpty)
+                    try assertFalse(ciOut.extent.isInfinite)
+                    try assertEqual(Double(ciOut.extent.width), 160.0, accuracy: 0.5)
+                    try assertEqual(Double(ciOut.extent.height), 213.0, accuracy: 0.5)
+
+                    let ciCG = try engine.createCGImage(from: ciOut)
+                    try assertEqual(ciCG.width, 160)
+                    try assertEqual(ciCG.height, 213)
+                    try assertEqual(ciCG.colorSpace?.name as String?, CGColorSpace.displayP3 as String)
+
+                    let pbOut = engine.renderPreview(
+                        pixelBuffer: portraitBuffer,
+                        recipe: interpolated,
+                        applyGeometry: false,
+                        frameSeed: index * 7 + Int(strength * 10)
+                    )
+                    try assertFalse(pbOut.extent.isEmpty)
+                    try assertFalse(pbOut.extent.isInfinite)
+                    try assertEqual(Double(pbOut.extent.width), 1080.0, accuracy: 0.5)
+                    try assertEqual(Double(pbOut.extent.height), 1440.0, accuracy: 0.5)
+
+                    if strength == 1.0 || strength == 0.0 {
+                        let pbCG = try engine.createCGImage(from: pbOut)
+                        try assertEqual(pbCG.width, 1080)
+                        try assertEqual(pbCG.height, 1440)
+                        try assertEqual(pbCG.colorSpace?.name as String?, CGColorSpace.displayP3 as String)
+                    }
+
+                    if preset.name == "高级黑白" {
+                        let stats = sampleRegionStats(engine: engine, of: ciOut)
+                        if strength == 1.0 {
+                            try assertEqual(stats.meanR, stats.meanB, accuracy: 0.025)
+                        } else if strength == 0.0 {
+                            try assertGreaterThan(stats.meanR, stats.meanB + 0.20)
+                        }
+                    }
+                }
+            }
+        }
+
+        // 19. applyGeometry: false preserves 1080x1440 portrait viewfinder framing even for 16:9 cropped presets
+        runner.run("GradingEngineTests.testRenderPreviewApplyGeometryFalsePreservesPortraitDimensions") {
+            let portraitBuffer = try makePortraitScenePixelBuffer(width: 1080, height: 1440)
+            var croppedPreset = ColorRecipe.identity
+            croppedPreset.global.contrast = 1.12
+            croppedPreset.geometry = GeometryAdjustments(
+                straightenDegrees: -7.5,
+                aspectRatio: .ratio16x9,
+                cropCenterOffset: NormalizedPoint(x: 0.05, y: -0.05),
+                cropScale: 0.80
+            )
+
+            let liveOut = engine.renderPreview(
+                pixelBuffer: portraitBuffer,
+                recipe: croppedPreset,
+                applyGeometry: false
+            )
+            try assertEqual(Double(liveOut.extent.width), 1080.0, accuracy: 0.5)
+            try assertEqual(Double(liveOut.extent.height), 1440.0, accuracy: 0.5)
+
+            let liveCG = try engine.createCGImage(from: liveOut)
+            try assertEqual(liveCG.width, 1080)
+            try assertEqual(liveCG.height, 1440)
+
+            let croppedOut = engine.renderPreview(
+                pixelBuffer: portraitBuffer,
+                recipe: croppedPreset,
+                applyGeometry: true
+            )
+            try assertGreaterThan(Double(croppedOut.extent.width), Double(croppedOut.extent.height))
+            try assertEqual(Double(croppedOut.extent.width / croppedOut.extent.height), 16.0 / 9.0, accuracy: 0.03)
+        }
+
+        // 20. Animated frameSeed varies grain pattern per frame deterministically
+        runner.run("GradingEngineTests.testAnimatedFrameSeedVariesGrainPixelsPerFrame") {
+            let cg = makeSolidCGImage(width: 128, height: 128, r: 128, g: 128, b: 128)
+            let input = CIImage(cgImage: cg)
+
+            var grainyRecipe = ColorRecipe.identity
+            grainyRecipe.film.grainAmount = 0.65
+            grainyRecipe.film.grainSize = 1.1
+
+            let frame1 = engine.renderPreview(ciImage: input, recipe: grainyRecipe, frameSeed: 1)
+            let frame2 = engine.renderPreview(ciImage: input, recipe: grainyRecipe, frameSeed: 2)
+            let frame1Repeat = engine.renderPreview(ciImage: input, recipe: grainyRecipe, frameSeed: 1)
+            let frameNeg = engine.renderPreview(ciImage: input, recipe: grainyRecipe, frameSeed: -42)
+
+            let buf1 = renderFloatBuffer(engine: engine, of: frame1, rect: input.extent)
+            let buf2 = renderFloatBuffer(engine: engine, of: frame2, rect: input.extent)
+            let buf1Repeat = renderFloatBuffer(engine: engine, of: frame1Repeat, rect: input.extent)
+            let bufNeg = renderFloatBuffer(engine: engine, of: frameNeg, rect: input.extent)
+
+            var sqDiff12: Double = 0
+            var sqDiff11: Double = 0
+            var sqDiff1Neg: Double = 0
+            let pixelCount = 128 * 128
+            for i in 0..<pixelCount {
+                let d12 = Double(buf1[i * 4] - buf2[i * 4])
+                let d11 = Double(buf1[i * 4] - buf1Repeat[i * 4])
+                let d1n = Double(buf1[i * 4] - bufNeg[i * 4])
+                sqDiff12 += d12 * d12
+                sqDiff11 += d11 * d11
+                sqDiff1Neg += d1n * d1n
+            }
+            let rms12 = sqrt(sqDiff12 / Double(pixelCount))
+            let rms11 = sqrt(sqDiff11 / Double(pixelCount))
+            let rms1Neg = sqrt(sqDiff1Neg / Double(pixelCount))
+
+            try assertGreaterThan(rms12, 0.025, "Different frameSeed values must produce animated per-frame grain")
+            try assertGreaterThan(rms1Neg, 0.025, "Negative frameSeed must produce distinct valid grain without overflow")
+            try assertLessThan(rms11, 0.0005, "Identical frameSeed must remain deterministic")
+        }
+
+        // 21. Concurrent multi-task GPU rendering safety across all 6 built-in presets
+        await runner.runAsync("GradingEngineTests.testConcurrentMultiTaskRenderingSafety") {
+            let presets = UserPresetDTO.builtInPresets
+            let sharedEngine = GradingEngine()
+            let baseCG = makeSolidCGImage(width: 240, height: 320, r: 190, g: 150, b: 120)
+
+            try await withThrowingTaskGroup(of: (Int, Int, String?).self) { group in
+                for idx in 0..<(presets.count * 2) {
+                    let preset = presets[idx % presets.count]
+                    let strength = (idx < presets.count) ? 1.0 : 0.5
+                    let seed = idx + 100
+                    group.addTask {
+                        let recipe = preset.recipe.interpolated(strength: strength)
+                        let ciOut = sharedEngine.renderPreview(
+                            ciImage: CIImage(cgImage: baseCG),
+                            recipe: recipe,
+                            applyGeometry: false,
+                            frameSeed: seed
+                        )
+                        let cg = try sharedEngine.createCGImage(from: ciOut)
+                        return (cg.width, cg.height, cg.colorSpace?.name as String?)
+                    }
+                }
+
+                var completed = 0
+                for try await (w, h, colorSpaceName) in group {
+                    try assertEqual(w, 240)
+                    try assertEqual(h, 320)
+                    try assertEqual(colorSpaceName, CGColorSpace.displayP3 as String)
+                    completed += 1
+                }
+                try assertEqual(completed, presets.count * 2)
+            }
+        }
+
+        // 22. Quarter-res halation tiny extent fallback & non-finite parameter safety
+        runner.run("GradingEngineTests.testQuarterResHalationTinyExtentAndNonFiniteParameterSafety") {
+            let tinyCG = makeBrightSquareOnDarkCGImage(width: 12, height: 12, squareSize: 4)
+            let offsetTiny = CIImage(cgImage: tinyCG).transformed(by: CGAffineTransform(translationX: 30, y: 15))
+            let tinyOut = FilmEffects.applyHalation(offsetTiny, amount: 0.8)
+            try assertEqual(tinyOut.extent, offsetTiny.extent)
+            let tinyExport = try engine.createCGImage(from: tinyOut)
+            try assertEqual(tinyExport.width, 12)
+            try assertEqual(tinyExport.height, 12)
+
+            let base = CIImage(cgImage: makeSolidCGImage(width: 64, height: 64, r: 140, g: 140, b: 140))
+            let mask = makeLeftWhiteRightBlackMask(width: 64, height: 64)
+            let nanOut = engine.renderPreview(
+                ciImage: base,
+                recipe: UserPresetDTO.builtInPresets[3].recipe,
+                masks: SemanticMasks(subjectMask: mask),
+                virtualApertureBlurRadius: .nan
+            )
+            try assertFalse(nanOut.extent.isEmpty)
+            try assertFalse(nanOut.extent.isInfinite)
+            try assertEqual(nanOut.extent, base.extent)
+        }
     }
 
     // MARK: - Synthetic Fixture Helpers
@@ -708,6 +898,58 @@ public enum GradingTestSuite {
             }
         }
         return pixelBuffer
+    }
+
+    private static func makePortraitScenePixelBuffer(width: Int = 1080, height: Int = 1440) throws -> CVPixelBuffer {
+        var buffer: CVPixelBuffer?
+        let status = CVPixelBufferCreate(
+            kCFAllocatorDefault,
+            width,
+            height,
+            kCVPixelFormatType_32BGRA,
+            nil,
+            &buffer
+        )
+        try assertEqual(status, kCVReturnSuccess)
+        let pixelBuffer = try assertNotNil(buffer)
+        CVPixelBufferLockBaseAddress(pixelBuffer, [])
+        defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, []) }
+        let base = CVPixelBufferGetBaseAddress(pixelBuffer)!.assumingMemoryBound(to: UInt8.self)
+        let bytesPerRow = CVPixelBufferGetBytesPerRow(pixelBuffer)
+        for y in 0..<height {
+            let row = base.advanced(by: y * bytesPerRow)
+            let isBrightBand = y < height / 6
+            let isDarkBand = y > (height * 5) / 6
+            for x in 0..<width {
+                let p = row.advanced(by: x * 4)
+                if isBrightBand {
+                    p[0] = 248; p[1] = 250; p[2] = 255; p[3] = 255
+                } else if isDarkBand {
+                    p[0] = 28; p[1] = 24; p[2] = 22; p[3] = 255
+                } else {
+                    p[0] = 95; p[1] = 140; p[2] = 210; p[3] = 255
+                }
+            }
+        }
+        return pixelBuffer
+    }
+
+    private static func renderFloatBuffer(engine: GradingEngine, of image: CIImage, rect: CGRect) -> [Float] {
+        let bounds = rect.integral
+        let w = max(1, Int(bounds.width))
+        let h = max(1, Int(bounds.height))
+        var rgba = [Float](repeating: 0, count: w * h * 4)
+        rgba.withUnsafeMutableBytes { raw in
+            engine.context.render(
+                image,
+                toBitmap: raw.baseAddress!,
+                rowBytes: w * 4 * MemoryLayout<Float>.stride,
+                bounds: bounds,
+                format: .RGBAf,
+                colorSpace: engine.outputColorSpace
+            )
+        }
+        return rgba
     }
 
     private static func sampleRegionStats(

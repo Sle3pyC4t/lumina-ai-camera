@@ -13,7 +13,7 @@ public enum CoreTestSuite {
     // MARK: - ExposureSolver Tests (14)
 
     private static func runExposureSolverTests(_ runner: inout TestRunner) {
-        runner.run("ExposureSolver.testTargetLinearExposureFactorFormula") {
+        runner.run("Core.ExposureSolver.testTargetLinearExposureFactorFormula") {
             let telemetry = CameraTelemetry(
                 iso: 100,
                 shutterSeconds: 1.0 / 120.0,
@@ -29,7 +29,7 @@ public enum CoreTestSuite {
             try assertEqual(kTarget, kCur * 0.5, accuracy: 1e-9)
         }
 
-        runner.run("ExposureSolver.testAutoWithBiasClampsBiasZoomFocusAndWhiteBalance") {
+        runner.run("Core.ExposureSolver.testAutoWithBiasClampsBiasZoomFocusAndWhiteBalance") {
             let telemetry = CameraTelemetry(
                 iso: 100,
                 shutterSeconds: 1.0 / 250.0,
@@ -58,7 +58,7 @@ public enum CoreTestSuite {
             try assertEqual(plan.exposureDeltaEV, 0.0, accuracy: 1e-9)
         }
 
-        runner.run("ExposureSolver.testAperturePrioritySnapsToPhone18ProPhysicalStops") {
+        runner.run("Core.ExposureSolver.testAperturePrioritySnapsToPhone18ProPhysicalStops") {
             let telemetry = CameraTelemetry(
                 iso: 100,
                 shutterSeconds: 1.0 / 500.0,
@@ -94,7 +94,7 @@ public enum CoreTestSuite {
             try assertEqual(plan.exposureDeltaEV, 0.0, accuracy: 1e-4)
         }
 
-        runner.run("ExposureSolver.testAperturePrioritySnapsAllBoundaryStopsOniPhone18Pro") {
+        runner.run("Core.ExposureSolver.testAperturePrioritySnapsAllBoundaryStopsOniPhone18Pro") {
             let profile = CameraCapabilityProfile.iPhone18ProMain
             try assertEqual(profile.nearestSupportedAperture(to: 1.2), 1.48)
             try assertEqual(profile.nearestSupportedAperture(to: 1.48), 1.48)
@@ -104,7 +104,7 @@ public enum CoreTestSuite {
             try assertEqual(profile.nearestSupportedAperture(to: 8.0), 4.0)
         }
 
-        runner.run("ExposureSolver.testAperturePriorityDimSceneEnforcesHandheldSafeShutterAndRaisesISO") {
+        runner.run("Core.ExposureSolver.testAperturePriorityDimSceneEnforcesHandheldSafeShutterAndRaisesISO") {
             let telemetry = CameraTelemetry(
                 iso: 800,
                 shutterSeconds: 1.0 / 30.0,
@@ -133,7 +133,7 @@ public enum CoreTestSuite {
             try assertEqual(plan.exposureDeltaEV, 0.0, accuracy: 1e-3)
         }
 
-        runner.run("ExposureSolver.testAperturePriorityOniPhone16RoutesShallowDoFToVirtualBokeh") {
+        runner.run("Core.ExposureSolver.testAperturePriorityOniPhone16RoutesShallowDoFToVirtualBokeh") {
             let telemetry = CameraTelemetry(
                 iso: 100,
                 shutterSeconds: 1.0 / 200.0,
@@ -167,7 +167,7 @@ public enum CoreTestSuite {
             try assertEqual(plan.exposureDeltaEV, 0.0, accuracy: 1e-4)
         }
 
-        runner.run("ExposureSolver.testAperturePriorityOniPhone18ProTelephotoAndUltraWideRoutesToVirtualBokeh") {
+        runner.run("Core.ExposureSolver.testAperturePriorityOniPhone18ProTelephotoAndUltraWideRoutesToVirtualBokeh") {
             let teleTelemetry = CameraTelemetry(
                 iso: 200,
                 shutterSeconds: 1.0 / 250.0,
@@ -207,7 +207,7 @@ public enum CoreTestSuite {
             try assertEqual(ExposureSolver.virtualBokehBlurRadius(forVirtualAperture: 4.0), 0.0, accuracy: 1e-9)
         }
 
-        runner.run("ExposureSolver.testShutterPrioritySlowShutterClosesVariableApertureOniPhone18Pro") {
+        runner.run("Core.ExposureSolver.testShutterPrioritySlowShutterClosesVariableApertureOniPhone18Pro") {
             let telemetry = CameraTelemetry(
                 iso: 50,
                 shutterSeconds: 1.0 / 400.0,
@@ -231,7 +231,7 @@ public enum CoreTestSuite {
             try assertEqual(plan.exposureDeltaEV, 0.0, accuracy: 1e-3)
         }
 
-        runner.run("ExposureSolver.testShutterPriorityFastShutterOpensVariableApertureOniPhone18Pro") {
+        runner.run("Core.ExposureSolver.testShutterPriorityFastShutterOpensVariableApertureOniPhone18Pro") {
             let telemetry = CameraTelemetry(
                 iso: 1600,
                 shutterSeconds: 1.0 / 60.0,
@@ -251,7 +251,7 @@ public enum CoreTestSuite {
             try assertEqual(plan.exposureDeltaEV, 0.0, accuracy: 1e-3)
         }
 
-        runner.run("ExposureSolver.testShutterPriorityClampsISOAndShutterOnFixedApertureLens") {
+        runner.run("Core.ExposureSolver.testShutterPriorityClampsISOAndShutterOnFixedApertureLens") {
             let telemetry = CameraTelemetry(iso: 34, shutterSeconds: 1.0 / 2000.0, aperture: 1.6)
             let command = HardwareControlCommand(mode: .shutterPriority, targetShutterSeconds: 1.0 / 15.0)
             let plan = ExposureSolver.solve(command: command, telemetry: telemetry, capabilities: .iPhone16Main)
@@ -266,7 +266,7 @@ public enum CoreTestSuite {
             try assertGreaterThan(plan.exposureDeltaEV, 5.0)
         }
 
-        runner.run("ExposureSolver.testManualModeAppliesExactSettingsAndClampsExtremeValues") {
+        runner.run("Core.ExposureSolver.testManualModeAppliesExactSettingsAndClampsExtremeValues") {
             let telemetry = CameraTelemetry.neutral
             let validManual = HardwareControlCommand(
                 mode: .manual,
@@ -314,7 +314,7 @@ public enum CoreTestSuite {
             try assertNil(a2)
         }
 
-        runner.run("ExposureSolver.testWhiteBalanceValidationAndRGBGainClamping") {
+        runner.run("Core.ExposureSolver.testWhiteBalanceValidationAndRGBGainClamping") {
             let clamped = ExposureSolver.clampWhiteBalanceGains(
                 RGBGains(red: 0.2, green: -3.0, blue: 9.5),
                 maxGain: 4.0
@@ -340,7 +340,7 @@ public enum CoreTestSuite {
             try assertEqual(extremeWB.tint, 0.0)
         }
 
-        runner.run("ExposureSolver.testDynamicCapabilityProbingDetectsVariableVsFixedAperture") {
+        runner.run("Core.ExposureSolver.testDynamicCapabilityProbingDetectsVariableVsFixedAperture") {
             let probedVariable = CameraCapabilityProfile.fromDynamicProbe(
                 deviceClass: "ProbedMain",
                 availableZoomFactors: [0.5, 1.0, 2.0, 4.0, 8.0],
@@ -375,7 +375,7 @@ public enum CoreTestSuite {
             try assertEqual(probedFixed.fixedAperture, 1.6)
         }
 
-        runner.run("Storage.testInMemorySecretStoreCRUD") {
+        runner.run("Core.Storage.testInMemorySecretStoreCRUD") {
             let store = InMemorySecretStore()
             try assertNil(try store.readDeepSeekAPIKey())
             try store.saveDeepSeekAPIKey("sk-test-12345")
@@ -393,7 +393,7 @@ public enum CoreTestSuite {
         let decoder = JSONDecoder()
         let encoder = JSONEncoder()
 
-        runner.run("ColorRecipeCodec.testDecodeSpecColorRecipeProtocolBAndRoundTrip") {
+        runner.run("Core.ColorRecipeCodec.testDecodeSpecColorRecipeProtocolBAndRoundTrip") {
             let json = """
             {
               "styleName": "富士 Classic Chrome 蓝调",
@@ -458,7 +458,7 @@ public enum CoreTestSuite {
             try assertEqual(roundTripped, recipe)
         }
 
-        runner.run("ColorRecipeCodec.testTolerantDecodingOfEmptyAndPartialColorRecipeJSON") {
+        runner.run("Core.ColorRecipeCodec.testTolerantDecodingOfEmptyAndPartialColorRecipeJSON") {
             let emptyRecipe = try decoder.decode(ColorRecipe.self, from: Data("{}".utf8))
             try assertEqual(emptyRecipe, .identity)
             try assertTrue(emptyRecipe.isIdentity)
@@ -494,12 +494,12 @@ public enum CoreTestSuite {
             try assertEqual(aliasRecipe.geometry.aspectRatio.numericRatio ?? 0, 16.0 / 9.0, accuracy: 1e-6)
         }
 
-        runner.run("ColorRecipeCodec.testInvalidRootJSONThrowsDecodingError") {
+        runner.run("Core.ColorRecipeCodec.testInvalidRootJSONThrowsDecodingError") {
             try assertThrows(try decoder.decode(ColorRecipe.self, from: Data("not-json".utf8)))
             try assertThrows(try decoder.decode(ColorRecipe.self, from: Data("[1, 2, 3]".utf8)))
         }
 
-        runner.run("ColorRecipeCodec.testExtremeAndNonFiniteColorRecipeValuesAreClamped") {
+        runner.run("Core.ColorRecipeCodec.testExtremeAndNonFiniteColorRecipeValuesAreClamped") {
             let extreme = ColorRecipe(
                 styleName: "   ",
                 explanation: "Extreme test",
@@ -557,7 +557,7 @@ public enum CoreTestSuite {
             try assertEqual(clamped.geometry.cropScale, 0.25)
         }
 
-        runner.run("DirectorDecisionCodec.testDecodeSpecDirectorDecisionProtocolA") {
+        runner.run("Core.DirectorDecisionCodec.testDecodeSpecDirectorDecisionProtocolA") {
             let json = """
             {
               "sceneType": "sunset_portrait",
@@ -597,7 +597,7 @@ public enum CoreTestSuite {
             try assertNil(decision.livePreviewRecipe)
         }
 
-        runner.run("DirectorDecisionCodec.testTolerantDirectorDecisionDecodingAndClamping") {
+        runner.run("Core.DirectorDecisionCodec.testTolerantDirectorDecisionDecodingAndClamping") {
             let partialJSON = """
             {
               "compositionScore": 142.6,
@@ -617,7 +617,7 @@ public enum CoreTestSuite {
             try assertEqual(box.h, 0.1, accuracy: 1e-6)
         }
 
-        runner.run("BurstSelectionCodec.testDecodeAndValidateBurstSelectionResultProtocolC") {
+        runner.run("Core.BurstSelectionCodec.testDecodeAndValidateBurstSelectionResultProtocolC") {
             let json = """
             {
               "bestIndex": 2,
@@ -652,7 +652,7 @@ public enum CoreTestSuite {
             try assertEqual(validated.bestIndex, 0)
         }
 
-        runner.run("PresetModelsCodec.testPresetModelsAndCapabilitiesRoundTrip") {
+        runner.run("Core.PresetModelsCodec.testPresetModelsAndCapabilitiesRoundTrip") {
             let presets = UserPresetDTO.builtInPresets
             try assertGreaterThanOrEqual(presets.count, 4)
 
@@ -691,6 +691,178 @@ public enum CoreTestSuite {
             try assertEqual(cap.supportedApertureStops, [1.48, 1.8, 2.8, 4.0])
             try assertEqual(cap.minExposureTargetBias, -8.0)
             try assertEqual(cap.maxWhiteBalanceGain, 4.0)
+        }
+
+        runner.run("Core.SpatialGuidanceCodec.testDecodingClampingAndLegacyFallback") {
+            let v2JSON = """
+            {
+              "sceneType": "portrait",
+              "compositionScore": 64,
+              "hardware": { "mode": "autoWithBias", "evBias": -0.3 },
+              "guidance": {
+                "direction": "left",
+                "amount": "medium",
+                "currentSubjectPoint": { "x": 0.62, "y": 0.48 },
+                "targetPoint": { "x": 0.50, "y": 0.45 },
+                "pitchDeltaDegrees": 3.5,
+                "rollDeltaDegrees": -1.2,
+                "yawDeltaDegrees": -6.0,
+                "shortLabel": "往左移",
+                "isAligned": false
+              }
+            }
+            """
+            let decision = try decoder.decode(DirectorDecision.self, from: Data(v2JSON.utf8))
+            let guidance = try assertNotNil(decision.guidance)
+            try assertEqual(guidance.direction, .left)
+            try assertEqual(guidance.amount, .medium)
+            try assertEqual(guidance.currentSubjectPoint, NormalizedPoint(x: 0.62, y: 0.48))
+            try assertEqual(guidance.targetPoint, NormalizedPoint(x: 0.50, y: 0.45))
+            try assertEqual(guidance.pitchDeltaDegrees, 3.5, accuracy: 1e-6)
+            try assertEqual(guidance.rollDeltaDegrees, -1.2, accuracy: 1e-6)
+            try assertEqual(guidance.yawDeltaDegrees, -6.0, accuracy: 1e-6)
+            try assertEqual(guidance.shortLabel, "往左移")
+            try assertFalse(guidance.isAligned)
+            try assertEqual(decision.tip, "往左移")
+
+            let extremeGuidance = SpatialGuidance(
+                direction: .tiltUp,
+                amount: .large,
+                currentSubjectPoint: NormalizedPoint(x: -0.5, y: 1.8),
+                targetPoint: NormalizedPoint(x: 2.0, y: -1.0),
+                pitchDeltaDegrees: 75.0,
+                rollDeltaDegrees: -90.0,
+                yawDeltaDegrees: .nan,
+                shortLabel: "   ",
+                isAligned: false
+            ).clamped()
+            try assertEqual(extremeGuidance.currentSubjectPoint, NormalizedPoint(x: 0.0, y: 1.0))
+            try assertEqual(extremeGuidance.targetPoint, NormalizedPoint(x: 1.0, y: 0.0))
+            try assertEqual(extremeGuidance.pitchDeltaDegrees, 30.0, accuracy: 1e-6)
+            try assertEqual(extremeGuidance.rollDeltaDegrees, -30.0, accuracy: 1e-6)
+            try assertEqual(extremeGuidance.yawDeltaDegrees, 0.0, accuracy: 1e-6)
+            try assertEqual(extremeGuidance.shortLabel, "抬高镜头")
+
+            for dir in MoveDirection.allCases {
+                try assertFalse(dir.defaultShortLabel.isEmpty)
+                try assertLessThanOrEqual(dir.defaultShortLabel.count, 4)
+            }
+
+            let legacyAligned = try decoder.decode(
+                DirectorDecision.self,
+                from: Data(#"{"sceneType":"street","compositionScore":88,"tip":"不错"}"#.utf8)
+            )
+            try assertEqual(legacyAligned.guidance, .aligned)
+            try assertEqual(legacyAligned.guidance?.isAligned, true)
+            try assertEqual(legacyAligned.guidance?.shortLabel, "完美")
+
+            let legacyUnaligned = try decoder.decode(
+                DirectorDecision.self,
+                from: Data(#"{"sceneType":"street","compositionScore":72,"tip":"调整一下"}"#.utf8)
+            )
+            try assertNil(legacyUnaligned.guidance)
+        }
+
+        runner.run("Core.ColorRecipe.testInterpolatedAndIgnoringGeometry") {
+            let styled = ColorRecipe(
+                styleName: "复古胶片",
+                explanation: "测试配方",
+                global: GlobalAdjustments(
+                    exposure: -0.4,
+                    contrast: 1.20,
+                    highlights: -0.50,
+                    shadows: 0.40,
+                    blacks: -0.10,
+                    whites: 0.10,
+                    temperatureDelta: 400,
+                    tintDelta: 10,
+                    vibrance: 0.20,
+                    saturation: -0.20
+                ),
+                splitTone: SplitToneAdjustments(
+                    shadowHue: 208,
+                    shadowSaturation: 0.20,
+                    highlightHue: 40,
+                    highlightSaturation: 0.10,
+                    balance: 0.20
+                ),
+                film: FilmAdjustments(
+                    grainAmount: 0.20,
+                    grainSize: 1.40,
+                    halationAmount: 0.30,
+                    vignetteIntensity: 0.40
+                ),
+                local: LocalAdjustments(
+                    subjectExposure: 0.40,
+                    subjectWarmth: 200,
+                    backgroundExposure: -0.40,
+                    backgroundBlurRadius: 10.0,
+                    skyExposure: -0.50,
+                    skySaturation: 0.30
+                ),
+                geometry: GeometryAdjustments(
+                    straightenDegrees: -2.0,
+                    aspectRatio: .ratio16x9,
+                    cropCenterOffset: NormalizedPoint(x: 0.05, y: -0.05),
+                    cropScale: 0.90
+                )
+            )
+
+            try assertEqual(styled.interpolated(strength: 0.0), .identity)
+            try assertEqual(styled.interpolated(strength: -0.5), .identity)
+            try assertEqual(styled.interpolated(strength: .nan), .identity)
+            try assertEqual(styled.interpolated(strength: 1.0), styled)
+            try assertEqual(styled.interpolated(strength: 2.5), styled)
+
+            let half = styled.interpolated(strength: 0.5)
+            try assertEqual(half.styleName, "复古胶片")
+            try assertEqual(half.global.exposure, -0.2, accuracy: 1e-9)
+            try assertEqual(half.global.contrast, 1.10, accuracy: 1e-9)
+            try assertEqual(half.global.temperatureDelta, 200, accuracy: 1e-9)
+            try assertEqual(half.global.saturation, -0.10, accuracy: 1e-9)
+            try assertEqual(half.splitTone.shadowHue, 208, accuracy: 1e-9)
+            try assertEqual(half.splitTone.shadowSaturation, 0.10, accuracy: 1e-9)
+            try assertEqual(half.splitTone.highlightHue, 40, accuracy: 1e-9)
+            try assertEqual(half.splitTone.highlightSaturation, 0.05, accuracy: 1e-9)
+            try assertEqual(half.splitTone.balance, 0.10, accuracy: 1e-9)
+            try assertEqual(half.film.grainAmount, 0.10, accuracy: 1e-9)
+            try assertEqual(half.film.grainSize, 1.20, accuracy: 1e-9)
+            try assertEqual(half.film.halationAmount, 0.15, accuracy: 1e-9)
+            try assertEqual(half.film.vignetteIntensity, 0.20, accuracy: 1e-9)
+            try assertEqual(half.local.subjectExposure, 0.20, accuracy: 1e-9)
+            try assertEqual(half.local.backgroundBlurRadius, 5.0, accuracy: 1e-9)
+            try assertEqual(half.geometry, styled.geometry)
+
+            let noGeo = styled.ignoringGeometry()
+            try assertEqual(noGeo.geometry, .identity)
+            try assertEqual(noGeo.global, styled.global)
+            try assertEqual(noGeo.splitTone, styled.splitTone)
+            try assertEqual(noGeo.film, styled.film)
+            try assertEqual(noGeo.local, styled.local)
+            try assertEqual(noGeo.styleName, styled.styleName)
+        }
+
+        runner.run("Core.PresetModels.testBuiltInPresetsOrderingTimestampsAndSafety") {
+            let presets = UserPresetDTO.builtInPresets
+            try assertEqual(presets.count, 6)
+            try assertEqual(
+                presets.map(\.name),
+                ["原图", "清透人像", "美食增香", "温柔日落", "复古胶片", "高级黑白"]
+            )
+            try assertEqual(presets[0].id, UserPresetDTO.originalPresetID)
+            try assertEqual(presets[0].recipe, .identity)
+            try assertEqual(Set(presets.map(\.id)).count, 6)
+            for i in 1..<presets.count {
+                try assertLessThan(presets[i - 1].createdAt, presets[i].createdAt)
+            }
+            let sortedByDate = presets.sorted { $0.createdAt < $1.createdAt }
+            try assertEqual(sortedByDate.map(\.id), presets.map(\.id))
+
+            for preset in presets {
+                try assertTrue(preset.isPinnedToViewfinder)
+                try assertEqual(preset.recipe.geometry, .identity)
+                try assertEqual(preset.recipe, preset.recipe.clamped())
+            }
         }
     }
 }

@@ -358,4 +358,190 @@ final class ColorRecipeCodecTests: XCTestCase {
         XCTAssertEqual(cap.minExposureTargetBias, -8.0)
         XCTAssertEqual(cap.maxWhiteBalanceGain, 4.0)
     }
+
+    // MARK: - V2 SpatialGuidance, Recipe Interpolation & Deterministic Presets
+
+    func testSpatialGuidanceDecodingClampingAndLegacyFallback() throws {
+        // Full V2 guidance payload with omitted tip (mirrors shortLabel)
+        let v2JSON = """
+        {
+          "sceneType": "portrait",
+          "compositionScore": 64,
+          "hardware": { "mode": "autoWithBias", "evBias": -0.3 },
+          "guidance": {
+            "direction": "left",
+            "amount": "medium",
+            "currentSubjectPoint": { "x": 0.62, "y": 0.48 },
+            "targetPoint": { "x": 0.50, "y": 0.45 },
+            "pitchDeltaDegrees": 3.5,
+            "rollDeltaDegrees": -1.2,
+            "yawDeltaDegrees": -6.0,
+            "shortLabel": "往左移",
+            "isAligned": false
+          }
+        }
+        """
+        let decision = try decoder.decode(DirectorDecision.self, from: Data(v2JSON.utf8))
+        let guidance = try XCTUnwrap(decision.guidance)
+        XCTAssertEqual(guidance.direction, .left)
+        XCTAssertEqual(guidance.amount, .medium)
+        XCTAssertEqual(guidance.currentSubjectPoint, NormalizedPoint(x: 0.62, y: 0.48))
+        XCTAssertEqual(guidance.targetPoint, NormalizedPoint(x: 0.50, y: 0.45))
+        XCTAssertEqual(guidance.pitchDeltaDegrees, 3.5, accuracy: 1e-6)
+        XCTAssertEqual(guidance.rollDeltaDegrees, -1.2, accuracy: 1e-6)
+        XCTAssertEqual(guidance.yawDeltaDegrees, -6.0, accuracy: 1e-6)
+        XCTAssertEqual(guidance.shortLabel, "往左移")
+        XCTAssertFalse(guidance.isAligned)
+        XCTAssertEqual(decision.tip, "往左移")
+
+        // Clamping extreme angles, out-of-bounds points, NaN, and blank label fallback
+        let extremeGuidance = SpatialGuidance(
+            direction: .tiltUp,
+            amount: .large,
+            currentSubjectPoint: NormalizedPoint(x: -0.5, y: 1.8),
+            targetPoint: NormalizedPoint(x: 2.0, y: -1.0),
+            pitchDeltaDegrees: 75.0,
+            rollDeltaDegrees: -90.0,
+            yawDeltaDegrees: .nan,
+            shortLabel: "   ",
+            isAligned: false
+        ).clamped()
+        XCTAssertEqual(extremeGuidance.currentSubjectPoint, NormalizedPoint(x: 0.0, y: 1.0))
+        XCTAssertEqual(extremeGuidance.targetPoint, NormalizedPoint(x: 1.0, y: 0.0))
+        XCTAssertEqual(extremeGuidance.pitchDeltaDegrees, 30.0, accuracy: 1e-6)
+        XCTAssertEqual(extremeGuidance.rollDeltaDegrees, -30.0, accuracy: 1e-6)
+        XCTAssertEqual(extremeGuidance.yawDeltaDegrees, 0.0, accuracy: 1e-6)
+        XCTAssertEqual(extremeGuidance.shortLabel, "抬高镜头")
+
+        // Every MoveDirection has a concise 2-4 char plain-Chinese default label
+        for dir in MoveDirection.allCases {
+            XCTAssertFalse(dir.defaultShortLabel.isEmpty)
+            XCTAssertLessThanOrEqual(dir.defaultShortLabel.count, 4)
+        }
+
+        // Legacy JSON without `guidance`: score >= 85 synthesizes `.aligned`; score < 85 stays nil
+        let legacyAligned = try decoder.decode(
+            DirectorDecision.self,
+            from: Data(#"{"sceneType":"street","compositionScore":88,"tip":"不错"}"#.utf8)
+        )
+        XCTAssertEqual(legacyAligned.guidance, .aligned)
+        XCTAssertEqual(legacyAligned.guidance?.isAligned, true)
+        XCTAssertEqual(legacyAligned.guidance?.shortLabel, "完美")
+
+        let legacyUnaligned = try decoder.decode(
+            DirectorDecision.self,
+            from: Data(#"{"sceneType":"street","compositionScore":72,"tip":"调整一下"}"#.utf8)
+        )
+        XCTAssertNil(legacyUnaligned.guidance)
+    }
+
+    func testColorRecipeInterpolatedAndIgnoringGeometry() {
+        let styled = ColorRecipe(
+            styleName: "复古胶片",
+            explanation: "测试配方",
+            global: GlobalAdjustments(
+                exposure: -0.4,
+                contrast: 1.20,
+                highlights: -0.50,
+                shadows: 0.40,
+                blacks: -0.10,
+                whites: 0.10,
+                temperatureDelta: 400,
+                tintDelta: 10,
+                vibrance: 0.20,
+                saturation: -0.20
+            ),
+            splitTone: SplitToneAdjustments(
+                shadowHue: 208,
+                shadowSaturation: 0.20,
+                highlightHue: 40,
+                highlightSaturation: 0.10,
+                balance: 0.20
+            ),
+            film: FilmAdjustments(
+                grainAmount: 0.20,
+                grainSize: 1.40,
+                halationAmount: 0.30,
+                vignetteIntensity: 0.40
+            ),
+            local: LocalAdjustments(
+                subjectExposure: 0.40,
+                subjectWarmth: 200,
+                backgroundExposure: -0.40,
+                backgroundBlurRadius: 10.0,
+                skyExposure: -0.50,
+                skySaturation: 0.30
+            ),
+            geometry: GeometryAdjustments(
+                straightenDegrees: -2.0,
+                aspectRatio: .ratio16x9,
+                cropCenterOffset: NormalizedPoint(x: 0.05, y: -0.05),
+                cropScale: 0.90
+            )
+        )
+
+        // 0.0 (and negative / NaN) -> exact .identity
+        XCTAssertEqual(styled.interpolated(strength: 0.0), .identity)
+        XCTAssertEqual(styled.interpolated(strength: -0.5), .identity)
+        XCTAssertEqual(styled.interpolated(strength: .nan), .identity)
+
+        // 1.0 (and > 1.0) -> exact self
+        XCTAssertEqual(styled.interpolated(strength: 1.0), styled)
+        XCTAssertEqual(styled.interpolated(strength: 2.5), styled)
+
+        // 0.5 -> exact midpoint; contrast/grainSize blend from 1.0; split-tone hues stay fixed; geometry preserved
+        let half = styled.interpolated(strength: 0.5)
+        XCTAssertEqual(half.styleName, "复古胶片")
+        XCTAssertEqual(half.global.exposure, -0.2, accuracy: 1e-9)
+        XCTAssertEqual(half.global.contrast, 1.10, accuracy: 1e-9)
+        XCTAssertEqual(half.global.temperatureDelta, 200, accuracy: 1e-9)
+        XCTAssertEqual(half.global.saturation, -0.10, accuracy: 1e-9)
+        XCTAssertEqual(half.splitTone.shadowHue, 208, accuracy: 1e-9)
+        XCTAssertEqual(half.splitTone.shadowSaturation, 0.10, accuracy: 1e-9)
+        XCTAssertEqual(half.splitTone.highlightHue, 40, accuracy: 1e-9)
+        XCTAssertEqual(half.splitTone.highlightSaturation, 0.05, accuracy: 1e-9)
+        XCTAssertEqual(half.splitTone.balance, 0.10, accuracy: 1e-9)
+        XCTAssertEqual(half.film.grainAmount, 0.10, accuracy: 1e-9)
+        XCTAssertEqual(half.film.grainSize, 1.20, accuracy: 1e-9)
+        XCTAssertEqual(half.film.halationAmount, 0.15, accuracy: 1e-9)
+        XCTAssertEqual(half.film.vignetteIntensity, 0.20, accuracy: 1e-9)
+        XCTAssertEqual(half.local.subjectExposure, 0.20, accuracy: 1e-9)
+        XCTAssertEqual(half.local.backgroundBlurRadius, 5.0, accuracy: 1e-9)
+        XCTAssertEqual(half.geometry, styled.geometry)
+
+        // ignoringGeometry strips crop/rotation while retaining color grading
+        let noGeo = styled.ignoringGeometry()
+        XCTAssertEqual(noGeo.geometry, .identity)
+        XCTAssertEqual(noGeo.global, styled.global)
+        XCTAssertEqual(noGeo.splitTone, styled.splitTone)
+        XCTAssertEqual(noGeo.film, styled.film)
+        XCTAssertEqual(noGeo.local, styled.local)
+        XCTAssertEqual(noGeo.styleName, styled.styleName)
+    }
+
+    func testBuiltInPresetsOrderingTimestampsAndSafety() {
+        let presets = UserPresetDTO.builtInPresets
+        XCTAssertEqual(presets.count, 6)
+        XCTAssertEqual(
+            presets.map(\.name),
+            ["原图", "清透人像", "美食增香", "温柔日落", "复古胶片", "高级黑白"]
+        )
+        XCTAssertEqual(presets[0].id, UserPresetDTO.originalPresetID)
+        XCTAssertEqual(presets[0].recipe, .identity)
+
+        // Strictly monotonic createdAt timestamps + unique deterministic UUIDs
+        XCTAssertEqual(Set(presets.map(\.id)).count, 6)
+        for i in 1..<presets.count {
+            XCTAssertLessThan(presets[i - 1].createdAt, presets[i].createdAt)
+        }
+        // Sorted by createdAt preserves exact canonical order with 原图 pinned at slot 0
+        let sortedByDate = presets.sorted { $0.createdAt < $1.createdAt }
+        XCTAssertEqual(sortedByDate.map(\.id), presets.map(\.id))
+
+        for preset in presets {
+            XCTAssertTrue(preset.isPinnedToViewfinder)
+            XCTAssertEqual(preset.recipe.geometry, .identity)
+            XCTAssertEqual(preset.recipe, preset.recipe.clamped())
+        }
+    }
 }

@@ -186,6 +186,25 @@ public struct GlobalAdjustments: Codable, Equatable, Hashable, Sendable {
             saturation: clampFinite(saturation, to: -1.0...1.0, fallback: 0.0)
         )
     }
+
+    /// Linearly blends between `.identity` (`strength = 0`) and `self` (`strength = 1`).
+    public func interpolated(strength: Double) -> GlobalAdjustments {
+        let t = clampFinite(strength, to: 0.0...1.0, fallback: 0.0)
+        if t <= 0.0 { return .identity }
+        if t >= 1.0 { return self }
+        return GlobalAdjustments(
+            exposure: exposure * t,
+            contrast: 1.0 + (contrast - 1.0) * t,
+            highlights: highlights * t,
+            shadows: shadows * t,
+            blacks: blacks * t,
+            whites: whites * t,
+            temperatureDelta: temperatureDelta * t,
+            tintDelta: tintDelta * t,
+            vibrance: vibrance * t,
+            saturation: saturation * t
+        )
+    }
 }
 
 // MARK: - SplitToneAdjustments
@@ -241,6 +260,20 @@ public struct SplitToneAdjustments: Codable, Equatable, Hashable, Sendable {
             balance: clampFinite(balance, to: -1.0...1.0, fallback: 0.0)
         )
     }
+
+    /// Scales split-tone saturations and balance linearly while preserving target hues to prevent hue drift.
+    public func interpolated(strength: Double) -> SplitToneAdjustments {
+        let t = clampFinite(strength, to: 0.0...1.0, fallback: 0.0)
+        if t <= 0.0 { return .identity }
+        if t >= 1.0 { return self }
+        return SplitToneAdjustments(
+            shadowHue: shadowHue,
+            shadowSaturation: shadowSaturation * t,
+            highlightHue: highlightHue,
+            highlightSaturation: highlightSaturation * t,
+            balance: balance * t
+        )
+    }
 }
 
 // MARK: - FilmAdjustments
@@ -288,6 +321,19 @@ public struct FilmAdjustments: Codable, Equatable, Hashable, Sendable {
             grainSize: clampFinite(grainSize, to: 0.5...3.0, fallback: 1.0),
             halationAmount: clampFinite(halationAmount, to: 0.0...1.0, fallback: 0.0),
             vignetteIntensity: clampFinite(vignetteIntensity, to: 0.0...1.0, fallback: 0.0)
+        )
+    }
+
+    /// Linearly blends film grain, halation, and vignette from `.identity` (`0`) to `self` (`1`).
+    public func interpolated(strength: Double) -> FilmAdjustments {
+        let t = clampFinite(strength, to: 0.0...1.0, fallback: 0.0)
+        if t <= 0.0 { return .identity }
+        if t >= 1.0 { return self }
+        return FilmAdjustments(
+            grainAmount: grainAmount * t,
+            grainSize: 1.0 + (grainSize - 1.0) * t,
+            halationAmount: halationAmount * t,
+            vignetteIntensity: vignetteIntensity * t
         )
     }
 }
@@ -350,6 +396,21 @@ public struct LocalAdjustments: Codable, Equatable, Hashable, Sendable {
             backgroundBlurRadius: clampFinite(backgroundBlurRadius, to: 0.0...30.0, fallback: 0.0),
             skyExposure: clampFinite(skyExposure, to: -2.5...2.0, fallback: 0.0),
             skySaturation: clampFinite(skySaturation, to: -1.0...1.0, fallback: 0.0)
+        )
+    }
+
+    /// Linearly scales all local adjustments from `.identity` (`0`) to `self` (`1`).
+    public func interpolated(strength: Double) -> LocalAdjustments {
+        let t = clampFinite(strength, to: 0.0...1.0, fallback: 0.0)
+        if t <= 0.0 { return .identity }
+        if t >= 1.0 { return self }
+        return LocalAdjustments(
+            subjectExposure: subjectExposure * t,
+            subjectWarmth: subjectWarmth * t,
+            backgroundExposure: backgroundExposure * t,
+            backgroundBlurRadius: backgroundBlurRadius * t,
+            skyExposure: skyExposure * t,
+            skySaturation: skySaturation * t
         )
     }
 }
@@ -474,5 +535,42 @@ public struct ColorRecipe: Codable, Equatable, Hashable, Sendable {
             && film == .identity
             && local == .identity
             && geometry == .identity
+    }
+
+    /// Blends this recipe smoothly against `.identity` using `strength` clamped to `0.0 ... 1.0`.
+    /// - `0.0` returns `.identity`.
+    /// - `1.0` returns `self`.
+    /// - Intermediate values linearly blend `global`, `splitTone`, `film`, and `local`, preserving `geometry`.
+    public func interpolated(strength: Double) -> ColorRecipe {
+        let t = clampFinite(strength, to: 0.0...1.0, fallback: 0.0)
+        if t <= 0.0 {
+            return .identity
+        }
+        if t >= 1.0 {
+            return self
+        }
+        return ColorRecipe(
+            styleName: styleName,
+            explanation: explanation,
+            global: global.interpolated(strength: t),
+            splitTone: splitTone.interpolated(strength: t),
+            film: film.interpolated(strength: t),
+            local: local.interpolated(strength: t),
+            geometry: geometry
+        )
+    }
+
+    /// Returns a copy with `geometry` reset to `.identity` so non-native aspect-ratio presets
+    /// never distort or crop a live portrait viewfinder preview.
+    public func ignoringGeometry() -> ColorRecipe {
+        ColorRecipe(
+            styleName: styleName,
+            explanation: explanation,
+            global: global,
+            splitTone: splitTone,
+            film: film,
+            local: local,
+            geometry: .identity
+        )
     }
 }

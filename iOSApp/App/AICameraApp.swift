@@ -13,6 +13,7 @@ import SwiftUI
 public struct AICameraApp: App {
     @StateObject private var settings: AppSettings
     @StateObject private var cameraEngine: CameraEngine
+    @StateObject private var motionTracker: MotionGuidanceTracker
     @StateObject private var persistenceStore: LuminaPersistenceStore
     @StateObject private var speechRecognizer: SpeechCommandRecognizer
 
@@ -23,6 +24,7 @@ public struct AICameraApp: App {
     public init() {
         let appSettings = AppSettings()
         let engine = CameraEngine(gradingEngine: .shared)
+        let motion = MotionGuidanceTracker(hapticsEnabled: appSettings.enableHaptics)
         let store = LuminaPersistenceStore()
         let speech = SpeechCommandRecognizer()
         let client = appSettings.makeDeepSeekClient()
@@ -30,6 +32,7 @@ public struct AICameraApp: App {
 
         _settings = StateObject(wrappedValue: appSettings)
         _cameraEngine = StateObject(wrappedValue: engine)
+        _motionTracker = StateObject(wrappedValue: motion)
         _persistenceStore = StateObject(wrappedValue: store)
         _speechRecognizer = StateObject(wrappedValue: speech)
 
@@ -42,6 +45,7 @@ public struct AICameraApp: App {
         WindowGroup {
             ViewfinderScreen(
                 cameraEngine: cameraEngine,
+                motionTracker: motionTracker,
                 settings: settings,
                 persistenceStore: persistenceStore,
                 speechRecognizer: speechRecognizer,

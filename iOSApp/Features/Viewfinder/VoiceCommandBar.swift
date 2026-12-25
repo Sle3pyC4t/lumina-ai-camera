@@ -1,9 +1,9 @@
 import LuminaCore
 import SwiftUI
 
-/// Hold-to-talk live voice command overlay bound to `SpeechCommandRecognizer`.
-/// Displays real-time audio waveform metering, on-device Neural Engine recognition status,
-/// Chinese/English locale toggle, live partial transcript, and instant DeepSeek submission.
+/// Clean, idiot-proof hold-to-talk voice overlay bound to `SpeechCommandRecognizer`.
+/// Shows live waveform bars, language switch (`中文 / EN`), live spoken transcript,
+/// and instant submit to DeepSeek with zero technical CPU/engine jargon.
 @MainActor
 public struct VoiceCommandBar: View {
     @ObservedObject public var recognizer: SpeechCommandRecognizer
@@ -13,7 +13,7 @@ public struct VoiceCommandBar: View {
 
     public init(
         recognizer: SpeechCommandRecognizer,
-        placeholder: String = "说出拍摄需求，如“把晚霞拍金黄点，拉近到2倍”",
+        placeholder: String = "说说想怎么拍，比如：拉近一点、暖一点",
         onCancel: @escaping () -> Void,
         onSubmit: @escaping (String) -> Void
     ) {
@@ -25,7 +25,7 @@ public struct VoiceCommandBar: View {
 
     public var body: some View {
         VStack(spacing: 10) {
-            // Header row: status, on-device indicator, locale switcher
+            // Header row: status + language toggle
             HStack(spacing: 8) {
                 Circle()
                     .fill(recognizer.isListening ? Color.red : Color("AccentColor"))
@@ -33,18 +33,9 @@ public struct VoiceCommandBar: View {
                     .scaleEffect(recognizer.isListening ? (1.0 + CGFloat(recognizer.audioLevel) * 0.45) : 1.0)
                     .animation(.easeOut(duration: 0.12), value: recognizer.audioLevel)
 
-                Text(recognizer.isListening ? "正在聆听，松手立即执行…" : "语音指令")
+                Text(recognizer.isListening ? "正在听你说，松手就执行…" : "语音指挥")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.white)
-
-                if recognizer.isUsingOnDeviceRecognition {
-                    Label("端侧离线", systemImage: "cpu")
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(Color(red: 0.30, green: 0.88, blue: 0.56))
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(Color.white.opacity(0.08), in: Capsule())
-                }
 
                 Spacer()
 
@@ -74,7 +65,7 @@ public struct VoiceCommandBar: View {
             // Live partial transcript
             Text(displayTranscript)
                 .font(.subheadline.weight(.medium))
-                .foregroundStyle(recognizer.transcript.isEmpty ? .white.opacity(0.55) : .white)
+                .foregroundStyle(recognizer.transcript.isEmpty ? .white.opacity(0.58) : .white)
                 .multilineTextAlignment(.center)
                 .lineLimit(3)
                 .frame(maxWidth: .infinity)
@@ -87,7 +78,7 @@ public struct VoiceCommandBar: View {
                     .multilineTextAlignment(.center)
             }
 
-            // Action row (cancel / manual send when user taps to keep open)
+            // Action row
             HStack(spacing: 12) {
                 Button {
                     recognizer.cancelListening()
@@ -111,7 +102,7 @@ public struct VoiceCommandBar: View {
                             }
                         }
                     } label: {
-                        Label("立即发送 AI", systemImage: "paperplane.fill")
+                        Label("立即执行", systemImage: "paperplane.fill")
                             .font(.caption.weight(.bold))
                             .foregroundStyle(.black)
                             .padding(.horizontal, 14)
@@ -124,7 +115,7 @@ public struct VoiceCommandBar: View {
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 14)
-        .background(.black.opacity(0.78), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .background(.black.opacity(0.82), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
         .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 20, style: .continuous)
@@ -163,10 +154,10 @@ private struct VoiceLevelWaveform: View {
     }
 }
 
-// MARK: - Ergonomic Tap-or-Hold AI Voice & Director Button
+// MARK: - Ergonomic Tap-or-Hold "帮我拍" AI Guidance & Voice Button
 
-/// Single-tap invokes automatic AI Director analysis; press-and-hold engages live push-to-talk
-/// speech recognition and submits the spoken intent on finger release.
+/// Single tap triggers 1-shot AI visual guidance + silent Autopilot tuning (`sparkles` icon + `"帮我拍"`).
+/// Press-and-hold (0.24s) activates live push-to-talk voice command and submits on release.
 @MainActor
 public struct VoiceDirectorButton: View {
     public let isAnalyzing: Bool
@@ -200,18 +191,18 @@ public struct VoiceDirectorButton: View {
         ZStack {
             if isListening {
                 Circle()
-                    .stroke(Color("AccentColor").opacity(0.55), lineWidth: 2)
+                    .stroke(Color("AccentColor").opacity(0.6), lineWidth: 2.5)
                     .frame(width: 60 + CGFloat(audioLevel) * 14, height: 60 + CGFloat(audioLevel) * 14)
                     .animation(.easeOut(duration: 0.1), value: audioLevel)
             }
 
             Circle()
                 .fill(isListening ? Color("AccentColor") : Color.white.opacity(0.14))
-                .frame(width: 54, height: 54)
+                .frame(width: 56, height: 56)
                 .overlay(
                     Circle()
                         .strokeBorder(
-                            isListening ? Color.white : Color("AccentColor").opacity(0.7),
+                            isListening ? Color.white : Color("AccentColor").opacity(0.75),
                             lineWidth: 1.5
                         )
                 )
@@ -222,17 +213,17 @@ public struct VoiceDirectorButton: View {
                     .tint(Color("AccentColor"))
             } else {
                 VStack(spacing: 1) {
-                    Image(systemName: isListening ? "waveform" : "mic.fill")
+                    Image(systemName: isListening ? "waveform" : "sparkles")
                         .font(.system(size: 16, weight: .semibold))
-                    Text("AI")
-                        .font(.system(size: 10, weight: .bold, design: .rounded))
+                    Text(isListening ? "听你说" : "帮我拍")
+                        .font(.system(size: 10, weight: .bold))
                 }
                 .foregroundStyle(isListening ? .black : .white)
             }
         }
         .frame(width: 64, height: 64)
-        .scaleEffect(isPressing ? 0.94 : 1.0)
-        .animation(.spring(response: 0.2, dampingFraction: 0.7), value: isPressing)
+        .scaleEffect(isPressing ? 0.93 : 1.0)
+        .animation(.spring(response: 0.2, dampingFraction: 0.72), value: isPressing)
         .contentShape(Circle())
         .gesture(
             DragGesture(minimumDistance: 0)
@@ -266,6 +257,6 @@ public struct VoiceDirectorButton: View {
             holdActivationTask?.cancel()
             holdActivationTask = nil
         }
-        .accessibilityLabel("AI 摄影总监：轻点自动控光，按住说出语音指令")
+        .accessibilityLabel("帮我拍：轻点自动引导并调光，按住说话指挥相机")
     }
 }

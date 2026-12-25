@@ -2,15 +2,16 @@ import LuminaCore
 import SwiftUI
 @preconcurrency import UIKit
 
-/// Multi-photo burst selector powered by `DeepSeekClient.selectBestBurstShot`.
-/// Highlights the AI-selected best shot with score badges, per-frame critiques,
-/// and one-tap "Keep Best & Discard Rest" (saving to PhotoKit and opening Darkroom).
+/// Multi-photo burst selector with plain-Chinese consumer UX:
+/// - Syncs `AppSettings` before calling DeepSeek (fixes P2-5).
+/// - Uses upright pre-baked `CapturedPhoto.previewCGImage` (fixes P1-4).
+/// - Plain-Chinese copy (no model name leak), collapsible preference chip, and discard confirmation alert.
 @MainActor
 public struct BurstPickerView: View {
     public let frames: [CapturedPhoto]
+    @ObservedObject public var settings: AppSettings
     public let deepSeekClient: DeepSeekClient
     public let photoExporter: PhotoExportActor
-    public let hasAPIKey: Bool
     public let onKeepWinner: (CapturedPhoto, String?) -> Void
     public let onDiscardAll: () -> Void
 
@@ -20,7 +21,9 @@ public struct BurstPickerView: View {
     @State private var selectionResult: BurstSelectionResult?
     @State private var isAnalyzing: Bool = false
     @State private var isSaving: Bool = false
+    @State private var showPreferenceField: Bool = false
     @State private var userPreferenceNote: String = ""
+    @State private var showDiscardConfirmation: Bool = false
     @State private var errorMessage: String?
     @State private var decodedThumbnails: [UUID: UIImage] = [:]
 
@@ -30,16 +33,16 @@ public struct BurstPickerView: View {
 
     public init(
         frames: [CapturedPhoto],
+        settings: AppSettings,
         deepSeekClient: DeepSeekClient,
         photoExporter: PhotoExportActor = .shared,
-        hasAPIKey: Bool = true,
         onKeepWinner: @escaping (CapturedPhoto, String?) -> Void,
         onDiscardAll: @escaping () -> Void
     ) {
         self.frames = frames
+        self.settings = settings
         self.deepSeekClient = deepSeekClient
         self.photoExporter = photoExporter
-        self.hasAPIKey = hasAPIKey
         self.onKeepWinner = onKeepWinner
         self.onDiscardAll = onDiscardAll
     }
@@ -51,7 +54,7 @@ public struct BurstPickerView: View {
                     ContentUnavailableView(
                         "暂无连拍照片",
                         systemImage: "square.stack.3d.down.right",
-                        description: Text("长按快门或点击连拍按钮即可连拍 2–6 张照片，由 DeepSeek 自动挑选最佳一帧。")
+                        description: Text("按住快门即可连拍一组照片，AI 会自动帮你挑出最好看的一张。")
                     )
                 } else {
                     mainPreviewArea
@@ -61,13 +64,12 @@ public struct BurstPickerView: View {
                 }
             }
             .background(Color.black.ignoresSafeArea())
-            .navigationTitle("连拍 AI 挑片 (\(boundedFrames.count)张)")
+            .navigationTitle("连拍挑片 (\(boundedFrames.count)张)")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
-                    Button("全部放弃", role: .destructive) {
-                        onDiscardAll()
-                        dismiss()
+                    Button("放弃", role: .destructive) {
+                        showDiscardConfirmation = true
                     }
                     .disabled(isSaving)
                 }
@@ -78,13 +80,24 @@ public struct BurstPickerView: View {
                     } label: {
                         Image(systemName: "sparkles")
                     }
-                    .disabled(isAnalyzing || boundedFrames.count < 2 || !hasAPIKey)
+                    .disabled(isAnalyzing || boundedFrames.count < 2 || !settings.hasAPIKey)
                     .accessibilityLabel("重新 AI 挑片")
                 }
             }
+            .confirmationDialog(
+                "确定放弃这 \(boundedFrames.count) 张连拍照片吗？",
+                isPresented: $showDiscardConfirmation,
+                titleVisibility: .visible
+            ) {
+                Button("全部放弃", role: .destructive) {
+                    onDiscardAll()
+                    dismiss()
+                }
+                Button("取消", role: .cancel) {}
+            }
             .task {
                 await decodeAllThumbnails()
-                if hasAPIKey && boundedFrames.count >= 2 && selectionResult == nil {
+                if settings.hasAPIKey && boundedFrames.count >= 2 && selectionResult == nil {
                     await runAISelection()
                 }
             }
@@ -97,7 +110,6 @@ public struct BurstPickerView: View {
     private var mainPreviewArea: some View {
         let safeIndex = min(max(selectedIndex, 0), max(boundedFrames.count - 1, 0))
         let frame = boundedFrames[safeIndex]
-        let ranking = rankingFor(index: safeIndex)
         let isAIBest = selectionResult?.bestIndex == safeIndex
 
         return ZStack(alignment: .topLeading) {
@@ -114,34 +126,20 @@ public struct BurstPickerView: View {
             }
 
             HStack(spacing: 8) {
-                Text("#\(safeIndex + 1) / \(boundedFrames.count)")
+                Text("第 \(safeIndex + 1) / \(boundedFrames.count) 张")
                     .font(.caption.monospacedDigit().weight(.bold))
                     .foregroundStyle(.white)
-                    .padding(.horizontal, 9)
+                    .padding(.horizontal, 10)
                     .padding(.vertical, 5)
                     .background(.black.opacity(0.65), in: Capsule())
 
                 if isAIBest {
-                    Label("AI 最佳推荐", systemImage: "crown.fill")
+                    Label("最推荐这张", systemImage: "crown.fill")
                         .font(.caption.weight(.bold))
                         .foregroundStyle(.black)
                         .padding(.horizontal, 10)
                         .padding(.vertical, 5)
                         .background(Color("AccentColor"), in: Capsule())
-                }
-
-                if let ranking {
-                    Text("\(ranking.score)分")
-                        .font(.caption.monospacedDigit().weight(.bold))
-                        .foregroundStyle(ranking.score >= 85 ? .black : .white)
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 5)
-                        .background(
-                            ranking.score >= 85
-                                ? Color(red: 0.30, green: 0.88, blue: 0.56)
-                                : Color.white.opacity(0.22),
-                            in: Capsule()
-                        )
                 }
 
                 Spacer()
@@ -151,59 +149,70 @@ public struct BurstPickerView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
-    // MARK: - AI Summary & Critique Banner
+    // MARK: - AI Summary Banner
 
     private var aiCritiqueCard: some View {
         let safeIndex = min(max(selectedIndex, 0), max(boundedFrames.count - 1, 0))
         let ranking = rankingFor(index: safeIndex)
 
         return VStack(alignment: .leading, spacing: 8) {
-            if isAnalyzing {
-                HStack(spacing: 10) {
+            HStack(alignment: .top, spacing: 8) {
+                if isAnalyzing {
                     ProgressView()
                         .tint(Color("AccentColor"))
-                    Text("DeepSeek V4.1 Flash 正在对比合焦清晰度、眼神表情与构图…")
+                    Text("正在帮你挑最好看的一张…")
                         .font(.caption.weight(.medium))
-                        .foregroundStyle(.white.opacity(0.9))
-                }
-            } else if let result = selectionResult {
-                HStack(alignment: .top, spacing: 8) {
+                        .foregroundStyle(.white.opacity(0.92))
+                } else if let result = selectionResult {
                     Image(systemName: "sparkles")
                         .foregroundStyle(Color("AccentColor"))
                         .font(.callout)
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(result.summary.isEmpty ? "已选出第 \(result.bestIndex + 1) 张作为最佳成片。" : result.summary)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(result.summary.isEmpty ? "第 \(result.bestIndex + 1) 张整体最自然清晰。" : result.summary)
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(.white)
                         if let note = ranking?.note, !note.isEmpty {
-                            Text("当前第 \(safeIndex + 1) 张点评：\(note)")
+                            Text("第 \(safeIndex + 1) 张：\(note)")
                                 .font(.caption2)
-                                .foregroundStyle(.white.opacity(0.75))
+                                .foregroundStyle(.white.opacity(0.72))
                         }
                     }
-                }
-            } else if let errorMessage {
-                HStack(spacing: 8) {
+                } else if let errorMessage {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .foregroundStyle(.orange)
                     Text(errorMessage)
                         .font(.caption)
                         .foregroundStyle(.orange)
-                }
-            } else if !hasAPIKey {
-                HStack(spacing: 8) {
-                    Image(systemName: "wifi.slash")
+                } else if !settings.hasAPIKey {
+                    Image(systemName: "hand.tap")
                         .foregroundStyle(.secondary)
-                    Text("未配置 DeepSeek API Key：可手动滑动挑选最佳一帧。")
+                    Text("滑动下方缩略图，挑出你最满意的一张。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
+
+                Spacer(minLength: 4)
+
+                if settings.hasAPIKey && boundedFrames.count >= 2 && !isAnalyzing {
+                    Button {
+                        withAnimation(.snappy(duration: 0.2)) {
+                            showPreferenceField.toggle()
+                        }
+                    } label: {
+                        Text(showPreferenceField ? "收起" : "补充偏好")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(Color("AccentColor"))
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 5)
+                            .background(Color.white.opacity(0.08), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
             }
 
-            // Optional preference refinement bar
-            if hasAPIKey && boundedFrames.count >= 2 {
+            if showPreferenceField && settings.hasAPIKey && boundedFrames.count >= 2 {
                 HStack(spacing: 8) {
-                    TextField("补充挑片偏好（如：优先看笑容自然）", text: $userPreferenceNote)
+                    TextField("比如：优先选笑容最自然的", text: $userPreferenceNote)
                         .font(.caption)
                         .padding(.horizontal, 10)
                         .padding(.vertical, 7)
@@ -213,7 +222,7 @@ public struct BurstPickerView: View {
                             Task { await runAISelection() }
                         }
 
-                    Button("AI 挑片") {
+                    Button("重挑") {
                         Task { await runAISelection() }
                     }
                     .font(.caption.weight(.semibold))
@@ -223,6 +232,7 @@ public struct BurstPickerView: View {
                     .background(Color("AccentColor"), in: RoundedRectangle(cornerRadius: 10))
                     .disabled(isAnalyzing)
                 }
+                .transition(.opacity.combined(with: .move(edge: .top)))
             }
         }
         .padding(.horizontal, 14)
@@ -239,7 +249,6 @@ public struct BurstPickerView: View {
                 ForEach(Array(boundedFrames.enumerated()), id: \.element.id) { index, frame in
                     let isSelected = selectedIndex == index
                     let isBest = selectionResult?.bestIndex == index
-                    let score = rankingFor(index: index)?.score
 
                     Button {
                         withAnimation(.snappy(duration: 0.18)) {
@@ -277,19 +286,13 @@ public struct BurstPickerView: View {
 
                             VStack {
                                 Spacer()
-                                HStack(spacing: 3) {
-                                    Text("#\(index + 1)")
-                                    if let score {
-                                        Text("\(score)")
-                                            .foregroundStyle(Color("AccentColor"))
-                                    }
-                                }
-                                .font(.system(size: 10, weight: .bold, design: .monospaced))
-                                .foregroundStyle(.white)
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 2)
-                                .background(.black.opacity(0.7), in: Capsule())
-                                .padding(.bottom, 4)
+                                Text("#\(index + 1)")
+                                    .font(.system(size: 10, weight: .bold, design: .monospaced))
+                                    .foregroundStyle(.white)
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 2)
+                                    .background(.black.opacity(0.7), in: Capsule())
+                                    .padding(.bottom, 4)
                             }
                         }
                     }
@@ -314,7 +317,7 @@ public struct BurstPickerView: View {
                 Button {
                     Task { await commitSelection(index: safeSelected) }
                 } label: {
-                    Text("保留当前 #\(safeSelected + 1)")
+                    Text("留第 \(safeSelected + 1) 张")
                         .font(.subheadline.weight(.semibold))
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 12)
@@ -333,7 +336,7 @@ public struct BurstPickerView: View {
                     } else {
                         Image(systemName: "checkmark.circle.fill")
                     }
-                    Text(selectionResult != nil ? "保留 AI 最佳 (#\(safeBest + 1)) · 丢弃其余" : "保留第 #\(safeSelected + 1) 张 · 丢弃其余")
+                    Text(selectionResult != nil ? "就留这张（推荐 #\(safeBest + 1)）" : "就留这张 (#\(safeSelected + 1))")
                         .font(.subheadline.weight(.bold))
                 }
                 .foregroundStyle(.black)
@@ -359,6 +362,7 @@ public struct BurstPickerView: View {
         if let cached = decodedThumbnails[frame.id] {
             return cached
         }
+        // CapturedPhoto.previewCGImage is pre-baked upright by CameraEngine (P1-4 fix).
         if let cg = frame.previewCGImage {
             return UIImage(cgImage: cg)
         }
@@ -386,6 +390,9 @@ public struct BurstPickerView: View {
         isAnalyzing = true
         errorMessage = nil
         defer { isAnalyzing = false }
+
+        // P2-5 fix: always synchronize AppSettings before invoking DeepSeekClient
+        await settings.syncClient(deepSeekClient)
 
         let imageDatas = boundedFrames.map(\.imageData)
         let intent = userPreferenceNote.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -416,7 +423,6 @@ public struct BurstPickerView: View {
             let exported = try await photoExporter.saveCapturedPhoto(winner)
             savedLocalID = exported.phAssetLocalID
         } catch {
-            // Still allow proceeding into Darkroom even if PhotoKit permission is denied.
             errorMessage = error.localizedDescription
         }
 

@@ -1,390 +1,376 @@
-import CoreHaptics
 import LuminaCore
 import SwiftUI
 
-// MARK: - Composition Haptics Controller
-
-/// Subtle CoreHaptics driver that emits a crisp mechanical tick when the AI Director's
-/// composition score crosses >= 85 (with cooldown so continuous patrol never buzzes incessantly).
-@MainActor
-final class CompositionHapticsController: ObservableObject {
-    private var engine: CHHapticEngine?
-    private var lastTickDate: Date = .distantPast
-    private var wasAboveThreshold: Bool = false
-
-    func prepareIfNeeded() {
-        guard CHHapticEngine.capabilitiesForHardware().supportsHaptics else { return }
-        if engine != nil { return }
-        do {
-            let hapticEngine = try CHHapticEngine()
-            hapticEngine.playsHapticsOnly = true
-            hapticEngine.stoppedHandler = { [weak self] _ in
-                Task { @MainActor in
-                    self?.engine = nil
-                }
-            }
-            hapticEngine.resetHandler = { [weak self] in
-                Task { @MainActor in
-                    try? self?.engine?.start()
-                }
-            }
-            try hapticEngine.start()
-            self.engine = hapticEngine
-        } catch {
-            self.engine = nil
-        }
-    }
-
-    func handleScoreUpdate(_ score: Int?, enabled: Bool) {
-        guard enabled else {
-            wasAboveThreshold = false
-            return
-        }
-        guard let score else {
-            wasAboveThreshold = false
-            return
-        }
-
-        let isHigh = score >= 85
-        defer { wasAboveThreshold = isHigh }
-
-        guard isHigh else { return }
-
-        let now = Date()
-        let cooldownElapsed = now.timeIntervalSince(lastTickDate) >= 2.0
-        guard !wasAboveThreshold || cooldownElapsed else { return }
-
-        lastTickDate = now
-        playSubtleLockTick()
-    }
-
-    func playSubtleLockTick() {
-        guard CHHapticEngine.capabilitiesForHardware().supportsHaptics else { return }
-        prepareIfNeeded()
-        guard let engine else { return }
-
-        do {
-            let sharpness = CHHapticEventParameter(parameterID: .hapticSharpness, value: 0.72)
-            let intensity = CHHapticEventParameter(parameterID: .hapticIntensity, value: 0.48)
-            let tick = CHHapticEvent(
-                eventType: .hapticTransient,
-                parameters: [intensity, sharpness],
-                relativeTime: 0
-            )
-            let echoIntensity = CHHapticEventParameter(parameterID: .hapticIntensity, value: 0.24)
-            let echoSharpness = CHHapticEventParameter(parameterID: .hapticSharpness, value: 0.85)
-            let echo = CHHapticEvent(
-                eventType: .hapticTransient,
-                parameters: [echoIntensity, echoSharpness],
-                relativeTime: 0.055
-            )
-            let pattern = try CHHapticPattern(events: [tick, echo], parameters: [])
-            let player = try engine.makePlayer(with: pattern)
-            try engine.start()
-            try player.start(atTime: CHHapticTimeImmediate)
-        } catch {
-            // Haptics are strictly non-fatal.
-        }
-    }
-}
-
-// MARK: - DirectorHUDOverlay
-
-/// Restrained, photographer-first viewfinder HUD overlay:
-/// - Smoothly damped (EMA + spring) composition guide box with minimalist corner brackets
-/// - Concise single-line AI action tip pill with color-coded composition score (haptic tick >= 85)
-/// - Clickable live hardware parameter pill (`2x · ƒ/1.8 · 1/250s · -0.7EV · AI ✕`) that resets to Auto
+/// V2 Viewfinder HUD Overlay — **"Look Pro, Operate Like a Fool (看着极度专业，用起来完全傻瓜)"**:
+///
+/// 1. **Center Active Guidance (Zero Text Wall)**:
+///    - Driven at 60Hz by `MotionGuidanceTracker` (`CMMotionManager` sensor fusion).
+///    - Large unmistakable animated directional arrows (`48–60pt`), glowing Target Ring + live 60fps
+///      floating Alignment Dot, and an ultra-short bold 2–4 Chinese char cue (`往左移`, `蹲低点`, `凑近点`).
+///    - Instant magnetic emerald snap + **`✓ 拍！`** badge (paired with `MotionGuidanceTracker`'s
+///      `CoreHaptics` double-detent tick) the moment the user hits the sweet spot.
+///    - Subtle offline horizon level bar when upright within `±12°` (snaps crisp within `±1.5°`).
+/// 2. **Bottom Cinema "Autopilot Dashboard" Telemetry Bar**:
+///    - Sleek read-only single-line monospaced readout:
+///      `[ ● AI AUTO ]  24mm · ƒ/1.6 · 1/250s · ISO 125 · 5600K · -0.3EV`
+///    - Smooth `.contentTransition(.numericText())` ticking + 1.2s warm Leica amber pulse on any field
+///      in `recentlyAIAdjustedFields` so the camera visibly pilots itself like a cinema rig.
+///    - Zero anxiety banners (no `AI ✕`, no orange `高光溢出`, no yellow `环境光已变化`).
 @MainActor
 public struct DirectorHUDOverlay: View {
-    public let decision: DirectorDecision?
-    public let smoothedGuideBox: GuideBox?
+    @ObservedObject public var motionTracker: MotionGuidanceTracker
     public let telemetry: CameraTelemetry
-    public let capabilities: CameraCapabilityProfile
     public let activeHardwarePlan: SolvedHardwarePlan?
+    public let recentlyAIAdjustedFields: Set<TelemetryHighlightField>
     public let isHardwareLockedByAI: Bool
     public let isAnalyzing: Bool
-    public let lightingShiftWarning: String?
     public let thermalWarning: String?
-    public let enableHaptics: Bool
-    public let onResetToAuto: () -> Void
-    public let onApplySuggestedPreset: ((String) -> Void)?
+    public let isProMode: Bool
+    public let onTapTelemetryBar: (() -> Void)?
 
-    @StateObject private var haptics = CompositionHapticsController()
+    @State private var arrowPulse: Bool = false
+
+    private let emerald = Color(red: 0.28, green: 0.90, blue: 0.56)
 
     public init(
-        decision: DirectorDecision?,
-        smoothedGuideBox: GuideBox?,
+        motionTracker: MotionGuidanceTracker,
         telemetry: CameraTelemetry,
-        capabilities: CameraCapabilityProfile,
         activeHardwarePlan: SolvedHardwarePlan?,
+        recentlyAIAdjustedFields: Set<TelemetryHighlightField> = [],
         isHardwareLockedByAI: Bool,
         isAnalyzing: Bool,
-        lightingShiftWarning: String? = nil,
         thermalWarning: String? = nil,
-        enableHaptics: Bool = true,
-        onResetToAuto: @escaping () -> Void,
-        onApplySuggestedPreset: ((String) -> Void)? = nil
+        isProMode: Bool = false,
+        onTapTelemetryBar: (() -> Void)? = nil
     ) {
-        self.decision = decision
-        self.smoothedGuideBox = smoothedGuideBox
+        self.motionTracker = motionTracker
         self.telemetry = telemetry
-        self.capabilities = capabilities
         self.activeHardwarePlan = activeHardwarePlan
+        self.recentlyAIAdjustedFields = recentlyAIAdjustedFields
         self.isHardwareLockedByAI = isHardwareLockedByAI
         self.isAnalyzing = isAnalyzing
-        self.lightingShiftWarning = lightingShiftWarning
         self.thermalWarning = thermalWarning
-        self.enableHaptics = enableHaptics
-        self.onResetToAuto = onResetToAuto
-        self.onApplySuggestedPreset = onApplySuggestedPreset
+        self.isProMode = isProMode
+        self.onTapTelemetryBar = onTapTelemetryBar
     }
 
     public var body: some View {
-        GeometryReader { proxy in
-            ZStack {
-                // 1. Restrained Composition Guide Box (non-interactive)
-                if let box = smoothedGuideBox, box.w > 0.02, box.h > 0.02 {
-                    GuideBoxBracketsView(
-                        score: decision?.compositionScore ?? 70
-                    )
-                    .frame(
-                        width: max(44, proxy.size.width * box.w),
-                        height: max(44, proxy.size.height * box.h)
-                    )
-                    .position(
-                        x: proxy.size.width * box.midX,
-                        y: proxy.size.height * box.midY
-                    )
-                    .animation(.spring(response: 0.42, dampingFraction: 0.84), value: box)
-                    .transition(.opacity.combined(with: .scale(scale: 0.96)))
+        ZStack {
+            // 1. Subtle Offline Horizon Level (non-intrusive hairline when upright within ±12°)
+            if !motionTracker.hasActiveGuidance && motionTracker.isWithinHorizonIndicatorRange {
+                offlineHorizonLevel
+                    .allowsHitTesting(false)
+                    .transition(.opacity)
+            }
+
+            // 2. Center 60fps Visual Arrow + Target Ring + Alignment Dot + Instant Lock-In
+            if motionTracker.hasActiveGuidance {
+                activeSpatialReticle
+                    .allowsHitTesting(false)
+                    .transition(.opacity.combined(with: .scale(scale: 0.94)))
+            }
+
+            // 3. Top thermal notice & Bottom Cinema Autopilot Dashboard
+            VStack(spacing: 8) {
+                if let thermalWarning, !thermalWarning.isEmpty {
+                    HStack(spacing: 6) {
+                        Image(systemName: "thermometer.high")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.orange)
+                        Text(thermalWarning)
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(.white)
+                            .lineLimit(1)
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .background(.black.opacity(0.68), in: Capsule())
+                    .overlay(Capsule().strokeBorder(.orange.opacity(0.5), lineWidth: 0.7))
                     .allowsHitTesting(false)
                 }
 
-                // 2. Bottom HUD stack (warnings, tip pill, hardware parameter pill)
-                VStack(spacing: 8) {
-                    if let thermalWarning, !thermalWarning.isEmpty {
-                        warningBanner(
-                            icon: "thermometer.high",
-                            text: thermalWarning,
-                            tint: .orange,
-                            actionLabel: nil,
-                            action: nil
-                        )
+                Spacer(minLength: 0)
+
+                if isAnalyzing && !motionTracker.hasActiveGuidance {
+                    HStack(spacing: 7) {
+                        ProgressView()
+                            .progressViewStyle(.circular)
+                            .tint(Color("AccentColor"))
+                            .scaleEffect(0.72)
+                        Text("正在看画面…")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.white.opacity(0.92))
                     }
-
-                    Spacer(minLength: 0)
-
-                    if let lightingShiftWarning, !lightingShiftWarning.isEmpty {
-                        warningBanner(
-                            icon: "sun.max.trianglebadge.exclamationmark",
-                            text: lightingShiftWarning,
-                            tint: .yellow,
-                            actionLabel: "恢复自动",
-                            action: onResetToAuto
-                        )
-                        .transition(.move(edge: .bottom).combined(with: .opacity))
-                    }
-
-                    if let decision, !decision.tip.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        directorTipPill(decision: decision)
-                            .transition(.move(edge: .bottom).combined(with: .opacity))
-                    } else if isAnalyzing {
-                        analyzingPill
-                            .transition(.opacity)
-                    }
-
-                    hardwareParameterPill
+                    .padding(.horizontal, 13)
+                    .padding(.vertical, 7)
+                    .background(.black.opacity(0.62), in: Capsule())
+                    .background(.ultraThinMaterial, in: Capsule())
+                    .transition(.opacity)
+                    .allowsHitTesting(false)
                 }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 12)
+
+                cinemaAutopilotDashboard
             }
-        }
-        .onChange(of: decision?.compositionScore) { _, newScore in
-            haptics.handleScoreUpdate(newScore, enabled: enableHaptics)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
         }
         .onAppear {
-            if enableHaptics {
-                haptics.prepareIfNeeded()
+            withAnimation(.easeInOut(duration: 0.65).repeatForever(autoreverses: true)) {
+                arrowPulse = true
             }
         }
     }
 
-    // MARK: - Subviews
+    // MARK: - Subtle Offline Horizon Level
 
-    private var analyzingPill: some View {
-        HStack(spacing: 8) {
-            ProgressView()
-                .progressViewStyle(.circular)
-                .tint(.white)
-                .scaleEffect(0.75)
-            Text("AI 导演正在分析光线与构图…")
-                .font(.caption.weight(.medium))
-                .foregroundStyle(.white.opacity(0.92))
+    private var offlineHorizonLevel: some View {
+        let levelColor: Color = motionTracker.isHorizonLevel ? emerald : .white.opacity(0.42)
+        return ZStack {
+            // Fixed left/right reference ticks
+            HStack(spacing: 84) {
+                Capsule()
+                    .fill(levelColor.opacity(0.7))
+                    .frame(width: 14, height: 1.5)
+                Capsule()
+                    .fill(levelColor.opacity(0.7))
+                    .frame(width: 14, height: 1.5)
+            }
+
+            // Live rotating center balance bar
+            Capsule()
+                .fill(levelColor)
+                .frame(width: motionTracker.isHorizonLevel ? 74 : 58, height: motionTracker.isHorizonLevel ? 2.2 : 1.5)
+                .rotationEffect(.degrees(motionTracker.horizonRollDegrees))
+                .animation(.interactiveSpring(response: 0.14, dampingFraction: 0.85), value: motionTracker.horizonRollDegrees)
+                .animation(.snappy(duration: 0.18), value: motionTracker.isHorizonLevel)
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 8)
-        .background(.ultraThinMaterial, in: Capsule())
-        .overlay(
-            Capsule().strokeBorder(.white.opacity(0.18), lineWidth: 0.75)
-        )
     }
 
-    private func directorTipPill(decision: DirectorDecision) -> some View {
-        let score = decision.compositionScore
-        let accentColor = scoreColor(score)
+    // MARK: - 60fps Visual Arrow + Target Ring + Floating Alignment Dot
 
-        return VStack(spacing: 6) {
-            HStack(spacing: 8) {
-                Image(systemName: score >= 85 ? "checkmark.seal.fill" : "lightbulb.fill")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(accentColor)
+    private var activeSpatialReticle: some View {
+        let aligned = motionTracker.isAligned
+        let direction = motionTracker.liveDirection
+        let ringColor: Color = aligned ? emerald : Color("AccentColor")
+        let dotTravel: CGFloat = 56.0
+        let dotX = CGFloat(motionTracker.dotOffsetX) * dotTravel
+        let dotY = CGFloat(motionTracker.dotOffsetY) * dotTravel
 
-                Text(decision.tip)
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(.white)
-                    .lineLimit(2)
-                    .multilineTextAlignment(.leading)
-
-                Spacer(minLength: 4)
-
-                Text("\(score)分")
-                    .font(.caption2.monospacedDigit().weight(.bold))
-                    .foregroundStyle(score >= 85 ? .black : .white)
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 3)
-                    .background(accentColor.opacity(score >= 85 ? 0.95 : 0.35), in: Capsule())
-            }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
-            .background(.black.opacity(0.58), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 16, style: .continuous)
-                    .strokeBorder(accentColor.opacity(score >= 85 ? 0.65 : 0.25), lineWidth: 0.8)
-            )
-
-            if let presetName = decision.suggestedPresetName?.trimmingCharacters(in: .whitespacesAndNewlines),
-               !presetName.isEmpty,
-               let onApplySuggestedPreset {
-                Button {
-                    onApplySuggestedPreset(presetName)
-                } label: {
-                    HStack(spacing: 5) {
-                        Image(systemName: "film")
-                            .font(.caption2)
-                        Text("推荐胶片：\(presetName)")
-                            .font(.caption2.weight(.medium))
-                        Image(systemName: "chevron.right")
-                            .font(.system(size: 9, weight: .bold))
-                    }
-                    .foregroundStyle(Color("AccentColor"))
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 5)
-                    .background(.black.opacity(0.55), in: Capsule())
-                    .overlay(
-                        Capsule().strokeBorder(Color("AccentColor").opacity(0.4), lineWidth: 0.7)
-                    )
+        return VStack(spacing: 14) {
+            ZStack {
+                // Big directional arrow positioned cleanly along the move direction
+                if !aligned {
+                    directionalArrowView(for: direction)
+                        .offset(arrowPlacementOffset(for: direction))
                 }
-                .buttonStyle(.plain)
-            }
-        }
-    }
 
-    private var hardwareParameterPill: some View {
-        Button {
-            if isHardwareLockedByAI {
-                onResetToAuto()
+                // Target Ring + Radial Alignment Progress Arc
+                ZStack {
+                    Circle()
+                        .fill(aligned ? emerald.opacity(0.18) : Color.black.opacity(0.24))
+                        .frame(width: 82, height: 82)
+
+                    Circle()
+                        .strokeBorder(
+                            aligned ? emerald : Color.white.opacity(0.32),
+                            lineWidth: aligned ? 3.2 : 1.8
+                        )
+                        .frame(width: 82, height: 82)
+
+                    if !aligned {
+                        Circle()
+                            .trim(from: 0, to: CGFloat(max(0.06, motionTracker.alignmentProgress)))
+                            .stroke(
+                                ringColor,
+                                style: StrokeStyle(lineWidth: 3.0, lineCap: .round)
+                            )
+                            .rotationEffect(.degrees(-90))
+                            .frame(width: 82, height: 82)
+                            .animation(.linear(duration: 0.08), value: motionTracker.alignmentProgress)
+                    }
+
+                    // Subtle center crosshair inside target ring
+                    if !aligned {
+                        Path { path in
+                            path.move(to: CGPoint(x: 41 - 7, y: 41))
+                            path.addLine(to: CGPoint(x: 41 + 7, y: 41))
+                            path.move(to: CGPoint(x: 41, y: 41 - 7))
+                            path.addLine(to: CGPoint(x: 41, y: 41 + 7))
+                        }
+                        .stroke(Color.white.opacity(0.45), lineWidth: 1.2)
+                        .frame(width: 82, height: 82)
+                    }
+
+                    // Live 60fps Alignment Dot (glides into center and snaps emerald!)
+                    if aligned {
+                        VStack(spacing: 1) {
+                            Image(systemName: "checkmark")
+                                .font(.system(size: 26, weight: .bold))
+                                .foregroundStyle(emerald)
+                        }
+                        .transition(.scale(scale: 0.6).combined(with: .opacity))
+                    } else if direction != .closer && direction != .back {
+                        Circle()
+                            .fill(Color("AccentColor"))
+                            .frame(width: 18, height: 18)
+                            .overlay(Circle().strokeBorder(.white, lineWidth: 2))
+                            .shadow(color: Color("AccentColor").opacity(0.7), radius: 8)
+                            .offset(x: dotX, y: dotY)
+                            .animation(.interactiveSpring(response: 0.12, dampingFraction: 0.82), value: dotX)
+                            .animation(.interactiveSpring(response: 0.12, dampingFraction: 0.82), value: dotY)
+                    } else {
+                        // Step-distance icon inside ring when closer/back
+                        Image(systemName: direction == .closer ? "plus.magnifyingglass" : "minus.magnifyingglass")
+                            .font(.system(size: 28, weight: .bold))
+                            .foregroundStyle(Color("AccentColor"))
+                            .scaleEffect(arrowPulse ? 1.12 : 0.94)
+                    }
+                }
+                .scaleEffect(aligned ? 1.08 : 1.0)
+                .animation(.spring(response: 0.28, dampingFraction: 0.65), value: aligned)
             }
-        } label: {
+            .frame(width: 240, height: 210)
+
+            // Crisp 2–4 Chinese char cue pill (NEVER long sentences, NEVER scores/jargon!)
             HStack(spacing: 6) {
-                Text(formattedZoom(telemetry.zoomFactor))
-                dotSeparator
-                Text(formattedAperture)
-                dotSeparator
-                Text(telemetry.formattedShutterSpeed)
-                dotSeparator
-                Text(formattedEVOrISO)
-
-                if isHardwareLockedByAI {
-                    dotSeparator
-                    HStack(spacing: 3) {
-                        Text("AI")
-                            .fontWeight(.bold)
-                        Image(systemName: "xmark")
-                            .font(.system(size: 9, weight: .bold))
-                    }
-                    .foregroundStyle(.black)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(Color("AccentColor"), in: Capsule())
-                } else {
-                    dotSeparator
-                    Text("AUTO")
-                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                        .foregroundStyle(.white.opacity(0.65))
+                if aligned {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.system(size: 16, weight: .bold))
                 }
+                Text(aligned ? "拍！" : motionTracker.liveShortLabel)
+                    .font(.system(size: aligned ? 19 : 17, weight: .bold, design: .rounded))
             }
-            .font(.system(size: 11.5, weight: .medium, design: .monospaced))
-            .foregroundStyle(.white.opacity(0.94))
-            .padding(.horizontal, 12)
-            .padding(.vertical, 7)
-            .background(.black.opacity(0.62), in: Capsule())
+            .foregroundStyle(aligned ? .black : .white)
+            .padding(.horizontal, aligned ? 20 : 16)
+            .padding(.vertical, 8)
+            .background(
+                aligned ? emerald : Color.black.opacity(0.68),
+                in: Capsule()
+            )
             .overlay(
                 Capsule().strokeBorder(
-                    isHardwareLockedByAI ? Color("AccentColor").opacity(0.7) : .white.opacity(0.18),
-                    lineWidth: 0.8
+                    aligned ? Color.white.opacity(0.45) : Color("AccentColor").opacity(0.7),
+                    lineWidth: 1.2
                 )
             )
+            .shadow(color: (aligned ? emerald : Color.black).opacity(0.45), radius: 10, y: 4)
+            .animation(.spring(response: 0.26, dampingFraction: 0.72), value: aligned)
+            .animation(.snappy(duration: 0.18), value: motionTracker.liveShortLabel)
         }
-        .buttonStyle(.plain)
-        .accessibilityLabel(isHardwareLockedByAI ? "AI 锁定参数，轻点恢复自动测光" : "当前实时曝光参数")
     }
 
-    private func warningBanner(
-        icon: String,
-        text: String,
-        tint: Color,
-        actionLabel: String?,
-        action: (() -> Void)?
-    ) -> some View {
-        HStack(spacing: 8) {
-            Image(systemName: icon)
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(tint)
-            Text(text)
-                .font(.caption2.weight(.medium))
-                .foregroundStyle(.white)
-                .lineLimit(2)
-            Spacer(minLength: 4)
-            if let actionLabel, let action {
-                Button(actionLabel, action: action)
-                    .font(.caption2.weight(.bold))
-                    .foregroundStyle(.black)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
-                    .background(tint, in: Capsule())
+    @ViewBuilder
+    private func directionalArrowView(for direction: MoveDirection) -> some View {
+        let spec = arrowSpec(for: direction)
+        if !spec.symbolName.isEmpty {
+            Image(systemName: spec.symbolName)
+                .font(.system(size: 50, weight: .bold))
+                .foregroundStyle(Color("AccentColor"))
+                .shadow(color: .black.opacity(0.75), radius: 8, y: 2)
+                .offset(spec.shift)
+        }
+    }
+
+    private func arrowSpec(for direction: MoveDirection) -> (symbolName: String, shift: CGSize) {
+        let pulseShift: CGFloat = arrowPulse ? 10 : -2
+        switch direction {
+        case .left:
+            return ("arrow.left", CGSize(width: -pulseShift, height: 0))
+        case .right:
+            return ("arrow.right", CGSize(width: pulseShift, height: 0))
+        case .up, .tiltUp:
+            return ("arrow.up", CGSize(width: 0, height: -pulseShift))
+        case .down, .tiltDown:
+            return ("arrow.down", CGSize(width: 0, height: pulseShift))
+        case .levelLeft:
+            return ("arrow.counterclockwise", CGSize(width: 0, height: -pulseShift * 0.4))
+        case .levelRight:
+            return ("arrow.clockwise", CGSize(width: 0, height: -pulseShift * 0.4))
+        case .closer:
+            return ("chevron.up.2", CGSize(width: 0, height: -pulseShift))
+        case .back:
+            return ("chevron.down.2", CGSize(width: 0, height: pulseShift))
+        case .holdStill:
+            return ("", .zero)
+        }
+    }
+
+    private func arrowPlacementOffset(for direction: MoveDirection) -> CGSize {
+        switch direction {
+        case .left: return CGSize(width: -84, height: 0)
+        case .right: return CGSize(width: 84, height: 0)
+        case .up, .tiltUp, .closer, .levelLeft, .levelRight: return CGSize(width: 0, height: -76)
+        case .down, .tiltDown, .back: return CGSize(width: 0, height: 76)
+        case .holdStill: return .zero
+        }
+    }
+
+    // MARK: - Read-Only Cinema Autopilot Dashboard Telemetry Bar
+
+    private var cinemaAutopilotDashboard: some View {
+        let barContent = HStack(spacing: 5) {
+            // Live Cinema Autopilot breathing indicator
+            HStack(spacing: 4) {
+                Circle()
+                    .fill(isHardwareLockedByAI || !recentlyAIAdjustedFields.isEmpty ? Color("AccentColor") : emerald)
+                    .frame(width: 5.5, height: 5.5)
+                Text("AI AUTO")
+                    .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                    .foregroundStyle(.white.opacity(0.85))
+            }
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(Color.white.opacity(0.10), in: Capsule())
+
+            telemetrySegment("\(telemetry.equivalentFocalLengthMM)mm", highlighted: recentlyAIAdjustedFields.contains(.zoom))
+            dot
+            telemetrySegment(formattedAperture, highlighted: recentlyAIAdjustedFields.contains(.aperture))
+            dot
+            telemetrySegment(telemetry.formattedShutterSpeed, highlighted: recentlyAIAdjustedFields.contains(.shutter))
+            dot
+            telemetrySegment("ISO \(Int(telemetry.iso.rounded()))", highlighted: recentlyAIAdjustedFields.contains(.iso))
+            dot
+            telemetrySegment("\(Int((telemetry.kelvin / 50.0).rounded() * 50))K", highlighted: recentlyAIAdjustedFields.contains(.kelvin))
+            dot
+            telemetrySegment(formattedEV, highlighted: recentlyAIAdjustedFields.contains(.evBias))
+        }
+        .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(.black.opacity(0.56), in: Capsule())
+        .overlay(
+            Capsule().strokeBorder(
+                recentlyAIAdjustedFields.isEmpty ? Color.white.opacity(0.14) : Color("AccentColor").opacity(0.55),
+                lineWidth: 0.75
+            )
+        )
+        .animation(.easeOut(duration: 0.25), value: telemetry)
+        .animation(.easeInOut(duration: 0.25), value: recentlyAIAdjustedFields)
+
+        return Group {
+            if isProMode, let onTapTelemetryBar {
+                Button(action: onTapTelemetryBar) {
+                    barContent
+                }
+                .buttonStyle(.plain)
+            } else {
+                barContent
+                    .allowsHitTesting(false)
             }
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 7)
-        .background(.black.opacity(0.72), in: Capsule())
-        .overlay(
-            Capsule().strokeBorder(tint.opacity(0.55), lineWidth: 0.8)
-        )
     }
 
-    // MARK: - Formatting Helpers
+    private func telemetrySegment(_ text: String, highlighted: Bool) -> some View {
+        Text(text)
+            .contentTransition(.numericText())
+            .foregroundStyle(highlighted ? Color("AccentColor") : .white.opacity(0.78))
+            .fontWeight(highlighted ? .bold : .medium)
+            .scaleEffect(highlighted ? 1.06 : 1.0)
+    }
 
-    private var dotSeparator: some View {
+    private var dot: some View {
         Text("·")
-            .foregroundStyle(.white.opacity(0.45))
-    }
-
-    private func formattedZoom(_ zoom: Double) -> String {
-        if abs(zoom.rounded() - zoom) < 0.05 {
-            return "\(Int(zoom.rounded()))x"
-        }
-        return String(format: "%.1fx", zoom)
+            .foregroundStyle(.white.opacity(0.32))
     }
 
     private var formattedAperture: String {
@@ -393,7 +379,7 @@ public struct DirectorHUDOverlay: View {
             case .physical(let f):
                 return formatFStop(f)
             case .virtualBokeh(_, let virtualF, _):
-                return "\(formatFStop(virtualF))v"
+                return formatFStop(virtualF)
             case .fixed(let f):
                 return formatFStop(f)
             }
@@ -408,82 +394,10 @@ public struct DirectorHUDOverlay: View {
         return String(format: "ƒ/%.1f", fNumber)
     }
 
-    private var formattedEVOrISO: String {
-        if abs(telemetry.evBias) >= 0.05 {
-            return String(format: "%+.1fEV", telemetry.evBias)
+    private var formattedEV: String {
+        if abs(telemetry.evBias) < 0.05 {
+            return "0.0EV"
         }
-        return "ISO \(Int(telemetry.iso.rounded()))"
-    }
-
-    private func scoreColor(_ score: Int) -> Color {
-        switch score {
-        case 85...100:
-            return Color(red: 0.30, green: 0.88, blue: 0.56)
-        case 65..<85:
-            return Color("AccentColor")
-        default:
-            return .white.opacity(0.85)
-        }
-    }
-}
-
-// MARK: - Minimalist Camera Guide Box Brackets
-
-private struct GuideBoxBracketsView: View {
-    let score: Int
-
-    private var strokeColor: Color {
-        if score >= 85 {
-            return Color(red: 0.30, green: 0.88, blue: 0.56)
-        }
-        return Color("AccentColor")
-    }
-
-    var body: some View {
-        GeometryReader { geo in
-            let w = geo.size.width
-            let h = geo.size.height
-            let leg = min(max(min(w, h) * 0.16, 12), 26)
-
-            ZStack {
-                RoundedRectangle(cornerRadius: 4)
-                    .strokeBorder(strokeColor.opacity(0.22), style: StrokeStyle(lineWidth: 0.8, dash: [4, 4]))
-
-                Path { path in
-                    // Top-left corner
-                    path.move(to: CGPoint(x: 0, y: leg))
-                    path.addLine(to: CGPoint(x: 0, y: 0))
-                    path.addLine(to: CGPoint(x: leg, y: 0))
-
-                    // Top-right corner
-                    path.move(to: CGPoint(x: w - leg, y: 0))
-                    path.addLine(to: CGPoint(x: w, y: 0))
-                    path.addLine(to: CGPoint(x: w, y: leg))
-
-                    // Bottom-right corner
-                    path.move(to: CGPoint(x: w, y: h - leg))
-                    path.addLine(to: CGPoint(x: w, y: h))
-                    path.addLine(to: CGPoint(x: w - leg, y: h))
-
-                    // Bottom-left corner
-                    path.move(to: CGPoint(x: leg, y: h))
-                    path.addLine(to: CGPoint(x: 0, y: h))
-                    path.addLine(to: CGPoint(x: 0, y: h - leg))
-                }
-                .stroke(strokeColor.opacity(0.95), style: StrokeStyle(lineWidth: 2.0, lineCap: .round, lineJoin: .round))
-
-                // Subtle center crosshair
-                Path { path in
-                    let cx = w * 0.5
-                    let cy = h * 0.5
-                    let arm: CGFloat = 5
-                    path.move(to: CGPoint(x: cx - arm, y: cy))
-                    path.addLine(to: CGPoint(x: cx + arm, y: cy))
-                    path.move(to: CGPoint(x: cx, y: cy - arm))
-                    path.addLine(to: CGPoint(x: cx, y: cy + arm))
-                }
-                .stroke(strokeColor.opacity(0.5), lineWidth: 1.0)
-            }
-        }
+        return String(format: "%+.1fEV", telemetry.evBias)
     }
 }

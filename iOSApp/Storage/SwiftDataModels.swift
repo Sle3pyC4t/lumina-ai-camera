@@ -300,6 +300,12 @@ public final class LuminaPersistenceStore: ObservableObject {
 
     public private(set) var container: ModelContainer?
 
+    // Queued mutations submitted during cold start before SQLite finishes booting (P2-8 fix).
+    private var pendingEarlyPresetUpserts: [UUID: UserPresetDTO] = [:]
+    private var pendingEarlyPresetDeletes: Set<UUID> = []
+    private var pendingEarlyProjectUpserts: [UUID: PhotoProjectDTO] = [:]
+    private var pendingEarlyProjectDeletes: Set<UUID> = []
+
     public init(container: ModelContainer? = nil) {
         self.container = container
         if container != nil {
@@ -308,7 +314,8 @@ public final class LuminaPersistenceStore: ObservableObject {
         }
     }
 
-    /// Asynchronously attaches the persistent SwiftData container without blocking cold-start camera preview.
+    /// Asynchronously attaches the persistent SwiftData container without blocking cold-start camera preview,
+    /// and flushes any early in-memory saves made before storage finished initializing.
     public func initializeAsync(inMemory: Bool = false) async {
         guard container == nil else {
             reloadAll()
@@ -317,16 +324,21 @@ public final class LuminaPersistenceStore: ObservableObject {
         let created = await LuminaModelContainer.makeContainerAsync(inMemory: inMemory)
         container = created
         isReady = true
+        flushPendingEarlyMutations(into: created)
         reloadAll()
     }
 
-    /// Reloads all presets and photo projects from SwiftData into published DTO snapshots.
+    /// Reloads all presets and photo projects from SwiftData into published DTO snapshots
+    /// using deterministic sort descriptors (P1-1 fix: `createdAt` + `id` tie-breaker).
     public func reloadAll() {
         guard let container = container else { return }
         let context = container.mainContext
 
         let presetDescriptor = FetchDescriptor<UserPresetEntity>(
-            sortBy: [SortDescriptor(\UserPresetEntity.createdAt, order: .forward)]
+            sortBy: [
+                SortDescriptor(\UserPresetEntity.createdAt, order: .forward),
+                SortDescriptor(\UserPresetEntity.id, order: .forward)
+            ]
         )
         if let entities = try? context.fetch(presetDescriptor) {
             let dtos = entities.map { $0.toDTO() }
@@ -336,7 +348,10 @@ public final class LuminaPersistenceStore: ObservableObject {
         }
 
         let projectDescriptor = FetchDescriptor<PhotoProjectEntity>(
-            sortBy: [SortDescriptor(\PhotoProjectEntity.updatedAt, order: .reverse)]
+            sortBy: [
+                SortDescriptor(\PhotoProjectEntity.updatedAt, order: .reverse),
+                SortDescriptor(\PhotoProjectEntity.id, order: .forward)
+            ]
         )
         if let projectEntities = try? context.fetch(projectDescriptor) {
             projects = projectEntities.map { $0.toDTO() }
@@ -345,24 +360,16 @@ public final class LuminaPersistenceStore: ObservableObject {
 
     // MARK: - Preset CRUD
 
-    /// Inserts or updates a `UserPresetDTO` in SwiftData.
+    /// Inserts or updates a `UserPresetDTO` in SwiftData (or queues if store is still booting).
     public func savePreset(_ dto: UserPresetDTO) {
         guard let container = container else {
+            pendingEarlyPresetDeletes.remove(dto.id)
+            pendingEarlyPresetUpserts[dto.id] = dto
             upsertInMemoryPreset(dto)
             return
         }
-        let context = container.mainContext
-        let targetID = dto.id
-        let descriptor = FetchDescriptor<UserPresetEntity>(
-            predicate: #Predicate<UserPresetEntity> { $0.id == targetID }
-        )
-
-        if let existing = try? context.fetch(descriptor).first {
-            existing.apply(dto: dto)
-        } else {
-            context.insert(UserPresetEntity.fromDTO(dto))
-        }
-        try? context.save()
+        upsertPreset(dto, in: container.mainContext)
+        try? container.mainContext.save()
         reloadAll()
     }
 
@@ -378,27 +385,25 @@ public final class LuminaPersistenceStore: ObservableObject {
     public func deletePreset(id: UUID) {
         guard id != UserPresetDTO.builtInPresets.first?.id else { return }
         guard let container = container else {
+            pendingEarlyPresetUpserts.removeValue(forKey: id)
+            pendingEarlyPresetDeletes.insert(id)
             presets.removeAll { $0.id == id }
-            pinnedPresets = presets.filter(\.isPinnedToViewfinder)
+            let pinned = presets.filter(\.isPinnedToViewfinder)
+            pinnedPresets = pinned.isEmpty ? [UserPresetDTO.builtInPresets[0]] : pinned
             return
         }
-        let context = container.mainContext
-        let targetID = id
-        let descriptor = FetchDescriptor<UserPresetEntity>(
-            predicate: #Predicate<UserPresetEntity> { $0.id == targetID }
-        )
-        if let existing = try? context.fetch(descriptor).first {
-            context.delete(existing)
-            try? context.save()
-        }
+        deletePreset(id: id, in: container.mainContext)
+        try? container.mainContext.save()
         reloadAll()
     }
 
     // MARK: - PhotoProject CRUD
 
-    /// Inserts or updates a `PhotoProjectDTO` in SwiftData.
+    /// Inserts or updates a `PhotoProjectDTO` in SwiftData (or queues if store is still booting).
     public func saveProject(_ dto: PhotoProjectDTO) {
         guard let container = container else {
+            pendingEarlyProjectDeletes.remove(dto.id)
+            pendingEarlyProjectUpserts[dto.id] = dto
             if let idx = projects.firstIndex(where: { $0.id == dto.id }) {
                 projects[idx] = dto
             } else {
@@ -406,17 +411,8 @@ public final class LuminaPersistenceStore: ObservableObject {
             }
             return
         }
-        let context = container.mainContext
-        let targetID = dto.id
-        let descriptor = FetchDescriptor<PhotoProjectEntity>(
-            predicate: #Predicate<PhotoProjectEntity> { $0.id == targetID }
-        )
-        if let existing = try? context.fetch(descriptor).first {
-            existing.apply(dto: dto)
-        } else {
-            context.insert(PhotoProjectEntity.fromDTO(dto))
-        }
-        try? context.save()
+        upsertProject(dto, in: container.mainContext)
+        try? container.mainContext.save()
         reloadAll()
     }
 
@@ -436,22 +432,90 @@ public final class LuminaPersistenceStore: ObservableObject {
     /// Deletes a `PhotoProjectEntity` by ID.
     public func deleteProject(id: UUID) {
         guard let container = container else {
+            pendingEarlyProjectUpserts.removeValue(forKey: id)
+            pendingEarlyProjectDeletes.insert(id)
             projects.removeAll { $0.id == id }
             return
         }
+        deleteProject(id: id, in: container.mainContext)
+        try? container.mainContext.save()
+        reloadAll()
+    }
+
+    // MARK: - Internal Persistence Helpers
+
+    private func flushPendingEarlyMutations(into container: ModelContainer) {
+        guard !pendingEarlyPresetUpserts.isEmpty
+            || !pendingEarlyPresetDeletes.isEmpty
+            || !pendingEarlyProjectUpserts.isEmpty
+            || !pendingEarlyProjectDeletes.isEmpty else {
+            return
+        }
+
         let context = container.mainContext
+        for id in pendingEarlyPresetDeletes {
+            deletePreset(id: id, in: context)
+        }
+        for dto in pendingEarlyPresetUpserts.values {
+            upsertPreset(dto, in: context)
+        }
+        for id in pendingEarlyProjectDeletes {
+            deleteProject(id: id, in: context)
+        }
+        for dto in pendingEarlyProjectUpserts.values {
+            upsertProject(dto, in: context)
+        }
+        try? context.save()
+
+        pendingEarlyPresetUpserts.removeAll()
+        pendingEarlyPresetDeletes.removeAll()
+        pendingEarlyProjectUpserts.removeAll()
+        pendingEarlyProjectDeletes.removeAll()
+    }
+
+    private func upsertPreset(_ dto: UserPresetDTO, in context: ModelContext) {
+        let targetID = dto.id
+        let descriptor = FetchDescriptor<UserPresetEntity>(
+            predicate: #Predicate<UserPresetEntity> { $0.id == targetID }
+        )
+        if let existing = try? context.fetch(descriptor).first {
+            existing.apply(dto: dto)
+        } else {
+            context.insert(UserPresetEntity.fromDTO(dto))
+        }
+    }
+
+    private func deletePreset(id: UUID, in context: ModelContext) {
+        let targetID = id
+        let descriptor = FetchDescriptor<UserPresetEntity>(
+            predicate: #Predicate<UserPresetEntity> { $0.id == targetID }
+        )
+        if let existing = try? context.fetch(descriptor).first {
+            context.delete(existing)
+        }
+    }
+
+    private func upsertProject(_ dto: PhotoProjectDTO, in context: ModelContext) {
+        let targetID = dto.id
+        let descriptor = FetchDescriptor<PhotoProjectEntity>(
+            predicate: #Predicate<PhotoProjectEntity> { $0.id == targetID }
+        )
+        if let existing = try? context.fetch(descriptor).first {
+            existing.apply(dto: dto)
+        } else {
+            context.insert(PhotoProjectEntity.fromDTO(dto))
+        }
+    }
+
+    private func deleteProject(id: UUID, in context: ModelContext) {
         let targetID = id
         let descriptor = FetchDescriptor<PhotoProjectEntity>(
             predicate: #Predicate<PhotoProjectEntity> { $0.id == targetID }
         )
         if let existing = try? context.fetch(descriptor).first {
             context.delete(existing)
-            try? context.save()
         }
-        reloadAll()
     }
-
-    // MARK: - In-Memory Fallback (Before Async Store Finishes Booting)
 
     private func upsertInMemoryPreset(_ dto: UserPresetDTO) {
         if let idx = presets.firstIndex(where: { $0.id == dto.id }) {

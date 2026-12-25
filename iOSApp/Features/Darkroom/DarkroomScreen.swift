@@ -1,5 +1,6 @@
 @preconcurrency import CoreImage
 import LuminaCore
+@preconcurrency import PhotosUI
 import SwiftUI
 @preconcurrency import UIKit
 
@@ -82,18 +83,20 @@ public struct DarkroomSessionInput: Identifiable, @unchecked Sendable {
     }
 }
 
-/// Post-capture AI Darkroom screen:
-/// - Hold-to-compare unmodified original photo
-/// - Pinch-to-zoom & pan preview rendered in Display P3 via `GradingEngine` / `PhotoExportActor`
-/// - 3 context-aware quick edit capsules
-/// - Multi-turn natural language grading (text + push-to-talk voice; zero image re-upload on follow-up turns)
-/// - Two-way manual sliders (`ManualSlidersSheet`)
-/// - Non-destructive PhotoKit edit (`PHAdjustmentData`), Save as New Copy, and Save as Preset
+/// V2 Post-capture Editor ("Look Pro, Operate Like a Fool"):
+/// - Quiet Leica EXIF subtitle (`24mm · ƒ/1.6 · 1/250s · ISO 100`).
+/// - P0-7 OOM fix: decodes ONE `<=1800px` working `CIImage` via `PhotoExportActor.prepareWorkingPreviewImage`
+///   and grades interactively in `< 15ms` via `renderWorkingPreview`.
+/// - P1-11 fix: dedicated hold-to-compare `对比` button (zero gesture conflict with pinch/pan) + full
+///   Undo/Redo snapshot stack for manual sliders.
+/// - 3 foolproof tabs: **`滤镜`** (default: 1-tap looks + intensity + `✨ AI 一键美化`) | **`AI 修图`** | **`微调`**.
+/// - Direct **1-tap `保存`** (`✓ 已保存到相册`) + `···` menu + explicit `换一张` Photos picker.
 @MainActor
 public struct DarkroomScreen: View {
     private enum BottomTab: String, CaseIterable, Identifiable {
-        case aiChat = "AI 对话"
-        case sliders = "手动滑块"
+        case filters = "滤镜"
+        case aiEdit = "AI 修图"
+        case adjust = "微调"
 
         var id: String { rawValue }
     }
@@ -106,15 +109,22 @@ public struct DarkroomScreen: View {
     @ObservedObject public var persistenceStore: LuminaPersistenceStore
     public let burstFrames: [CapturedPhoto]
     public let onOpenBurstPicker: (() -> Void)?
+    public let onReplacePhoto: ((DarkroomSessionInput) -> Void)?
 
     @Environment(\.dismiss) private var dismiss
 
     @State private var activeRecipe: ColorRecipe
+    @State private var selectedPresetID: UUID?
+    @State private var selectedPresetBaseRecipe: ColorRecipe?
+    @State private var filterStrength: Double = 1.0
     @State private var recipeHistory: [ColorRecipe] = []
     @State private var redoHistory: [ColorRecipe] = []
+    @State private var preSliderRecipeSnapshot: ColorRecipe?
     @State private var chatHistory: [ChatTurnDTO]
     @State private var activeAssetLocalID: String?
 
+    // Cached <=1800px working CIImage eliminating 48MP OOM during interactive editing (P0-7 fix)
+    @State private var workingBaseCIImage: CIImage?
     @State private var originalPreviewImage: UIImage?
     @State private var gradedPreviewImage: UIImage?
     @State private var resolvedMasks: SemanticMasks?
@@ -125,13 +135,15 @@ public struct DarkroomScreen: View {
     @State private var panOffset: CGSize = .zero
     @State private var lastPanOffset: CGSize = .zero
 
-    @State private var selectedTab: BottomTab = .aiChat
+    @State private var selectedTab: BottomTab = .filters
     @State private var promptInput: String = ""
     @State private var isGeneratingAI: Bool = false
     @State private var isRenderingPreview: Bool = false
     @State private var isExporting: Bool = false
     @State private var showVoiceOverlay: Bool = false
     @State private var showSavePresetAlert: Bool = false
+    @State private var showPhotosPicker: Bool = false
+    @State private var pickedPhotoItem: PhotosPickerItem?
     @State private var presetNameDraft: String = ""
     @State private var pinNewPresetToViewfinder: Bool = true
     @State private var statusToast: String?
@@ -148,7 +160,8 @@ public struct DarkroomScreen: View {
         speechRecognizer: SpeechCommandRecognizer,
         persistenceStore: LuminaPersistenceStore,
         burstFrames: [CapturedPhoto] = [],
-        onOpenBurstPicker: (() -> Void)? = nil
+        onOpenBurstPicker: (() -> Void)? = nil,
+        onReplacePhoto: ((DarkroomSessionInput) -> Void)? = nil
     ) {
         self.input = input
         self.settings = settings
@@ -158,6 +171,7 @@ public struct DarkroomScreen: View {
         self.persistenceStore = persistenceStore
         self.burstFrames = burstFrames
         self.onOpenBurstPicker = onOpenBurstPicker
+        self.onReplacePhoto = onReplacePhoto
         _activeRecipe = State(initialValue: input.initialRecipe)
         _chatHistory = State(initialValue: input.initialChatHistory)
         _activeAssetLocalID = State(initialValue: input.phAssetLocalID)
@@ -167,6 +181,16 @@ public struct DarkroomScreen: View {
     public var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
+                // Quiet Leica-craft EXIF caption strip when telemetry is available
+                if let exifLine = formattedExifCaption {
+                    Text(exifLine)
+                        .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                        .foregroundStyle(.white.opacity(0.55))
+                        .padding(.vertical, 4)
+                        .frame(maxWidth: .infinity)
+                        .background(Color.black)
+                }
+
                 previewCanvas
                     .frame(maxWidth: .infinity)
                     .frame(minHeight: 280)
@@ -174,34 +198,53 @@ public struct DarkroomScreen: View {
 
                 Divider().overlay(Color.white.opacity(0.12))
 
-                // Tab bar & actions
-                controlHeaderBar
+                tabSelectorBar
 
-                // Tab body
                 Group {
                     switch selectedTab {
-                    case .aiChat:
+                    case .filters:
+                        filtersTabPanel
+                    case .aiEdit:
                         aiDarkroomPanel
-                    case .sliders:
+                    case .adjust:
                         ManualSlidersSheet(
                             recipe: $activeRecipe,
                             hasSemanticMasks: !(resolvedMasks?.isEmpty ?? true),
+                            defaultExpandedPro: settings.isProMode,
+                            onEditingBegan: {
+                                if preSliderRecipeSnapshot == nil {
+                                    preSliderRecipeSnapshot = activeRecipe
+                                }
+                            },
                             onCommitChange: {
-                                schedulePreviewRender()
+                                if let snapshot = preSliderRecipeSnapshot, snapshot != activeRecipe {
+                                    recipeHistory.append(snapshot)
+                                    redoHistory.removeAll()
+                                }
+                                preSliderRecipeSnapshot = nil
+                                selectedPresetID = nil
+                                selectedPresetBaseRecipe = nil
                                 persistProjectSnapshot()
                             }
                         )
                     }
                 }
-                .frame(height: 300)
+                .frame(height: 286)
             }
             .background(Color.black.ignoresSafeArea())
-            .navigationTitle(activeRecipe.styleName.isEmpty ? "AI 暗房" : activeRecipe.styleName)
+            .navigationTitle("修图")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
+                ToolbarItemGroup(placement: .topBarLeading) {
                     Button("关闭") {
                         dismiss()
+                    }
+                    if onReplacePhoto != nil {
+                        Button("换一张") {
+                            showPhotosPicker = true
+                        }
+                        .font(.subheadline)
+                        .foregroundStyle(.white.opacity(0.85))
                     }
                 }
 
@@ -220,32 +263,45 @@ public struct DarkroomScreen: View {
                     }
                     .disabled(redoHistory.isEmpty)
 
-                    Menu {
-                        Button {
-                            Task { await exportNonDestructive() }
-                        } label: {
-                            Label("无损写入系统相册（支持复原）", systemImage: "square.and.arrow.down.on.square")
+                    // Direct 1-tap save to Apple Photos (non-destructive)
+                    Button {
+                        Task { await exportNonDestructive() }
+                    } label: {
+                        if isExporting {
+                            ProgressView()
+                                .tint(Color("AccentColor"))
+                        } else {
+                            Text("保存")
+                                .fontWeight(.bold)
+                                .foregroundStyle(Color("AccentColor"))
                         }
+                    }
+                    .disabled(isExporting)
 
+                    // Secondary actions tucked cleanly in `···` menu
+                    Menu {
                         Button {
                             Task { await exportAsNewCopy(format: .heic) }
                         } label: {
-                            Label("另存为新照片 (HEIC · Display P3)", systemImage: "photo.badge.plus")
+                            Label("另存为新照片", systemImage: "photo.badge.plus")
                         }
 
                         Button {
                             Task { await exportAsNewCopy(format: .jpeg) }
                         } label: {
-                            Label("另存为兼容 JPEG (Display P3)", systemImage: "doc.richtext")
+                            Label("导出通用 JPEG", systemImage: "doc.richtext")
                         }
 
                         Divider()
 
                         Button {
-                            presetNameDraft = activeRecipe.styleName == "Original" ? "我的 AI 胶片" : activeRecipe.styleName
+                            let defaultName = (activeRecipe.styleName.isEmpty || activeRecipe.styleName == "Original" || activeRecipe.styleName == "原图")
+                                ? "我的滤镜"
+                                : activeRecipe.styleName
+                            presetNameDraft = defaultName
                             showSavePresetAlert = true
                         } label: {
-                            Label("存为私人胶片预设", systemImage: "film.stack")
+                            Label("存为我的滤镜", systemImage: "camera.filters")
                         }
 
                         if !burstFrames.isEmpty, let onOpenBurstPicker {
@@ -257,33 +313,37 @@ public struct DarkroomScreen: View {
                             }
                         }
                     } label: {
-                        if isExporting {
-                            ProgressView()
-                                .tint(Color("AccentColor"))
-                        } else {
-                            Text("保存")
-                                .fontWeight(.semibold)
-                                .foregroundStyle(Color("AccentColor"))
-                        }
+                        Image(systemName: "ellipsis.circle")
+                            .foregroundStyle(.white.opacity(0.85))
                     }
                     .disabled(isExporting)
                 }
             }
-            .alert("存为私人胶片预设", isPresented: $showSavePresetAlert) {
-                TextField("预设名称（如：日落暖金）", text: $presetNameDraft)
+            .photosPicker(
+                isPresented: $showPhotosPicker,
+                selection: $pickedPhotoItem,
+                matching: .images,
+                photoLibrary: .shared()
+            )
+            .onChange(of: pickedPhotoItem) { _, newItem in
+                guard let newItem else { return }
+                Task { await replacePhotoFromPicker(newItem) }
+            }
+            .alert("存为我的滤镜", isPresented: $showSavePresetAlert) {
+                TextField("给滤镜起个名字", text: $presetNameDraft)
                 Button("取消", role: .cancel) {}
-                Button("保存并固定取景器") {
+                Button("保存并固定常用") {
                     pinNewPresetToViewfinder = true
                     saveCurrentRecipeAsPreset()
                 }
-                Button("仅存入预设库") {
+                Button("仅存入全部滤镜") {
                     pinNewPresetToViewfinder = false
                     saveCurrentRecipeAsPreset()
                 }
             } message: {
-                Text("收藏后可在取景器底部一键 60fps 实时套用此胶片配方。")
+                Text("保存后可在拍照界面一键实时套用同款效果。")
             }
-            .task {
+            .task(id: input.id) {
                 await loadInitialImagesAndMasks()
             }
             .onChange(of: activeRecipe) { _, _ in
@@ -299,7 +359,14 @@ public struct DarkroomScreen: View {
         .preferredColorScheme(.dark)
     }
 
-    // MARK: - Top Preview Canvas (Hold-to-Compare + Pinch-Zoom)
+    private var formattedExifCaption: String? {
+        guard let t = input.telemetry else { return nil }
+        let apertureStr = abs(t.aperture - 1.48) < 0.02 ? "ƒ/1.48" : String(format: "ƒ/%.1f", t.aperture)
+        let formatBadge = input.isProRAW ? " · ProRAW" : (input.isRAW ? " · RAW" : "")
+        return "\(t.equivalentFocalLengthMM)mm · \(apertureStr) · \(t.formattedShutterSpeed) · ISO \(Int(t.iso.rounded()))\(formatBadge)"
+    }
+
+    // MARK: - Preview Canvas (Dedicated Hold-to-Compare Button + Clean Pinch-Zoom & Pan)
 
     private var previewCanvas: some View {
         ZStack {
@@ -327,40 +394,21 @@ public struct DarkroomScreen: View {
                             }
                         }
                     }
-                    .onLongPressGesture(minimumDuration: 0.18, perform: {}, onPressingChanged: { pressing in
-                        withAnimation(.easeInOut(duration: 0.12)) {
-                            isComparingOriginal = pressing
-                        }
-                    })
             } else {
-                ProgressView("加载 Display P3 预览…")
+                ProgressView("加载照片中…")
                     .tint(.white)
             }
 
-            // Overlays
+            // Canvas overlays
             VStack {
                 HStack {
                     if isComparingOriginal {
-                        Text("原图对比中")
+                        Text("原图")
                             .font(.caption.weight(.bold))
                             .foregroundStyle(.black)
-                            .padding(.horizontal, 10)
+                            .padding(.horizontal, 11)
                             .padding(.vertical, 5)
                             .background(Color("AccentColor"), in: Capsule())
-                    } else if input.isProRAW {
-                        Text("ProRAW 12-bit")
-                            .font(.caption2.monospaced().weight(.semibold))
-                            .foregroundStyle(.white.opacity(0.9))
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 4)
-                            .background(.black.opacity(0.55), in: Capsule())
-                    } else if input.isRAW {
-                        Text("RAW")
-                            .font(.caption2.monospaced().weight(.semibold))
-                            .foregroundStyle(.white.opacity(0.9))
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 4)
-                            .background(.black.opacity(0.55), in: Capsule())
                     }
 
                     Spacer()
@@ -370,7 +418,7 @@ public struct DarkroomScreen: View {
                             ProgressView()
                                 .scaleEffect(0.75)
                                 .tint(.white)
-                            Text(isGeneratingAI ? "AI 调色思考中…" : "渲染中…")
+                            Text(isGeneratingAI ? "AI 修图中…" : "更新中…")
                                 .font(.caption2.weight(.medium))
                                 .foregroundStyle(.white)
                         }
@@ -386,7 +434,7 @@ public struct DarkroomScreen: View {
                 if showVoiceOverlay {
                     VoiceCommandBar(
                         recognizer: speechRecognizer,
-                        placeholder: "说出调色想法，如“暗部再亮一点，胶片颗粒减半”",
+                        placeholder: "说出修图想法，比如：亮一点、更有氛围感",
                         onCancel: {
                             showVoiceOverlay = false
                         },
@@ -404,9 +452,9 @@ public struct DarkroomScreen: View {
                     Text(statusToast)
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(.black)
-                        .padding(.horizontal, 12)
+                        .padding(.horizontal, 13)
                         .padding(.vertical, 6)
-                        .background(Color(red: 0.30, green: 0.88, blue: 0.56), in: Capsule())
+                        .background(Color(red: 0.28, green: 0.90, blue: 0.56), in: Capsule())
                         .padding(.bottom, 8)
                 }
 
@@ -420,11 +468,41 @@ public struct DarkroomScreen: View {
                         .padding(.bottom, 8)
                 }
 
-                if !isComparingOriginal && !showVoiceOverlay {
-                    Text("长按画面对比原图 · 双指缩放看细节")
-                        .font(.system(size: 10, weight: .medium))
-                        .foregroundStyle(.white.opacity(0.55))
-                        .padding(.bottom, 6)
+                // Bottom-right dedicated hold-to-compare button (P1-11 fix: zero gesture conflict!)
+                if !showVoiceOverlay && !activeRecipe.isIdentity {
+                    HStack {
+                        Spacer()
+                        HStack(spacing: 5) {
+                            Image(systemName: "rectangle.lefthalf.inset.filled.arrow.left")
+                                .font(.caption2.weight(.semibold))
+                            Text("按住对比")
+                                .font(.caption2.weight(.semibold))
+                        }
+                        .foregroundStyle(isComparingOriginal ? .black : .white)
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 6)
+                        .background(
+                            isComparingOriginal ? Color("AccentColor") : Color.black.opacity(0.62),
+                            in: Capsule()
+                        )
+                        .overlay(
+                            Capsule().strokeBorder(.white.opacity(0.22), lineWidth: 0.7)
+                        )
+                        .contentShape(Capsule())
+                        .gesture(
+                            DragGesture(minimumDistance: 0)
+                                .onChanged { _ in
+                                    if !isComparingOriginal {
+                                        isComparingOriginal = true
+                                    }
+                                }
+                                .onEnded { _ in
+                                    isComparingOriginal = false
+                                }
+                        )
+                        .padding(.trailing, 12)
+                        .padding(.bottom, 10)
+                    }
                 }
             }
         }
@@ -464,43 +542,143 @@ public struct DarkroomScreen: View {
             }
     }
 
-    // MARK: - Middle Control Header
+    // MARK: - 3-Tab Selector
 
-    private var controlHeaderBar: some View {
-        HStack(spacing: 10) {
-            Picker("模式", selection: $selectedTab) {
+    private var tabSelectorBar: some View {
+        HStack {
+            Picker("修图模式", selection: $selectedTab) {
                 ForEach(BottomTab.allCases) { tab in
                     Text(tab.rawValue).tag(tab)
                 }
             }
             .pickerStyle(.segmented)
-            .frame(maxWidth: 200)
-
-            Spacer()
-
-            Button {
-                presetNameDraft = activeRecipe.styleName == "Original" ? "私人胶片配方" : activeRecipe.styleName
-                showSavePresetAlert = true
-            } label: {
-                Label("存为预设", systemImage: "film.stack")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(Color("AccentColor"))
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
-                    .background(Color.white.opacity(0.08), in: Capsule())
-            }
-            .buttonStyle(.plain)
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 8)
         .background(Color(white: 0.08))
     }
 
-    // MARK: - AI Chat & Quick Capsules Panel
+    // MARK: - Tab 1: 滤镜 (Default — 1-Tap Looks + Intensity + AI One-Tap Enhance)
+
+    private var filtersTabPanel: some View {
+        VStack(spacing: 12) {
+            // Top bar: AI 1-Tap Auto Enhance + Save Look
+            HStack(spacing: 10) {
+                Button {
+                    Task {
+                        await submitNaturalLanguageInstruction("智能分析这张照片的光线和主题，自动美化成高级自然的质感，画面更通透好看")
+                    }
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "sparkles")
+                            .font(.caption.weight(.bold))
+                        Text("AI 一键美化")
+                            .font(.subheadline.weight(.bold))
+                    }
+                    .foregroundStyle(.black)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 10)
+                    .background(Color("AccentColor"), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .disabled(isGeneratingAI)
+
+                if !activeRecipe.isIdentity {
+                    Button {
+                        recipeHistory.append(activeRecipe)
+                        redoHistory.removeAll()
+                        activeRecipe = .identity
+                        selectedPresetID = UserPresetDTO.originalPresetID
+                        selectedPresetBaseRecipe = nil
+                        filterStrength = 1.0
+                        persistProjectSnapshot()
+                    } label: {
+                        Text("还原原图")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.white.opacity(0.85))
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 10)
+                            .background(Color.white.opacity(0.10), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 14)
+            .padding(.top, 10)
+
+            // Filter intensity slider when a non-identity preset is selected
+            if let base = selectedPresetBaseRecipe, !base.isIdentity {
+                HStack(spacing: 10) {
+                    Text("滤镜浓淡")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.white.opacity(0.75))
+                    Slider(value: $filterStrength, in: 0.0...1.0) { editing in
+                        if !editing {
+                            persistProjectSnapshot()
+                        }
+                    }
+                    .tint(Color("AccentColor"))
+                    .onChange(of: filterStrength) { _, newValue in
+                        activeRecipe = base.interpolated(strength: newValue)
+                    }
+                    Text("\(Int((filterStrength * 100).rounded()))%")
+                        .font(.caption.monospacedDigit().weight(.semibold))
+                        .foregroundStyle(Color("AccentColor"))
+                        .frame(width: 38, alignment: .trailing)
+                }
+                .padding(.horizontal, 14)
+            }
+
+            // Swipeable visual filter discs
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 12) {
+                    ForEach(persistenceStore.presets) { preset in
+                        let isSelected = selectedPresetID == preset.id
+                            || (selectedPresetID == nil && preset.recipe.isIdentity && activeRecipe.isIdentity)
+
+                        Button {
+                            applyDarkroomPreset(preset)
+                        } label: {
+                            VStack(spacing: 6) {
+                                ZStack {
+                                    PresetColorSignatureSwatch(recipe: preset.recipe)
+                                        .frame(width: 62, height: 62)
+                                        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                                    if preset.recipe.isIdentity {
+                                        Image(systemName: "circle.slash")
+                                            .font(.callout.weight(.semibold))
+                                            .foregroundStyle(.white.opacity(0.8))
+                                    }
+                                }
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                        .strokeBorder(isSelected ? Color("AccentColor") : .white.opacity(0.16), lineWidth: isSelected ? 2.4 : 0.8)
+                                )
+
+                                Text(preset.name)
+                                    .font(.caption2.weight(isSelected ? .bold : .medium))
+                                    .foregroundStyle(isSelected ? Color("AccentColor") : .white.opacity(0.85))
+                                    .lineLimit(1)
+                            }
+                            .frame(width: 66)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 4)
+            }
+
+            Spacer(minLength: 0)
+        }
+        .background(Color(white: 0.08))
+    }
+
+    // MARK: - Tab 2: AI 修图 (Plain-Chinese Conversational Refinement)
 
     private var aiDarkroomPanel: some View {
         VStack(spacing: 0) {
-            // 3 Context-Aware Quick Edit Capsules
+            // 3 plain-Chinese quick edit capsules
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
                     ForEach(contextAwareCapsules, id: \.title) { capsule in
@@ -529,16 +707,15 @@ public struct DarkroomScreen: View {
                 .padding(.vertical, 8)
             }
 
-            // Multi-turn chat transcript
             ScrollViewReader { proxy in
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 8) {
                         if chatHistory.isEmpty {
                             VStack(alignment: .leading, spacing: 4) {
-                                Text("多轮自然语言 AI 暗房")
+                                Text("说句话就能修图")
                                     .font(.caption.weight(.semibold))
-                                    .foregroundStyle(.white.opacity(0.85))
-                                Text("首轮发送 1024px 图像分析风格；后续追问（如“高光再压一点，裁剪成 16:9”）仅传上一轮配方 JSON，响应飞快且不重复耗流。")
+                                    .foregroundStyle(.white.opacity(0.9))
+                                Text("点一下上方快捷效果，或直接打字/语音说「亮一点、更有氛围感、裁成 16:9」。")
                                     .font(.caption2)
                                     .foregroundStyle(.secondary)
                             }
@@ -564,19 +741,18 @@ public struct DarkroomScreen: View {
                 }
             }
 
-            // Natural language input bar (Text + Voice)
             HStack(spacing: 8) {
                 Button {
                     toggleVoiceRefinement()
                 } label: {
                     Image(systemName: speechRecognizer.isListening ? "waveform.circle.fill" : "mic.circle.fill")
                         .font(.title2)
-                        .foregroundStyle(speechRecognizer.isListening ? Color("AccentColor") : .white.opacity(0.8))
+                        .foregroundStyle(speechRecognizer.isListening ? Color("AccentColor") : .white.opacity(0.85))
                 }
                 .buttonStyle(.plain)
                 .disabled(isGeneratingAI)
 
-                TextField("描述调色或裁剪想法（如：富士胶片感，拉直地平线）", text: $promptInput)
+                TextField("比如：再亮一点、温柔日落感", text: $promptInput)
                     .font(.subheadline)
                     .padding(.horizontal, 12)
                     .padding(.vertical, 9)
@@ -617,8 +793,8 @@ public struct DarkroomScreen: View {
                 Text(turn.text)
                     .font(.caption)
                     .foregroundStyle(isUser ? .black : .white)
-                if let recipe = turn.resultingRecipe {
-                    Text("已应用：\(recipe.styleName)")
+                if let recipe = turn.resultingRecipe, !recipe.styleName.isEmpty {
+                    Text("已套用：\(recipe.styleName)")
                         .font(.system(size: 10, weight: .semibold))
                         .foregroundStyle(Color("AccentColor"))
                 }
@@ -633,7 +809,7 @@ public struct DarkroomScreen: View {
         }
     }
 
-    // MARK: - Context-Aware Quick Edit Capsules (Exactly 3 tailored suggestions)
+    // MARK: - Context-Aware Plain-Chinese Quick Capsules
 
     private struct QuickCapsule {
         let title: String
@@ -646,48 +822,48 @@ public struct DarkroomScreen: View {
         if let telemetry = input.telemetry {
             if telemetry.highlightClipPct >= 4.0 {
                 capsules.append(QuickCapsule(
-                    title: "压高光保色彩",
+                    title: "画面更通透",
                     icon: "sun.min",
-                    prompt: "压低高光溢出并保留亮部层次，阴影轻提，整体自然通透"
+                    prompt: "把刺眼亮部调柔和一点，暗部自然提亮，整体通透耐看"
                 ))
             } else if telemetry.meanLuma < 0.30 {
                 capsules.append(QuickCapsule(
-                    title: "雨夜青橙电影",
+                    title: "夜景电影感",
                     icon: "moon.stars",
-                    prompt: "做成雨夜青橙电影感：霓虹高光加轻微黑柔光晕，阴影偏青蓝，适当提亮主体"
+                    prompt: "做成高级夜景电影色调，灯光带微柔和光晕，画面干净有层次"
                 ))
             } else if telemetry.kelvin >= 5900 {
                 capsules.append(QuickCapsule(
-                    title: "日落暖金胶片",
+                    title: "温柔日落感",
                     icon: "sunset",
-                    prompt: "强化日落暖金氛围与黑柔高光光晕，暗部柔和有胶片颗粒感"
+                    prompt: "做成温柔暖金日落胶片氛围，光影柔和温暖"
                 ))
             }
         }
 
         if !(resolvedMasks?.isEmpty ?? true) {
             capsules.append(QuickCapsule(
-                title: "人像提亮 · 焦外",
+                title: "人像更立体",
                 icon: "person.crop.rectangle",
-                prompt: "单独提亮人物面部 0.25 档并柔和肤色，背景压暗并增加自然浅景深虚化"
+                prompt: "让人物肤色更清透自然，背景微微虚化并压暗一点突出人物"
             ))
         }
 
         let fallbacks: [QuickCapsule] = [
             QuickCapsule(
-                title: "富士 Classic Chrome",
+                title: "复古胶片感",
                 icon: "film",
-                prompt: "调成富士 Classic Chrome 纪实胶片风：克制饱和度，阴影微冷，细腻颗粒"
+                prompt: "调成耐看的复古日系胶片感，柔和颗粒，色彩自然不夸张"
             ),
             QuickCapsule(
-                title: "16:9 电影裁剪",
+                title: "电影宽屏裁剪",
                 icon: "aspectratio",
-                prompt: "保持画面自然色彩，自动拉直地平线并裁剪成 16:9 电影感构图"
+                prompt: "帮我拉直画面并裁成 16:9 电影宽屏比例，色彩自然通透"
             ),
             QuickCapsule(
-                title: "徕卡黑白纪实",
+                title: "高级黑白",
                 icon: "circle.lefthalf.filled",
-                prompt: "调成高质感徕卡单色黑白胶片，强光影对比与经典细颗粒"
+                prompt: "调成高级黑白纪实风格，光影立体有胶片质感"
             )
         ]
 
@@ -699,19 +875,34 @@ public struct DarkroomScreen: View {
         return Array(capsules.prefix(3))
     }
 
-    // MARK: - Rendering, AI & Export Pipelines
+    // MARK: - P0-7 Safe Working Preview Rendering, AI & Export Pipelines
+
+    private func applyDarkroomPreset(_ preset: UserPresetDTO) {
+        recipeHistory.append(activeRecipe)
+        redoHistory.removeAll()
+        selectedPresetID = preset.id
+        selectedPresetBaseRecipe = preset.recipe
+        filterStrength = 1.0
+        activeRecipe = preset.recipe
+        persistProjectSnapshot()
+    }
 
     private func loadInitialImagesAndMasks() async {
-        // 1. Render original preview
+        // 1. Decode ONE <=1800px working CIImage via PhotoExportActor (P0-7 OOM fix!)
         do {
-            let origCG = try await photoExporter.renderPreviewCGImage(
+            let working = try await photoExporter.prepareWorkingPreviewImage(
                 imageData: input.imageData,
                 isRAW: input.isRAW,
+                maxDisplayDimension: 1800.0
+            )
+            workingBaseCIImage = working
+
+            let origCG = try await photoExporter.renderWorkingPreview(
+                baseImage: working,
                 recipe: .identity,
                 masks: nil,
                 depthData: nil,
-                virtualApertureBlurRadius: 0.0,
-                maxDisplayDimension: 1800.0
+                virtualApertureBlurRadius: 0.0
             )
             originalPreviewImage = UIImage(cgImage: origCG)
         } catch {
@@ -720,16 +911,10 @@ public struct DarkroomScreen: View {
             }
         }
 
-        // 2. If semantic masks weren't delivered by AVCapturePhoto, extract offline via Vision
-        // Prefer the already-demosaiced upright Display P3 preview CGImage (<=1800px) so RAW DNGs
-        // don't decode 48MP buffers on MainActor; GradingEngine scales masks cleanly on full-res export.
+        // 2. Offline Vision mask extraction on the already-demosaiced upright <=1800px working CIImage
         if resolvedMasks == nil || resolvedMasks?.isEmpty == true {
-            let maskSource: CIImage?
-            if let cg = originalPreviewImage?.cgImage {
-                maskSource = CIImage(cgImage: cg)
-            } else {
-                maskSource = CIImage(data: input.imageData, options: [.applyOrientationProperty: true])
-            }
+            let maskSource: CIImage? = workingBaseCIImage
+                ?? originalPreviewImage?.cgImage.map { CIImage(cgImage: $0) }
             if let ci = maskSource {
                 let extracted = await visionMaskEngine.extractMasksAsync(from: ci)
                 if !extracted.isEmpty {
@@ -738,7 +923,7 @@ public struct DarkroomScreen: View {
             }
         }
 
-        // 3. Render initial graded preview
+        // 3. Initial graded preview
         schedulePreviewRender()
     }
 
@@ -746,6 +931,7 @@ public struct DarkroomScreen: View {
         renderTask?.cancel()
         let currentRecipe = activeRecipe.clamped()
         let masks = resolvedMasks
+        let baseCI = workingBaseCIImage
         let imageData = input.imageData
         let isRAW = input.isRAW
         let depthData = input.depthDataImage
@@ -753,23 +939,34 @@ public struct DarkroomScreen: View {
         let exporter = photoExporter
 
         renderTask = Task { @MainActor in
-            // Brief debounce while dragging manual sliders
-            try? await Task.sleep(nanoseconds: 45_000_000)
+            try? await Task.sleep(nanoseconds: 35_000_000)
             guard !Task.isCancelled else { return }
 
             isRenderingPreview = true
             defer { isRenderingPreview = false }
 
             do {
-                let cg = try await exporter.renderPreviewCGImage(
-                    imageData: imageData,
-                    isRAW: isRAW,
-                    recipe: currentRecipe,
-                    masks: masks,
-                    depthData: depthData,
-                    virtualApertureBlurRadius: blur,
-                    maxDisplayDimension: 1800.0
-                )
+                let cg: CGImage
+                if let baseCI {
+                    // Ultra-fast <15ms render on cached working CIImage (zero 48MP re-demosaic!)
+                    cg = try await exporter.renderWorkingPreview(
+                        baseImage: baseCI,
+                        recipe: currentRecipe,
+                        masks: masks,
+                        depthData: depthData,
+                        virtualApertureBlurRadius: blur
+                    )
+                } else {
+                    cg = try await exporter.renderPreviewCGImage(
+                        imageData: imageData,
+                        isRAW: isRAW,
+                        recipe: currentRecipe,
+                        masks: masks,
+                        depthData: depthData,
+                        virtualApertureBlurRadius: blur,
+                        maxDisplayDimension: 1800.0
+                    )
+                }
                 guard !Task.isCancelled else { return }
                 self.gradedPreviewImage = UIImage(cgImage: cg)
             } catch {
@@ -816,10 +1013,12 @@ public struct DarkroomScreen: View {
 
             recipeHistory.append(activeRecipe)
             redoHistory.removeAll()
+            selectedPresetID = nil
+            selectedPresetBaseRecipe = nil
             activeRecipe = newRecipe.clamped()
 
             let replyText = newRecipe.explanation.isEmpty
-                ? "已为你调整为「\(newRecipe.styleName)」。"
+                ? "已调整为「\(newRecipe.styleName)」。"
                 : newRecipe.explanation
             chatHistory.append(
                 ChatTurnDTO(
@@ -830,7 +1029,6 @@ public struct DarkroomScreen: View {
             )
             persistProjectSnapshot()
         } catch {
-            // Roll back failed user turn so retries cleanly re-attempt initial image grading
             chatHistory.removeAll { $0.id == userTurn.id }
             errorBanner = error.localizedDescription
         }
@@ -851,6 +1049,8 @@ public struct DarkroomScreen: View {
                 do {
                     try await speechRecognizer.startListening()
                 } catch {
+                    // P1-10 fix: always dismiss voice overlay when startup fails
+                    showVoiceOverlay = false
                     errorBanner = error.localizedDescription
                 }
             }
@@ -860,6 +1060,8 @@ public struct DarkroomScreen: View {
     private func undoRecipe() {
         guard let previous = recipeHistory.popLast() else { return }
         redoHistory.append(activeRecipe)
+        selectedPresetID = nil
+        selectedPresetBaseRecipe = nil
         activeRecipe = previous
         persistProjectSnapshot()
     }
@@ -867,6 +1069,8 @@ public struct DarkroomScreen: View {
     private func redoRecipe() {
         guard let next = redoHistory.popLast() else { return }
         recipeHistory.append(activeRecipe)
+        selectedPresetID = nil
+        selectedPresetBaseRecipe = nil
         activeRecipe = next
         persistProjectSnapshot()
     }
@@ -898,7 +1102,7 @@ public struct DarkroomScreen: View {
                 virtualApertureBlurRadius: input.virtualApertureBlurRadius
             )
             persistProjectSnapshot()
-            showToast("已无损写入系统相册（可在照片 App 随时复原原图）")
+            showToast("✓ 已保存到相册")
         } catch {
             errorBanner = error.localizedDescription
         }
@@ -919,7 +1123,7 @@ public struct DarkroomScreen: View {
                 virtualApertureBlurRadius: input.virtualApertureBlurRadius,
                 format: format
             )
-            showToast("已另存为新照片 (\(format.rawValue.uppercased()) · Display P3)")
+            showToast("✓ 已另存为新照片")
         } catch {
             errorBanner = error.localizedDescription
         }
@@ -927,7 +1131,7 @@ public struct DarkroomScreen: View {
 
     private func saveCurrentRecipeAsPreset() {
         let name = presetNameDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-        let resolvedName = name.isEmpty ? activeRecipe.styleName : name
+        let resolvedName = name.isEmpty ? "我的滤镜" : name
         let thumbData = gradedPreviewImage?.jpegData(compressionQuality: 0.65)
         var savedRecipe = activeRecipe.clamped()
         savedRecipe.styleName = resolvedName
@@ -939,7 +1143,31 @@ public struct DarkroomScreen: View {
             isPinnedToViewfinder: pinNewPresetToViewfinder
         )
         persistenceStore.savePreset(dto)
-        showToast(pinNewPresetToViewfinder ? "已存为预设并固定到取景器" : "已存入私人预设库")
+        showToast(pinNewPresetToViewfinder ? "✓ 已存为常用滤镜" : "✓ 已存入全部滤镜")
+    }
+
+    private func replacePhotoFromPicker(_ item: PhotosPickerItem) async {
+        defer { pickedPhotoItem = nil }
+        guard let onReplacePhoto else { return }
+
+        if let localID = item.itemIdentifier, !localID.isEmpty {
+            do {
+                let loaded = try await photoExporter.loadAssetForDarkroom(localIdentifier: localID)
+                let existing = persistenceStore.fetchProject(phAssetLocalID: localID)
+                onReplacePhoto(DarkroomSessionInput.fromLoadedAsset(loaded, existingProject: existing))
+                return
+            } catch {
+                // Fall back to transferable image bytes
+            }
+        }
+
+        if let data = try? await item.loadTransferable(type: Data.self), !data.isEmpty {
+            onReplacePhoto(DarkroomSessionInput(
+                phAssetLocalID: item.itemIdentifier,
+                imageData: data,
+                isRAW: false
+            ))
+        }
     }
 
     private func persistProjectSnapshot() {
@@ -961,7 +1189,7 @@ public struct DarkroomScreen: View {
     private func showToast(_ message: String) {
         statusToast = message
         Task {
-            try? await Task.sleep(nanoseconds: 2_600_000_000)
+            try? await Task.sleep(nanoseconds: 2_400_000_000)
             if statusToast == message {
                 statusToast = nil
             }

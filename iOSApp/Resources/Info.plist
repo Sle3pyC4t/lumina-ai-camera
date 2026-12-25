@@ -25,15 +25,15 @@
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
 	<key>NSCameraUsageDescription</key>
-	<string>Lumina 需要访问相机以提供 60fps 实时 Display P3 预览、AI 物理曝光控光与 ProRAW/HEIF 专业拍摄。</string>
+	<string>Lumina 需要使用相机来拍照、实时预览滤镜并提供智能拍照引导。</string>
 	<key>NSMicrophoneUsageDescription</key>
-	<string>Lumina 需要使用麦克风以支持按住语音指令控制相机焦段、曝光与暗房自然语言调色。</string>
+	<string>Lumina 需要使用麦克风，让你按住说话就能指挥相机拍照和修图。</string>
 	<key>NSPhotoLibraryAddUsageDescription</key>
-	<string>Lumina 需要向系统相册写入原始高画质照片与无损调色成品。</string>
+	<string>Lumina 需要将拍好和修好的照片保存到你的系统相册。</string>
 	<key>NSPhotoLibraryUsageDescription</key>
-	<string>Lumina 需要访问相册以支持无损编辑回写（可在原生“照片”App 中随时复原原图）以及 AI 暗房导入精修。</string>
+	<string>Lumina 需要访问系统相册，用于导入照片修图并支持随时还原原图。</string>
 	<key>NSSpeechRecognitionUsageDescription</key>
-	<string>Lumina 使用设备端语音识别将您的拍摄指令即时转换为文字，发送给 AI 摄影总监调整相机参数。</string>
+	<string>Lumina 需要语音识别，将你的口头指令即时转换成拍照与修图操作。</string>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>

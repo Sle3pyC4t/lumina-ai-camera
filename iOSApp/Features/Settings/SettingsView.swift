@@ -1,8 +1,10 @@
 import LuminaCore
 import SwiftUI
 
-/// Settings sheet for DeepSeek V4.1 Flash credentials (Keychain), endpoint/model configuration,
-/// thinking mode toggle, connectivity verification, and live iPhone 16 / 18 Pro hardware capability inspection.
+/// Clean 2-tier Settings screen ("Look Pro, Operate Like a Fool"):
+/// - Main page: (1) AI 连接 (API Key + 1-tap 保存并测试), (2) 拍摄体验, (3) 高级与开发者设置 >
+/// - Advanced subpage: Custom Base URL, Model, Thinking depth, Auto cadence, ProRAW/RAW, Hardware Inspector.
+/// Persists any edited API Key on both Done tap AND `.onDisappear` swipe dismissal (fixes P2-4).
 @MainActor
 public struct SettingsView: View {
     @ObservedObject public var settings: AppSettings
@@ -14,7 +16,6 @@ public struct SettingsView: View {
 
     @State private var apiKeyDraft: String = ""
     @State private var revealAPIKey: Bool = false
-    @State private var keySavedToast: String?
     @State private var isTestingConnection: Bool = false
     @State private var connectionResult: ConnectionTestState = .idle
 
@@ -39,12 +40,11 @@ public struct SettingsView: View {
     public var body: some View {
         NavigationStack {
             Form {
-                deepSeekCredentialsSection
-                aiBehaviorSection
-                capturePreferencesSection
-                hardwareInspectorSection
+                aiConnectionSection
+                shootingExperienceSection
+                advancedLinkSection
             }
-            .navigationTitle("Lumina 设置")
+            .navigationTitle("设置")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
@@ -59,6 +59,11 @@ public struct SettingsView: View {
             .onAppear {
                 apiKeyDraft = settings.apiKey
             }
+            .onDisappear {
+                // Ensure swipe-to-dismiss never discards a typed API key (P2-4)
+                persistAPIKeyIfModified()
+                onSettingsChanged?()
+            }
             .task {
                 if !settings.hasLoadedAPIKey {
                     await settings.loadAPIKeyAsync()
@@ -69,35 +74,39 @@ public struct SettingsView: View {
         .preferredColorScheme(.dark)
     }
 
-    // MARK: - Section 1: DeepSeek API Credentials & Connection Test
+    // MARK: - Section 1: AI Connection
 
-    private var deepSeekCredentialsSection: some View {
+    private var aiConnectionSection: some View {
         Section {
-            VStack(alignment: .leading, spacing: 6) {
+            VStack(alignment: .leading, spacing: 8) {
                 HStack {
-                    Text("DeepSeek API Key")
+                    Text("AI 密钥")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(.secondary)
                     Spacer()
-                    if settings.hasAPIKey {
-                        Label("已加密存于 Keychain", systemImage: "lock.shield.fill")
+                    if case .success(let latencyMs) = connectionResult {
+                        Label("已连接 (\(latencyMs)ms)", systemImage: "checkmark.circle.fill")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.green)
+                    } else if settings.hasAPIKey {
+                        Label("已安全保存", systemImage: "lock.shield.fill")
                             .font(.caption2)
                             .foregroundStyle(.green)
                     } else {
-                        Label("未配置（离线专业相机模式）", systemImage: "exclamationmark.triangle")
+                        Label("未填写（离线拍照与滤镜可用）", systemImage: "info.circle")
                             .font(.caption2)
-                            .foregroundStyle(.orange)
+                            .foregroundStyle(.secondary)
                     }
                 }
 
                 HStack(spacing: 8) {
                     Group {
                         if revealAPIKey {
-                            TextField("sk-...", text: $apiKeyDraft)
+                            TextField("输入 DeepSeek API Key (sk-...)", text: $apiKeyDraft)
                                 .textInputAutocapitalization(.never)
                                 .autocorrectionDisabled()
                         } else {
-                            SecureField("sk-...", text: $apiKeyDraft)
+                            SecureField("输入 DeepSeek API Key (sk-...)", text: $apiKeyDraft)
                                 .textInputAutocapitalization(.never)
                                 .autocorrectionDisabled()
                         }
@@ -114,79 +123,26 @@ public struct SettingsView: View {
                 }
             }
 
-            HStack {
-                Button("保存密钥") {
-                    persistAPIKey()
-                }
-                .disabled(apiKeyDraft.trimmingCharacters(in: .whitespacesAndNewlines) == settings.apiKey)
-
-                Spacer()
-
-                if settings.hasAPIKey {
-                    Button("清除密钥", role: .destructive) {
-                        apiKeyDraft = ""
-                        settings.clearAPIKey()
-                        keySavedToast = "已从 Keychain 清除 API Key"
-                        connectionResult = .idle
-                        syncActiveClientAsync()
-                    }
-                }
-            }
-
-            if let keySavedToast {
-                Text(keySavedToast)
-                    .font(.caption)
-                    .foregroundStyle(Color("AccentColor"))
-            }
-
-            if let err = settings.lastKeychainError {
-                Text("Keychain 错误：\(err)")
-                    .font(.caption)
-                    .foregroundStyle(.red)
-            }
-
-            VStack(alignment: .leading, spacing: 4) {
-                Text("自定义 Base URL")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                TextField("https://api.deepseek.com", text: $settings.baseURLString)
-                    .keyboardType(.URL)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                    .font(.system(.callout, design: .monospaced))
-                    .onChange(of: settings.baseURLString) { _, _ in
-                        syncActiveClientAsync()
-                    }
-            }
-
-            VStack(alignment: .leading, spacing: 4) {
-                Text("模型名称")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                TextField("deepseek-flash", text: $settings.modelName)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                    .font(.system(.callout, design: .monospaced))
-                    .onChange(of: settings.modelName) { _, _ in
-                        syncActiveClientAsync()
-                    }
-            }
-
             Button {
-                Task {
-                    await runConnectionTest()
-                }
+                Task { await saveAndTestConnection() }
             } label: {
                 HStack {
                     if isTestingConnection {
                         ProgressView()
                             .padding(.trailing, 4)
-                        Text("正在测试 DeepSeek 连通性…")
+                        Text("正在保存并测试连接…")
                     } else {
-                        Label("测试连通性", systemImage: "antenna.radiowaves.left.and.right")
+                        Label("保存并测试", systemImage: "checkmark.shield")
+                            .fontWeight(.semibold)
                     }
                     Spacer()
-                    connectionBadge
+                    if case .success = connectionResult {
+                        Image(systemName: "checkmark.circle.fill")
+                            .foregroundStyle(.green)
+                    } else if case .failure = connectionResult {
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundStyle(.red)
+                    }
                 }
             }
             .disabled(isTestingConnection)
@@ -197,145 +153,74 @@ public struct SettingsView: View {
                     .foregroundStyle(.red)
             }
 
-            Button("恢复默认 DeepSeek V4.1 Flash 配置") {
-                settings.resetAPIEndpointDefaults()
-                syncActiveClientAsync()
+            if let err = settings.lastKeychainError {
+                Text("密钥保存失败：\(err)")
+                    .font(.caption)
+                    .foregroundStyle(.red)
             }
-            .font(.caption)
-            .foregroundStyle(.secondary)
+
+            if settings.hasAPIKey {
+                Button("清除密钥", role: .destructive) {
+                    apiKeyDraft = ""
+                    settings.clearAPIKey()
+                    connectionResult = .idle
+                    syncActiveClientAsync()
+                }
+                .font(.caption)
+            }
         } header: {
-            Text("DeepSeek V4.1 Flash 直连")
+            Text("AI 连接")
         } footer: {
-            Text("纯端侧直连，无任何中转服务器。断网或未填写密钥时，Lumina 仍可作为专业相机与本地实时胶片滤镜相机正常拍摄。")
+            Text("密钥仅加密保存在你的 iPhone 本地钥匙串中。不填密钥也能随时使用全部滤镜与专业自动拍照。")
         }
     }
 
-    @ViewBuilder
-    private var connectionBadge: some View {
-        switch connectionResult {
-        case .idle:
-            EmptyView()
-        case .success(let latencyMs):
-            Label("\(latencyMs) ms", systemImage: "checkmark.circle.fill")
-                .font(.caption.monospacedDigit().weight(.semibold))
-                .foregroundStyle(.green)
-        case .failure:
-            Label("失败", systemImage: "xmark.circle.fill")
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(.red)
-        }
-    }
+    // MARK: - Section 2: Shooting Experience
 
-    // MARK: - Section 2: AI Director & Darkroom Thinking
-
-    private var aiBehaviorSection: some View {
+    private var shootingExperienceSection: some View {
         Section {
-            Picker("拍前导演模式", selection: $settings.directorMode) {
+            Picker("拍前引导方式", selection: $settings.directorMode) {
                 ForEach(DirectorOperatingMode.allCases) { mode in
                     Text(mode.displayName).tag(mode)
                 }
             }
 
-            VStack(alignment: .leading, spacing: 4) {
-                HStack {
-                    Text("自动巡检间隔")
-                    Spacer()
-                    Text(String(format: "%.1f 秒", settings.autoPatrolInterval))
-                        .font(.callout.monospacedDigit())
-                        .foregroundStyle(Color("AccentColor"))
-                }
-                Slider(value: $settings.autoPatrolInterval, in: 1.5...6.0, step: 0.5)
-                    .tint(Color("AccentColor"))
-            }
+            Toggle("到位震动提醒", isOn: $settings.enableHaptics)
 
-            Toggle("暗房启用深度思考 (Thinking)", isOn: $settings.enableDarkroomThinking)
+            Toggle("画面参考网格线", isOn: $settings.showGridOverlay)
 
-            if settings.enableDarkroomThinking {
-                Picker("思考推理深度", selection: $settings.darkroomReasoningEffort) {
-                    Text("Low（推荐 · 约 1.5–3s）").tag(DeepSeekThinkingConfig.ReasoningEffort.low)
-                    Text("Medium（更细腻）").tag(DeepSeekThinkingConfig.ReasoningEffort.medium)
-                    Text("High（最深入）").tag(DeepSeekThinkingConfig.ReasoningEffort.high)
-                }
-                .onChange(of: settings.darkroomReasoningEffort) { _, _ in
-                    syncActiveClientAsync()
+            Toggle(isOn: $settings.isProMode) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("专业摄影师模式")
+                    Text("开启后可手动切换光圈、RAW 格式与展开全部调色参数")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
                 }
             }
         } header: {
-            Text("AI 导演与暗房推理策略")
+            Text("拍摄体验")
         } footer: {
-            Text("实拍取景器导演强制发送 thinking=disabled 以确保亚秒级控光响应；拍后暗房与连拍挑片默认使用低开销思考提升审美判断。")
+            Text("默认由 AI 自动托管曝光、色温与光圈，你只需跟着屏幕箭头移动，绿灯一震直接按快门。")
         }
     }
 
-    // MARK: - Section 3: Capture Preferences
+    // MARK: - Section 3: Advanced & Developer Settings Subpage
 
-    private var capturePreferencesSection: some View {
-        Section("拍摄与交互偏好") {
-            Toggle(capabilities.supportsProRAW ? "优先拍摄 Apple ProRAW (DNG)" : "优先拍摄 RAW (DNG)", isOn: $settings.preferProRAW)
-            Toggle("构图高分震动提示 (≥85分)", isOn: $settings.enableHaptics)
-            Toggle("显示三分法辅助网格", isOn: $settings.showGridOverlay)
-        }
-    }
-
-    // MARK: - Section 4: Live Hardware Capability Inspector
-
-    private var hardwareInspectorSection: some View {
+    private var advancedLinkSection: some View {
         Section {
-            inspectorRow(label: "探测镜头配置", value: capabilities.deviceClass)
-            inspectorRow(
-                label: "可用焦段",
-                value: capabilities.availableZoomFactors.map { zoomLabel($0) }.joined(separator: " / ")
-            )
-            inspectorRow(
-                label: "光圈能力",
-                value: capabilities.supportsVariableAperture
-                    ? "实体可变光圈 (\(capabilities.supportedApertureStops.map { formatStop($0) }.joined(separator: ", ")))"
-                    : "固定 \(formatStop(capabilities.fixedAperture)) → 虚拟景深自动路由"
-            )
-            inspectorRow(
-                label: "ISO 范围",
-                value: "\(Int(capabilities.minISO)) – \(Int(capabilities.maxISO))"
-            )
-            inspectorRow(
-                label: "快门范围",
-                value: "\(formatShutter(capabilities.minShutterSeconds)) – \(formatShutter(capabilities.maxShutterSeconds))"
-            )
-            inspectorRow(
-                label: "Apple ProRAW",
-                value: capabilities.supportsProRAW ? "支持 (12-bit 线性动态范围)" : "不支持（使用 HEIF / Bayer RAW）"
-            )
-            inspectorRow(
-                label: "光学防抖 (OIS)",
-                value: capabilities.hasOpticalImageStabilization ? "已启用（放宽 1 档安全快门）" : "无"
-            )
-        } header: {
-            Text("实时硬件能力探测 (CameraCapabilityProfile)")
-        } footer: {
-            Text("所有能力均在启动和切换镜头时动态向 AVFoundation 探测，无任何硬编码机型判断，并作为边界约束随每次请求发送给 DeepSeek。")
+            NavigationLink {
+                AdvancedSettingsView(
+                    settings: settings,
+                    capabilities: capabilities,
+                    deepSeekClient: deepSeekClient
+                )
+            } label: {
+                Label("高级与开发者设置", systemImage: "slider.horizontal.3")
+            }
         }
-    }
-
-    private func inspectorRow(label: String, value: String) -> some View {
-        VStack(alignment: .leading, spacing: 3) {
-            Text(label)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-            Text(value)
-                .font(.callout.monospacedDigit())
-                .foregroundStyle(.primary)
-        }
-        .padding(.vertical, 2)
     }
 
     // MARK: - Actions
-
-    private func persistAPIKey() {
-        if settings.saveAPIKey(apiKeyDraft) {
-            keySavedToast = settings.hasAPIKey ? "API Key 已安全写入 Keychain" : "已清除 API Key"
-            syncActiveClientAsync()
-            onSettingsChanged?()
-        }
-    }
 
     private func persistAPIKeyIfModified() {
         let trimmed = apiKeyDraft.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -352,8 +237,14 @@ public struct SettingsView: View {
         }
     }
 
-    private func runConnectionTest() async {
+    private func saveAndTestConnection() async {
         persistAPIKeyIfModified()
+        let trimmed = apiKeyDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            connectionResult = .failure("请先输入 AI 密钥")
+            return
+        }
+
         isTestingConnection = true
         connectionResult = .idle
         defer { isTestingConnection = false }
@@ -372,15 +263,151 @@ public struct SettingsView: View {
             let elapsedMs = max(1, Int((Date().timeIntervalSince(start) * 1000.0).rounded()))
             if ok {
                 connectionResult = .success(latencyMs: elapsedMs)
+                onSettingsChanged?()
             } else {
-                connectionResult = .failure("服务器返回非预期响应。")
+                connectionResult = .failure("连接未返回预期结果，请检查接口地址")
             }
         } catch {
             connectionResult = .failure(error.localizedDescription)
         }
     }
+}
 
-    // MARK: - Formatting Helpers
+// MARK: - Advanced & Developer Settings Subpage
+
+@MainActor
+private struct AdvancedSettingsView: View {
+    @ObservedObject var settings: AppSettings
+    let capabilities: CameraCapabilityProfile
+    let deepSeekClient: DeepSeekClient?
+
+    var body: some View {
+        Form {
+            Section {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("自定义 Base URL")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    TextField("https://api.deepseek.com", text: $settings.baseURLString)
+                        .keyboardType(.URL)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .font(.system(.callout, design: .monospaced))
+                        .onChange(of: settings.baseURLString) { _, _ in
+                            syncActiveClientAsync()
+                        }
+                }
+
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("模型名称")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    TextField("deepseek-flash", text: $settings.modelName)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .font(.system(.callout, design: .monospaced))
+                        .onChange(of: settings.modelName) { _, _ in
+                            syncActiveClientAsync()
+                        }
+                }
+
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack {
+                        Text("自动引导检测间隔")
+                        Spacer()
+                        Text(String(format: "%.1f 秒", settings.autoPatrolInterval))
+                            .font(.callout.monospacedDigit())
+                            .foregroundStyle(Color("AccentColor"))
+                    }
+                    Slider(value: $settings.autoPatrolInterval, in: 1.5...6.0, step: 0.5)
+                        .tint(Color("AccentColor"))
+                }
+
+                Toggle("修图启用深度思考 (Thinking)", isOn: $settings.enableDarkroomThinking)
+
+                if settings.enableDarkroomThinking {
+                    Picker("思考推理深度", selection: $settings.darkroomReasoningEffort) {
+                        Text("Low（推荐 · 约 1.5–3s）").tag(DeepSeekThinkingConfig.ReasoningEffort.low)
+                        Text("Medium（更细腻）").tag(DeepSeekThinkingConfig.ReasoningEffort.medium)
+                        Text("High（最深入）").tag(DeepSeekThinkingConfig.ReasoningEffort.high)
+                    }
+                    .onChange(of: settings.darkroomReasoningEffort) { _, _ in
+                        syncActiveClientAsync()
+                    }
+                }
+
+                Button("恢复默认 DeepSeek 配置") {
+                    settings.resetAPIEndpointDefaults()
+                    syncActiveClientAsync()
+                }
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            } header: {
+                Text("接口与推理参数")
+            }
+
+            Section {
+                Toggle(
+                    capabilities.supportsProRAW ? "优先拍摄 Apple ProRAW (DNG)" : "优先拍摄 RAW (DNG)",
+                    isOn: $settings.preferProRAW
+                )
+            } header: {
+                Text("专业原片格式")
+            } footer: {
+                Text("RAW / ProRAW 保留更高后期宽容度，但单张照片会占用 25–60 MB 空间；日常拍摄建议关闭。")
+            }
+
+            Section("当前设备镜头能力探测") {
+                inspectorRow(label: "探测镜头", value: capabilities.deviceClass)
+                inspectorRow(
+                    label: "可用焦段",
+                    value: capabilities.availableZoomFactors.map { zoomLabel($0) }.joined(separator: " / ")
+                )
+                inspectorRow(
+                    label: "光圈能力",
+                    value: capabilities.supportsVariableAperture
+                        ? "实体可变光圈 (\(capabilities.supportedApertureStops.map { formatStop($0) }.joined(separator: ", ")))"
+                        : "固定 \(formatStop(capabilities.fixedAperture))（浅景深自动虚化）"
+                )
+                inspectorRow(
+                    label: "ISO 范围",
+                    value: "\(Int(capabilities.minISO)) – \(Int(capabilities.maxISO))"
+                )
+                inspectorRow(
+                    label: "快门范围",
+                    value: "\(formatShutter(capabilities.minShutterSeconds)) – \(formatShutter(capabilities.maxShutterSeconds))"
+                )
+                inspectorRow(
+                    label: "Apple ProRAW",
+                    value: capabilities.supportsProRAW ? "支持" : "不支持"
+                )
+                inspectorRow(
+                    label: "光学防抖 (OIS)",
+                    value: capabilities.hasOpticalImageStabilization ? "已启用" : "无"
+                )
+            }
+        }
+        .navigationTitle("高级与开发者设置")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+
+    private func syncActiveClientAsync() {
+        guard let deepSeekClient else { return }
+        Task {
+            await settings.syncClient(deepSeekClient)
+        }
+    }
+
+    private func inspectorRow(label: String, value: String) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(label)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            Text(value)
+                .font(.callout.monospacedDigit())
+        }
+        .padding(.vertical, 2)
+    }
 
     private func zoomLabel(_ factor: Double) -> String {
         if abs(factor.rounded() - factor) < 0.05 {

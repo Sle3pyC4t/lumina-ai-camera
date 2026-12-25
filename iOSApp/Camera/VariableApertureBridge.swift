@@ -66,9 +66,9 @@ public enum ApertureExposureApplicationResult: Equatable, Sendable {
 /// - Compiles cleanly on Xcode 16 (iOS 18 SDK) AND Xcode 26/27 (iOS 26+ SDK) from a single source file.
 /// - When compiled with `-DLUMINA_VARIABLE_APERTURE_SDK` on a Swift 6.2+ toolchain exposing native
 ///   variable-aperture headers, calls the native Swift SDK symbols directly.
-/// - Otherwise dynamically probes Objective-C selectors via `responds(to:)` + `class_getMethodImplementation`
-///   with exact `@convention(c)` / `@convention(block)` ABI signatures so native physical aperture blades
-///   still activate seamlessly at runtime on iPhone 18 Pro without any compile-time SDK dependency.
+/// - Otherwise dynamically inspects Objective-C `Method` type encodings (`method_copyReturnType`,
+///   `method_getNumberOfArguments`, `method_copyArgumentType`) BEFORE any `unsafeBitCast` IMP call,
+///   supporting both `Float` (`'f'`) and `Double` (`'d'`) ABI encodings safely without register corruption.
 /// - Strictly clamps `CMTime` duration, `ISO`, and `lensAperture` before any AVFoundation call to prevent
 ///   uncatchable Objective-C `NSInvalidArgumentException` crashes.
 public enum VariableApertureBridge {
@@ -121,14 +121,14 @@ public enum VariableApertureBridge {
             return .fixed(aperture: currentAperture)
         }
 
-        // Verify the runtime can actually execute custom aperture exposure.
+        // Verify the runtime can actually execute custom aperture exposure with a verified ABI signature.
         let sampleDuration = clampedDuration(
             CMTime(seconds: 1.0 / 120.0, preferredTimescale: 1_000_000_000),
             for: activeFormat
         )
         let sampleISO = clampedISO(max(activeFormat.minISO, 100.0), for: activeFormat)
 
-        guard hasSetCustomApertureSelector(on: device) else {
+        guard hasVerifiedSetCustomApertureMethod(on: device) else {
             return .fixed(aperture: currentAperture)
         }
 
@@ -190,12 +190,12 @@ public enum VariableApertureBridge {
         ) {
             return supported
         }
-        // If the OS exposes min/max aperture range and the setter selector without a dedicated
+        // If the OS exposes min/max aperture range and a verified setter method without a dedicated
         // support query selector, validate against the probed aperture bounds.
         if let minA = probeMinLensAperture(device: device, format: activeFormat),
            let maxA = probeMaxLensAperture(device: device, format: activeFormat),
            maxA > minA + 0.05,
-           hasSetCustomApertureSelector(on: device) {
+           hasVerifiedSetCustomApertureMethod(on: device) {
             return aperture >= (minA - 0.01) && aperture <= (maxA + 0.01)
         }
         return false
@@ -310,7 +310,7 @@ public enum VariableApertureBridge {
         return String(format: "ƒ/%.1f", fNumber)
     }
 
-    // MARK: - Private SDK / Objective-C Runtime Bridges
+    // MARK: - Private SDK / Objective-C Runtime Bridges (ABI-Verified)
 
     private static func probeMinLensAperture(
         device: AVCaptureDevice,
@@ -374,7 +374,7 @@ public enum VariableApertureBridge {
         candidates.append(minAperture)
         candidates.append(maxAperture)
 
-        let validated = deduplicateStops(candidates).filter { stop in
+        return deduplicateStops(candidates).filter { stop in
             supportsCustomApertureExposure(
                 device: device,
                 format: format,
@@ -383,14 +383,26 @@ public enum VariableApertureBridge {
                 iso: sampleISO
             )
         }
-        return validated
     }
 
-    private static func hasSetCustomApertureSelector(on device: AVCaptureDevice) -> Bool {
+    private static func hasVerifiedSetCustomApertureMethod(on device: AVCaptureDevice) -> Bool {
         #if compiler(>=6.2) && LUMINA_VARIABLE_APERTURE_SDK
         return true
         #else
-        return setCustomApertureSelectors.contains { device.responds(to: $0) }
+        for selector in setCustomApertureSelectors {
+            if let method = verifiedMethod(on: device, selector: selector, expectedArgCount: 6),
+               copyReturnEncoding(method) == "v",
+               let apertureEnc = copyArgumentEncoding(method, index: 2),
+               (apertureEnc == "f" || apertureEnc == "d"),
+               isCMTimeEncoding(copyArgumentEncoding(method, index: 3)),
+               let isoEnc = copyArgumentEncoding(method, index: 4),
+               (isoEnc == "f" || isoEnc == "d"),
+               let blockEnc = copyArgumentEncoding(method, index: 5),
+               blockEnc.hasPrefix("@") {
+                return true
+            }
+        }
+        return false
         #endif
     }
 
@@ -411,27 +423,42 @@ public enum VariableApertureBridge {
         return true
         #else
         typealias CompletionBlock = @convention(block) (CMTime) -> Void
-        typealias SetCustomApertureIMP = @convention(c) (
-            AnyObject,
-            Selector,
-            Float,
-            CMTime,
-            Float,
-            CompletionBlock?
-        ) -> Void
+        typealias SetFloatFloatIMP = @convention(c) (AnyObject, Selector, Float, CMTime, Float, CompletionBlock?) -> Void
+        typealias SetDoubleFloatIMP = @convention(c) (AnyObject, Selector, Double, CMTime, Float, CompletionBlock?) -> Void
+        typealias SetDoubleDoubleIMP = @convention(c) (AnyObject, Selector, Double, CMTime, Double, CompletionBlock?) -> Void
 
         for selector in setCustomApertureSelectors {
-            guard device.responds(to: selector),
-                  let cls = object_getClass(device),
-                  let imp = class_getMethodImplementation(cls, selector) else {
+            guard let method = verifiedMethod(on: device, selector: selector, expectedArgCount: 6),
+                  copyReturnEncoding(method) == "v",
+                  let apertureEnc = copyArgumentEncoding(method, index: 2),
+                  isCMTimeEncoding(copyArgumentEncoding(method, index: 3)),
+                  let isoEnc = copyArgumentEncoding(method, index: 4),
+                  let blockEnc = copyArgumentEncoding(method, index: 5),
+                  blockEnc.hasPrefix("@") else {
                 continue
             }
-            let function = unsafeBitCast(imp, to: SetCustomApertureIMP.self)
+
+            let imp = method_getImplementation(method)
             let block: CompletionBlock? = completionHandler.map { handler in
                 { syncTime in handler(syncTime) }
             }
-            function(device, selector, aperture, duration, iso, block)
-            return true
+
+            switch (apertureEnc, isoEnc) {
+            case ("f", "f"):
+                let fn = unsafeBitCast(imp, to: SetFloatFloatIMP.self)
+                fn(device, selector, aperture, duration, iso, block)
+                return true
+            case ("d", "f"):
+                let fn = unsafeBitCast(imp, to: SetDoubleFloatIMP.self)
+                fn(device, selector, Double(aperture), duration, iso, block)
+                return true
+            case ("d", "d"):
+                let fn = unsafeBitCast(imp, to: SetDoubleDoubleIMP.self)
+                fn(device, selector, Double(aperture), duration, Double(iso), block)
+                return true
+            default:
+                continue
+            }
         }
         return false
         #endif
@@ -443,35 +470,58 @@ public enum VariableApertureBridge {
         duration: CMTime,
         iso: Float
     ) -> Bool? {
-        typealias SupportsCustomIMP = @convention(c) (
-            AnyObject,
-            Selector,
-            Float,
-            CMTime,
-            Float
-        ) -> ObjCBool
+        typealias SupportsFloatFloatIMP = @convention(c) (AnyObject, Selector, Float, CMTime, Float) -> ObjCBool
+        typealias SupportsDoubleFloatIMP = @convention(c) (AnyObject, Selector, Double, CMTime, Float) -> ObjCBool
+        typealias SupportsDoubleDoubleIMP = @convention(c) (AnyObject, Selector, Double, CMTime, Double) -> ObjCBool
 
         for selector in supportsCustomApertureSelectors {
-            guard target.responds(to: selector),
-                  let cls = object_getClass(target),
-                  let imp = class_getMethodImplementation(cls, selector) else {
+            guard let method = verifiedMethod(on: target, selector: selector, expectedArgCount: 5),
+                  let apertureEnc = copyArgumentEncoding(method, index: 2),
+                  isCMTimeEncoding(copyArgumentEncoding(method, index: 3)),
+                  let isoEnc = copyArgumentEncoding(method, index: 4) else {
                 continue
             }
-            let function = unsafeBitCast(imp, to: SupportsCustomIMP.self)
-            return function(target, selector, aperture, duration, iso).boolValue
+            let retEnc = copyReturnEncoding(method)
+            guard retEnc == "B" || retEnc == "c" else { continue }
+
+            let imp = method_getImplementation(method)
+            switch (apertureEnc, isoEnc) {
+            case ("f", "f"):
+                let fn = unsafeBitCast(imp, to: SupportsFloatFloatIMP.self)
+                return fn(target, selector, aperture, duration, iso).boolValue
+            case ("d", "f"):
+                let fn = unsafeBitCast(imp, to: SupportsDoubleFloatIMP.self)
+                return fn(target, selector, Double(aperture), duration, iso).boolValue
+            case ("d", "d"):
+                let fn = unsafeBitCast(imp, to: SupportsDoubleDoubleIMP.self)
+                return fn(target, selector, Double(aperture), duration, Double(iso)).boolValue
+            default:
+                continue
+            }
         }
         return nil
     }
 
     private static func invokeFloatGetter(on target: AnyObject, selector: Selector) -> Float? {
-        guard target.responds(to: selector),
-              let cls = object_getClass(target),
-              let imp = class_getMethodImplementation(cls, selector) else {
+        guard let method = verifiedMethod(on: target, selector: selector, expectedArgCount: 2) else {
             return nil
         }
-        typealias FloatGetterIMP = @convention(c) (AnyObject, Selector) -> Float
-        let function = unsafeBitCast(imp, to: FloatGetterIMP.self)
-        return function(target, selector)
+        let retEnc = copyReturnEncoding(method)
+
+        let imp = method_getImplementation(method)
+        switch retEnc {
+        case "f":
+            typealias FloatGetterIMP = @convention(c) (AnyObject, Selector) -> Float
+            let fn = unsafeBitCast(imp, to: FloatGetterIMP.self)
+            return fn(target, selector)
+        case "d":
+            typealias DoubleGetterIMP = @convention(c) (AnyObject, Selector) -> Double
+            let fn = unsafeBitCast(imp, to: DoubleGetterIMP.self)
+            let value = fn(target, selector)
+            return value.isFinite ? Float(value) : nil
+        default:
+            return nil
+        }
     }
 
     private static func invokeNumberArrayGetter(
@@ -480,17 +530,51 @@ public enum VariableApertureBridge {
     ) -> [Float]? {
         typealias ArrayGetterIMP = @convention(c) (AnyObject, Selector) -> Unmanaged<AnyObject>?
         for selector in selectors {
-            guard target.responds(to: selector),
-                  let cls = object_getClass(target),
-                  let imp = class_getMethodImplementation(cls, selector) else {
+            guard let method = verifiedMethod(on: target, selector: selector, expectedArgCount: 2),
+                  copyReturnEncoding(method).hasPrefix("@") else {
                 continue
             }
-            let function = unsafeBitCast(imp, to: ArrayGetterIMP.self)
-            if let numbers = function(target, selector)?.takeUnretainedValue() as? [NSNumber] {
+            let imp = method_getImplementation(method)
+            let fn = unsafeBitCast(imp, to: ArrayGetterIMP.self)
+            if let numbers = fn(target, selector)?.takeUnretainedValue() as? [NSNumber] {
                 return numbers.map { $0.floatValue }
             }
         }
         return nil
+    }
+
+    // MARK: - Objective-C Method Signature Inspection Helpers
+
+    private static func verifiedMethod(
+        on target: AnyObject,
+        selector: Selector,
+        expectedArgCount: UInt32
+    ) -> Method? {
+        guard target.responds(to: selector),
+              let cls = object_getClass(target),
+              let method = class_getInstanceMethod(cls, selector),
+              method_getNumberOfArguments(method) == expectedArgCount else {
+            return nil
+        }
+        return method
+    }
+
+    private static func copyReturnEncoding(_ method: Method) -> String {
+        let raw = method_copyReturnType(method)
+        defer { free(raw) }
+        return String(cString: raw)
+    }
+
+    private static func copyArgumentEncoding(_ method: Method, index: UInt32) -> String? {
+        guard let raw = method_copyArgumentType(method, index) else { return nil }
+        defer { free(raw) }
+        return String(cString: raw)
+    }
+
+    private static func isCMTimeEncoding(_ encoding: String?) -> Bool {
+        guard let enc = encoding else { return false }
+        // Standard Obj-C struct encodings for CMTime on 64-bit Darwin: "{?=qiIq}" or "{CMTime=qiIq}"
+        return enc.hasPrefix("{") && enc.contains("=qiIq")
     }
 
     private static func deduplicateStops(_ stops: [Float]) -> [Float] {

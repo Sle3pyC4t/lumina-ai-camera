@@ -2,7 +2,7 @@ import Combine
 import Foundation
 import LuminaCore
 
-/// AI Director operating mode in the live viewfinder.
+/// AI Guidance operating mode in the live viewfinder.
 public enum DirectorOperatingMode: String, CaseIterable, Identifiable, Sendable {
     case manual = "manual"
     case autoPatrol = "autoPatrol"
@@ -12,17 +12,17 @@ public enum DirectorOperatingMode: String, CaseIterable, Identifiable, Sendable 
 
     public var shortLabel: String {
         switch self {
-        case .manual: return "手动"
-        case .autoPatrol: return "巡检"
-        case .off: return "关闭"
+        case .manual: return "点按"
+        case .autoPatrol: return "自动"
+        case .off: return "关"
         }
     }
 
     public var displayName: String {
         switch self {
-        case .manual: return "AI: 手动触发"
-        case .autoPatrol: return "AI: 自动巡检"
-        case .off: return "AI: 关闭"
+        case .manual: return "点按引导"
+        case .autoPatrol: return "自动引导"
+        case .off: return "关闭引导"
         }
     }
 
@@ -44,7 +44,7 @@ public enum DirectorOperatingMode: String, CaseIterable, Identifiable, Sendable 
 }
 
 /// Centralized application settings backed by Keychain (`SecretStoreProtocol`) for the DeepSeek API Key
-/// and `UserDefaults` for endpoint, model, AI Director cadence, thinking mode, ProRAW, and haptics.
+/// and `UserDefaults` for endpoint, model, guidance cadence, Pro mode, RAW preference, and haptics.
 ///
 /// Cold-start safe: reads `UserDefaults` synchronously and loads the Keychain secret asynchronously
 /// so `AVCaptureSession` startup is never blocked by Keychain IPC.
@@ -61,6 +61,7 @@ public final class AppSettings: ObservableObject {
         static let darkroomThinkingEnabled = "com.lumina.camera.settings.darkroomThinkingEnabled"
         static let darkroomReasoningEffort = "com.lumina.camera.settings.darkroomReasoningEffort"
         static let preferProRAW = "com.lumina.camera.settings.preferProRAW"
+        static let isProMode = "com.lumina.camera.settings.isProMode"
         static let hapticsEnabled = "com.lumina.camera.settings.hapticsEnabled"
         static let showGridOverlay = "com.lumina.camera.settings.showGridOverlay"
     }
@@ -100,7 +101,7 @@ public final class AppSettings: ObservableObject {
         }
     }
 
-    /// Current AI Director mode (`manual` / `autoPatrol` / `off`).
+    /// Current AI guidance mode (`manual` / `autoPatrol` / `off`).
     @Published public var directorMode: DirectorOperatingMode {
         didSet {
             guard !isBootstrapping else { return }
@@ -108,7 +109,7 @@ public final class AppSettings: ObservableObject {
         }
     }
 
-    /// Interval in seconds between automatic viewfinder patrol ticks (default `2.5s`).
+    /// Interval in seconds between automatic viewfinder guidance checks (default `2.5s`).
     @Published public var autoPatrolInterval: Double {
         didSet {
             guard !isBootstrapping else { return }
@@ -139,6 +140,7 @@ public final class AppSettings: ObservableObject {
     }
 
     /// User preference for Apple ProRAW (iPhone 18 Pro) / Bayer RAW (iPhone 16) capture.
+    /// Defaults to `false` so everyday shooting uses compact, high-quality HEIF without filling storage.
     @Published public var preferProRAW: Bool {
         didSet {
             guard !isBootstrapping else { return }
@@ -146,7 +148,16 @@ public final class AppSettings: ObservableObject {
         }
     }
 
-    /// Enables subtle CoreHaptics feedback when AI composition score reaches >= 85 and on control detents.
+    /// Reveals optional manual hardware controls (physical aperture picker, RAW toggle, full 26-slider drawer).
+    /// Defaults to `false` ("Look Pro, Operate Like a Fool" — Cinema Autopilot handles hardware silently).
+    @Published public var isProMode: Bool {
+        didSet {
+            guard !isBootstrapping else { return }
+            defaults.set(isProMode, forKey: DefaultsKey.isProMode)
+        }
+    }
+
+    /// Enables crisp haptic feedback when alignment locks into the sweet spot and on shutter detents.
     @Published public var enableHaptics: Bool {
         didSet {
             guard !isBootstrapping else { return }
@@ -154,7 +165,7 @@ public final class AppSettings: ObservableObject {
         }
     }
 
-    /// Enables subtle rule-of-thirds composition grid lines in the viewfinder.
+    /// Enables subtle rule-of-thirds composition grid lines in the viewfinder (default `false` for clean frame).
     @Published public var showGridOverlay: Bool {
         didSet {
             guard !isBootstrapping else { return }
@@ -203,7 +214,13 @@ public final class AppSettings: ObservableObject {
         if defaults.object(forKey: DefaultsKey.preferProRAW) != nil {
             self.preferProRAW = defaults.bool(forKey: DefaultsKey.preferProRAW)
         } else {
-            self.preferProRAW = true
+            self.preferProRAW = false
+        }
+
+        if defaults.object(forKey: DefaultsKey.isProMode) != nil {
+            self.isProMode = defaults.bool(forKey: DefaultsKey.isProMode)
+        } else {
+            self.isProMode = false
         }
 
         if defaults.object(forKey: DefaultsKey.hapticsEnabled) != nil {
@@ -215,7 +232,7 @@ public final class AppSettings: ObservableObject {
         if defaults.object(forKey: DefaultsKey.showGridOverlay) != nil {
             self.showGridOverlay = defaults.bool(forKey: DefaultsKey.showGridOverlay)
         } else {
-            self.showGridOverlay = true
+            self.showGridOverlay = false
         }
 
         self.isBootstrapping = false

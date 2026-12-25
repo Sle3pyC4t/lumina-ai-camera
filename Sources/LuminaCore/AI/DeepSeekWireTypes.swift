@@ -441,37 +441,34 @@ public enum DeepSeekError: Error, Sendable, Equatable, LocalizedError {
     public var errorDescription: String? {
         switch self {
         case .missingAPIKey:
-            return "DeepSeek API key is missing. Configure an API key in Settings."
-        case .invalidBaseURL(let url):
-            return "Invalid DeepSeek API base URL: \(url)"
-        case .invalidRequest(let reason):
-            return "Invalid DeepSeek request: \(reason)"
-        case .imageEncodingFailed(let reason):
-            return "Failed to encode image for DeepSeek: \(reason)"
+            return "请先在设置中填写 AI 密钥"
+        case .invalidBaseURL:
+            return "AI 服务地址格式不正确，请在设置中检查"
+        case .invalidRequest:
+            return "这次拍摄请求不太完整，请再试一次"
+        case .imageEncodingFailed:
+            return "画面准备失败，请再试一次"
         case .cancelled:
-            return "DeepSeek request was cancelled."
+            return "已取消本次分析"
         case .timeout:
-            return "DeepSeek request timed out."
-        case .networkError(let reason):
-            return "Network error communicating with DeepSeek: \(reason)"
-        case .unauthorized(let message):
-            return "DeepSeek authentication failed (401)\(message.map { ": \($0)" } ?? "." )"
-        case .forbidden(let message):
-            return "DeepSeek access forbidden (403)\(message.map { ": \($0)" } ?? "." )"
-        case .rateLimited(let retryAfter, let message):
-            let retryText = retryAfter.map { " Retry after \(Int($0.rounded()))s." } ?? ""
-            let detail = message.map { " \($0)" } ?? ""
-            return "DeepSeek rate limit exceeded (429).\(retryText)\(detail)"
-        case .serverError(let statusCode, let message):
-            return "DeepSeek server error (\(statusCode))\(message.map { ": \($0)" } ?? "." )"
-        case .httpError(let statusCode, let message):
-            return "DeepSeek HTTP error (\(statusCode))\(message.map { ": \($0)" } ?? "." )"
-        case .emptyResponse:
-            return "DeepSeek returned an empty response."
-        case .invalidJSON(_, let reason):
-            return "DeepSeek returned malformed JSON: \(reason)"
-        case .decodingFailed(_, let reason):
-            return "Failed to decode DeepSeek JSON payload: \(reason)"
+            return "AI 响应超时，再点一下试试"
+        case .networkError:
+            return "当前无网络，滤镜和拍照仍可正常使用"
+        case .unauthorized:
+            return "AI 密钥无效，请在设置中检查"
+        case .forbidden:
+            return "当前账号暂不可用，请检查 AI 密钥权限"
+        case .rateLimited(let retryAfter, _):
+            if let retryAfter, retryAfter.isFinite, retryAfter >= 1.0 {
+                return "请求太频繁了，请 \(Int(ceil(retryAfter))) 秒后再试"
+            }
+            return "请求太频繁了，稍等几秒再试"
+        case .serverError:
+            return "AI 服务暂时繁忙，稍后再试一次"
+        case .httpError:
+            return "AI 连接出了点小问题，稍后再试一次"
+        case .emptyResponse, .invalidJSON, .decodingFailed:
+            return "AI 这次没看清画面，再试一次"
         }
     }
 }

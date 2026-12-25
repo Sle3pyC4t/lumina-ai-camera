@@ -44,6 +44,7 @@ targets:
       - sdk: AVKit.framework
       - sdk: CoreHaptics.framework
       - sdk: CoreImage.framework
+      - sdk: CoreMotion.framework
       - sdk: Metal.framework
       - sdk: MetalKit.framework
       - sdk: Photos.framework

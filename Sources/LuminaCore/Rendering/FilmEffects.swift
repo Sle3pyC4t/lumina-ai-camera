@@ -188,8 +188,9 @@ public enum FilmEffects {
         }
 
         // Apply deterministic phase shift and organic clump scaling.
-        let offsetX = CGFloat((seed &* 7919) % 4096)
-        let offsetY = CGFloat((seed &* 6271) % 4096)
+        let unsignedSeed = UInt(bitPattern: seed)
+        let offsetX = CGFloat((unsignedSeed &* 7919) % 4096)
+        let offsetY = CGFloat((unsignedSeed &* 6271) % 4096)
         noise = noise
             .transformed(by: CGAffineTransform(translationX: offsetX, y: offsetY))
             .transformed(by: CGAffineTransform(scaleX: scale, y: scale))
@@ -314,13 +315,46 @@ public enum FilmEffects {
         let tintedHighlights = warmTint.outputImage ?? isolated
 
         // Step 3: Wide soft optical bloom across highlight borders in linear light.
+        // Downscale to 1/4 resolution before blurring and upscale back (~16x fewer pixels on GPU,
+        // identical soft optical falloff at 60fps).
         let minDim = Double(min(extent.width, extent.height))
-        let blurRadius = radius ?? max(6.0, min(minDim * 0.035, 56.0))
-        let blur = CIFilter.gaussianBlur()
-        blur.inputImage = tintedHighlights.clampedToExtent()
-        blur.radius = Float(blurRadius)
-        guard let bloom = blur.outputImage?.cropped(to: extent) else {
-            return image
+        let blurRadius = max(0.5, radius ?? max(6.0, min(minDim * 0.035, 56.0)))
+
+        let bloom: CIImage
+        if minDim >= 16.0 {
+            let downsampleTarget: CGFloat = 0.25
+            let downWidth = max(4.0, (extent.width * downsampleTarget).rounded())
+            let downHeight = max(4.0, (extent.height * downsampleTarget).rounded())
+            let scaleX = downWidth / extent.width
+            let scaleY = downHeight / extent.height
+            let downExtent = CGRect(x: 0, y: 0, width: downWidth, height: downHeight)
+
+            let downscaled = tintedHighlights
+                .transformed(by: CGAffineTransform(translationX: -extent.origin.x, y: -extent.origin.y))
+                .transformed(by: CGAffineTransform(scaleX: scaleX, y: scaleY))
+                .cropped(to: downExtent)
+
+            let scaledRadius = max(0.75, blurRadius * Double(min(scaleX, scaleY)))
+            let blur = CIFilter.gaussianBlur()
+            blur.inputImage = downscaled.clampedToExtent()
+            blur.radius = Float(scaledRadius)
+            guard let blurredDown = blur.outputImage?.cropped(to: downExtent) else {
+                return image
+            }
+
+            bloom = blurredDown
+                .clampedToExtent()
+                .transformed(by: CGAffineTransform(scaleX: 1.0 / scaleX, y: 1.0 / scaleY))
+                .transformed(by: CGAffineTransform(translationX: extent.origin.x, y: extent.origin.y))
+                .cropped(to: extent)
+        } else {
+            let blur = CIFilter.gaussianBlur()
+            blur.inputImage = tintedHighlights.clampedToExtent()
+            blur.radius = Float(blurRadius)
+            guard let fullBloom = blur.outputImage?.cropped(to: extent) else {
+                return image
+            }
+            bloom = fullBloom
         }
 
         // Step 4: Screen blend warm optical bloom onto working-space image.

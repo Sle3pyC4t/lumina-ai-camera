@@ -95,23 +95,37 @@ public final class GradingEngine: @unchecked Sendable {
     // MARK: - Live Preview Entry Points (60fps Zero-Copy)
 
     /// Renders a live viewfinder frame through the unified non-destructive grading DAG.
+    ///
+    /// - Parameters:
+    ///   - ciImage: Input camera or working preview image.
+    ///   - recipe: Parametric grading recipe.
+    ///   - masks: Optional aligned semantic matte masks.
+    ///   - depthMap: Optional depth blur matte.
+    ///   - virtualApertureBlurRadius: Extra virtual bokeh blur radius for fixed-aperture lenses.
+    ///   - applyGeometry: Pass `false` in live portrait viewfinder so `16:9`/cropped presets never distort preview framing.
+    ///   - frameSeed: Per-frame seed forwarded to `FilmEffects.applyFilmGrain` so live film grain animates organically.
     public func renderPreview(
         ciImage: CIImage,
         recipe: ColorRecipe,
         masks: SemanticMasks? = nil,
         depthMap: CIImage? = nil,
-        virtualApertureBlurRadius: Double = 0.0
+        virtualApertureBlurRadius: Double = 0.0,
+        applyGeometry: Bool = true,
+        frameSeed: Int = 0
     ) -> CIImage {
-        guard !ciImage.extent.isEmpty, !ciImage.extent.isInfinite else {
+        guard Self.isValidFiniteExtent(ciImage.extent) else {
             return ciImage
         }
-        let sanitized = recipe.clamped()
+        let clamped = recipe.clamped()
+        let effectiveRecipe = applyGeometry ? clamped : clamped.ignoringGeometry()
+        let safeBlurRadius = virtualApertureBlurRadius.isFinite ? max(0.0, virtualApertureBlurRadius) : 0.0
         return applyUnifiedDAG(
             sourceImage: ciImage,
-            recipe: sanitized,
+            recipe: effectiveRecipe,
             masks: masks,
             depthMap: depthMap,
-            virtualApertureBlurRadius: max(0.0, virtualApertureBlurRadius),
+            virtualApertureBlurRadius: safeBlurRadius,
+            frameSeed: frameSeed,
             rawHandledExposure: false,
             rawHandledWhiteBalance: false
         )
@@ -123,7 +137,9 @@ public final class GradingEngine: @unchecked Sendable {
         recipe: ColorRecipe,
         masks: SemanticMasks? = nil,
         depthMap: CIImage? = nil,
-        virtualApertureBlurRadius: Double = 0.0
+        virtualApertureBlurRadius: Double = 0.0,
+        applyGeometry: Bool = true,
+        frameSeed: Int = 0
     ) -> CIImage {
         let ciImage = CIImage(cvPixelBuffer: pixelBuffer)
         return renderPreview(
@@ -131,7 +147,9 @@ public final class GradingEngine: @unchecked Sendable {
             recipe: recipe,
             masks: masks,
             depthMap: depthMap,
-            virtualApertureBlurRadius: virtualApertureBlurRadius
+            virtualApertureBlurRadius: virtualApertureBlurRadius,
+            applyGeometry: applyGeometry,
+            frameSeed: frameSeed
         )
     }
 
@@ -182,16 +200,18 @@ public final class GradingEngine: @unchecked Sendable {
             decodedImage = CIImage(data: imageData, options: [.applyOrientationProperty: true])
         }
 
-        guard let sourceImage = decodedImage, !sourceImage.extent.isEmpty, !sourceImage.extent.isInfinite else {
+        guard let sourceImage = decodedImage, Self.isValidFiniteExtent(sourceImage.extent) else {
             throw GradingError.failedToDecodeImage
         }
 
+        let safeBlurRadius = virtualApertureBlurRadius.isFinite ? max(0.0, virtualApertureBlurRadius) : 0.0
         return applyUnifiedDAG(
             sourceImage: sourceImage,
             recipe: sanitized,
             masks: masks,
             depthMap: depthData,
-            virtualApertureBlurRadius: max(0.0, virtualApertureBlurRadius),
+            virtualApertureBlurRadius: safeBlurRadius,
+            frameSeed: 0,
             rawHandledExposure: rawHandledExposure,
             rawHandledWhiteBalance: rawHandledWhiteBalance
         )
@@ -234,7 +254,7 @@ public final class GradingEngine: @unchecked Sendable {
     /// Materializes a `CIImage` into a `CGImage` tagged with `outputColorSpace` (`Display P3`).
     public func createCGImage(from ciImage: CIImage) throws -> CGImage {
         let extent = ciImage.extent
-        guard !extent.isEmpty, !extent.isInfinite else {
+        guard Self.isValidFiniteExtent(extent) else {
             throw GradingError.emptyImage
         }
         guard let cgImage = context.createCGImage(
@@ -332,6 +352,7 @@ public final class GradingEngine: @unchecked Sendable {
         masks: SemanticMasks?,
         depthMap: CIImage?,
         virtualApertureBlurRadius: Double,
+        frameSeed: Int,
         rawHandledExposure: Bool,
         rawHandledWhiteBalance: Bool
     ) -> CIImage {
@@ -347,7 +368,12 @@ public final class GradingEngine: @unchecked Sendable {
             masks: masks,
             depthMap: depthMap
         )
-        var current = geometryResult.image
+        let safeExtent = Self.isValidFiniteExtent(geometryResult.image.extent)
+            ? geometryResult.image.extent
+            : sourceImage.extent
+        var current = Self.isValidFiniteExtent(geometryResult.image.extent)
+            ? geometryResult.image
+            : sourceImage
         let alignedMasks = geometryResult.masks
         let alignedDepth = geometryResult.depthMap
 
@@ -386,14 +412,31 @@ public final class GradingEngine: @unchecked Sendable {
         current = FilmEffects.applyFilmGrain(
             current,
             amount: recipe.film.grainAmount,
-            size: recipe.film.grainSize
+            size: recipe.film.grainSize,
+            seed: frameSeed
         )
         current = FilmEffects.applyVignette(
             current,
             intensity: recipe.film.vignetteIntensity
         )
 
-        return current
+        // Guarantee finite, non-empty, non-NaN output extent for every recipe.
+        if !Self.isValidFiniteExtent(current.extent) {
+            current = current.cropped(to: safeExtent)
+        }
+        return Self.isValidFiniteExtent(current.extent) ? current : sourceImage
+    }
+
+    private static func isValidFiniteExtent(_ rect: CGRect) -> Bool {
+        !rect.isEmpty
+            && !rect.isInfinite
+            && !rect.isNull
+            && rect.origin.x.isFinite
+            && rect.origin.y.isFinite
+            && rect.size.width.isFinite
+            && rect.size.height.isFinite
+            && rect.size.width > 0
+            && rect.size.height > 0
     }
 
     // MARK: - Stage 1: Geometry (Straighten & Inscribed Crop)
