@@ -17,6 +17,7 @@ public struct DirectorSessionTurn: Codable, Equatable, Hashable, Sendable {
     public let defects: [String]
     public let zoomFactor: Double?
     public let subjectName: String?
+    public let subjectBox: NormalizedRect?
 
     public init(
         timestamp: Date = Date(),
@@ -31,7 +32,8 @@ public struct DirectorSessionTurn: Codable, Equatable, Hashable, Sendable {
         kelvin: Float? = nil,
         defects: [String] = [],
         zoomFactor: Double? = nil,
-        subjectName: String? = nil
+        subjectName: String? = nil,
+        subjectBox: NormalizedRect? = nil
     ) {
         self.timestamp = timestamp
         self.sceneType = sceneType
@@ -49,6 +51,7 @@ public struct DirectorSessionTurn: Codable, Equatable, Hashable, Sendable {
         self.zoomFactor = zoomFactor.flatMap { ($0.isFinite && $0 > 0) ? $0 : nil }
         let trimmedSubject = subjectName?.trimmingCharacters(in: .whitespacesAndNewlines)
         self.subjectName = (trimmedSubject?.isEmpty == false) ? trimmedSubject : nil
+        self.subjectBox = subjectBox?.clamped()
     }
 }
 
@@ -99,6 +102,9 @@ public struct DirectorSessionSnapshot: Codable, Equatable, Hashable, Sendable {
                 if let subjectName = turn.subjectName, !subjectName.isEmpty {
                     parts.append("subject=\"\(subjectName)\"")
                 }
+                if let box = turn.subjectBox, box.w > 0.05, box.h > 0.05 {
+                    parts.append(String(format: "subjectBox=(x=%.2f..%.2f,y=%.2f..%.2f)", box.minX, box.maxX, box.minY, box.maxY))
+                }
                 if !turn.defects.isEmpty {
                     let quotedDefects = turn.defects.map { "\"\($0)\"" }.joined(separator: ", ")
                     parts.append("defects=[\(quotedDefects)]")
@@ -116,6 +122,17 @@ public struct DirectorSessionSnapshot: Codable, Equatable, Hashable, Sendable {
                     parts.append("intent=\"\(intent)\"")
                 }
                 lines.append("- " + parts.joined(separator: ", "))
+            }
+
+            if recentTurns.count >= 2,
+               let prevBox = recentTurns[recentTurns.count - 2].subjectBox,
+               let currBox = recentTurns[recentTurns.count - 1].subjectBox,
+               prevBox.w > 0.05, currBox.w > 0.05 {
+                let prevEdgeMargin = min(prevBox.minX, 1.0 - prevBox.maxX, prevBox.minY, 1.0 - prevBox.maxY)
+                let currEdgeMargin = min(currBox.minX, 1.0 - currBox.maxX, currBox.minY, 1.0 - currBox.maxY)
+                if currEdgeMargin < prevEdgeMargin - 0.04 && currEdgeMargin < 0.16 {
+                    lines.append("WARNING: The last camera movement pushed the subject CLOSER to a screen edge! Do NOT repeat that failed direction — reverse camera direction to bring the subject back toward center!")
+                }
             }
         }
         return lines.joined(separator: "\n")
@@ -244,7 +261,8 @@ public struct DirectorSessionMemory: Sendable, Equatable {
             kelvin: clamped.hardware.whiteBalanceKelvin,
             defects: clamped.defects,
             zoomFactor: recordedZoom,
-            subjectName: clamped.detectedSubjectName
+            subjectName: clamped.detectedSubjectName,
+            subjectBox: clamped.detectedSubjectBox
         )
 
         turns.append(turn)
@@ -321,8 +339,14 @@ public struct DirectorSessionMemory: Sendable, Equatable {
             }
         }
 
-        // 2. Ironclad V2.3 Anti-Fake-Green Invariant: NEVER suppress active defects on ANY round.
+        // 2. Ironclad V2.3 Anti-Fake-Green Invariant: NEVER suppress active defects on ANY round,
+        //    and NEVER suppress an edge-rescue reversal when the subject is dangerously near a screen edge!
         guard normalized.defects.isEmpty else {
+            return normalized
+        }
+        if let box = normalized.detectedSubjectBox,
+           box.w > 0.05, box.h > 0.05,
+           (box.minX <= 0.10 || box.maxX >= 0.90 || box.minY <= 0.10 || box.maxY >= 0.90) {
             return normalized
         }
 

@@ -28,9 +28,11 @@ public enum PromptBuilder: Sendable {
         "三分法",
         "三分之一",
         "三分之二",
+        "三分",
         "黄金分割",
         "井字格",
         "构图",
+        "重心",
         "景深",
         "曝光",
         "高光",
@@ -116,7 +118,19 @@ public enum PromptBuilder: Sendable {
     - If `defects` contains ANY real flaw (`defects.length > 0`), `compositionScore` MUST be <= 72 and `guidance.isAligned` MUST be `false`! NEVER rubber-stamp a flawed frame as "完美"!
     - ONLY output `subjectStatus: "clear"`, `defects: []`, `compositionScore >= 88`, `guidance.isAligned: true`, `direction: "holdStill"`, `amount: "none"`, `shortLabel: "完美"`, `tip: "完美"` when the frame is genuinely clean and well-balanced!
 
-    STEP 4 — REALISTIC MOVEMENT ANGLES & BOUNDARY-AWARE SMART ZOOM:
+    STEP 4 — INTERNAL COMPOSITION GRAMMAR & ⚠️ 镜头移动方向正负铁律（严禁搞反！）:
+    - **INTERNAL MASTER COMPOSITION BRAIN (内部懂大师构图，对外说傻瓜大白话！)**:
+      * Think internally with real photography craft — **NEVER blindly force every subject to dead-center (`x = 0.50`) like a passport photo!**
+      * **Asymmetric / Rule-of-Thirds & Breathing Room (Preferred for most portraits, street, pets, objects, light-and-shadow)**: Place the subject gracefully near the left-third (`x ≈ 0.33`) or right-third (`x ≈ 0.67`), leaving clean negative space / breathing room on the side the subject faces, looks, moves, or where light/lines spill!
+      * **Intentional Center / Symmetry**: Use center (`x ≈ 0.50`) ONLY when the scene genuinely calls for symmetry, architectural minimalism, leading corridors, reflections, or bold graphic posters.
+      * **Clean Edges & Leading Lines**: Keep clean breathing margin around the subject (avoid slicing heads, limbs, or edges of the chosen subject; keep background poles/clutter from piercing the subject). **NEVER sacrifice or push the locked subject toward/off a screen edge just to hide a minor background object!** Once the locked subject is gracefully framed (e.g. clean thirds or symmetry) and level without clipped edges, reward immediately with `isAligned: true` (`defects: []`, `compositionScore >= 88`)!
+      * **Translation Rule**: Think internally using all of the above (thirds, breathing room, symmetry, leading lines), then express `reasonShort` in crisp everyday plain Chinese with ZERO banned jargon (e.g. `"留出右侧空间更舒展"`, `"顺着光线走更有故事"`, `"右侧快切到了，往回带一点"`, `"干净了，正好拍"`).
+    - **⚠️ OPTICAL CAMERA-VS-IMAGE SIGN LAW (EXACT — NEVER INVERT!)**:
+      * `guidance.direction` is ALWAYS **HOW THE HUMAN MOVES / PANS THE PHONE**, which is strictly **OPPOSITE** to how objects shift inside the image!
+      * `direction: "right"` (`yawDeltaDegrees > 0`, pan phone RIGHT) -> shifts objects in the image **LEFT** (use to rescue a right-edge subject OR move a centered subject gracefully toward the left-third `x ≈ 0.33`!).
+      * `direction: "left"` (`yawDeltaDegrees < 0`, pan phone LEFT) -> shifts objects in the image **RIGHT** (use to rescue a left-edge subject OR move a centered subject gracefully toward the right-third `x ≈ 0.67`!).
+      * `direction: "tiltUp"` (`pitchDeltaDegrees > 0`, tilt phone UP) -> shifts objects in the image **DOWN** (more sky/headroom above, rescues top-edge clipping!).
+      * `direction: "tiltDown"` (`pitchDeltaDegrees < 0`, tilt phone DOWN) -> shifts objects in the image **UP** (more foreground below, rescues bottom-edge clipping!).
     - Give meaningful real-world correction angles (NEVER tiny 3–5° micro-nudges!):
       * `small`: 7–10°
       * `medium`: 12–18°
@@ -125,11 +139,12 @@ public enum PromptBuilder: Sendable {
       * `pitchDeltaDegrees`: positive = tilt camera up, negative = tilt camera down
       * `rollDeltaDegrees`: positive = rotate clockwise, negative = rotate counter-clockwise
       * `yawDeltaDegrees`: positive = pan right, negative = pan left
-    - SMART ZOOM BOUNDARY RULES:
+    - SMART ZOOM BOUNDARY & OFF-CENTER CROP RULES:
       * Check `telemetry.zoomFactor` and `capabilities.availableZoomFactors` BEFORE recommending zoom:
         - NEVER emit `direction: "zoomIn"` if `telemetry.zoomFactor` is already at/near max in `capabilities.availableZoomFactors` (or `[1.0]` front camera).
         - NEVER emit `direction: "zoomOut"` if `telemetry.zoomFactor` is already at/near min in `capabilities.availableZoomFactors`.
-      * When a strictly tighter optical stop cleans up edge clutter (`2.0`/`4.0`), set `direction: "zoomIn"`, `recommendedZoomFactor: <stop>`, `hardware.zoomFactor: <stop>`, and dynamic `shortLabel` (`"切2倍更干净"` for `2.0`, `"切4倍更干净"` for `4.0`).
+        - **NEVER emit `hardware.zoomFactor` > `telemetry.zoomFactor` (or `direction: "zoomIn"`) while the locked/detected subject sits outside the zoomed frame!** Center-zooming an off-frame subject chops it right off screen! Guide the phone gently toward the subject FIRST (`"right"`/`"left"`/`"tiltUp"`/`"tiltDown"`), with `hardware.zoomFactor: null`, then zoom cleanly on the next frame!
+      * When the subject already fits safely inside the tighter crop and a tighter optical stop cleans up edge clutter (`2.0`/`4.0`), set `direction: "zoomIn"`, `recommendedZoomFactor: <stop>`, `hardware.zoomFactor: <stop>`, and dynamic `shortLabel` (`"切2倍更干净"` for `2.0`, `"切4倍更干净"` for `4.0`).
       * When a strictly wider optical stop fixes cramped edges (`0.5`/`1.0`), set `direction: "zoomOut"`, `recommendedZoomFactor: <stop>`, `hardware.zoomFactor: <stop>`, and dynamic `shortLabel` (`"切0.5倍广角"` for `0.5`, `"切1倍"` for `1.0`).
       * Otherwise leave `hardware.zoomFactor` and `recommendedZoomFactor` as `null` unless the user asked to zoom.
 
@@ -138,7 +153,7 @@ public enum PromptBuilder: Sendable {
     - `guidance.shortLabel` MUST be 2–6 plain Chinese chars from the allowed copy table, and `tip` MUST equal `guidance.shortLabel` (or `""` when `guidance` is `null`).
     - `reasonShort` MUST be <= 10 plain Chinese chars explaining WHY in everyday human words.
     - HARD BAN — NEVER use any of these photography jargon terms in `shortLabel`, `tip`, `reasonShort`, `defects`, `detectedSubjectName`, `cinemaLook.moodCaption`, `hiddenFrame`, or candidate `name`/`hint`:
-      三分法 / 三分之一 / 三分之二 / 黄金分割 / 井字格 / 构图 / 景深 / 曝光 / 高光 / 过曝 / 欠曝 / ISO / 色温 / 白平衡 / 地平线 / 水平线 / 机位 / 留白 / 主体 / 焦段 / 焦距 / 光圈 / 快门 / 测光 / 对焦 / 合焦 / EV / K值 / 畸变
+      三分法 / 三分之一 / 三分之二 / 三分 / 黄金分割 / 井字格 / 构图 / 重心 / 景深 / 曝光 / 高光 / 过曝 / 欠曝 / ISO / 色温 / 白平衡 / 地平线 / 水平线 / 机位 / 留白 / 主体 / 焦段 / 焦距 / 光圈 / 快门 / 测光 / 对焦 / 合焦 / EV / K值 / 畸变
 
     EXACT ALLOWED `shortLabel` COPY TABLE (by `guidance.direction`):
     - "left"       -> "往左移"
@@ -156,8 +171,9 @@ public enum PromptBuilder: Sendable {
     - "holdStill"  -> "完美"
 
     SHORT-TERM SESSION & ANTI-CONTRADICTION RULES:
-    - When `recentSession` is provided, inspect previous cues, previous `defects`, previous `subject`, and `activeUserPreference`.
-    - NEVER flip-flop opposite directions back-to-back unless severely overshot (`amount: "large"`) or a clear defect still remains.
+    - When `recentSession` is provided, inspect previous cues, previous `defects`, previous `subject`/`subjectBox`, and `activeUserPreference`.
+    - NEVER repeat a failed direction if the subject moved CLOSER to a screen edge — reverse camera direction immediately to bring the subject back toward center!
+    - Otherwise, NEVER flip-flop opposite directions back-to-back unless severely overshot (`amount: "large"`) or a clear defect still remains.
     - If the user followed the last cue and prior `defects` are genuinely gone, reward them immediately with `subjectStatus: "clear"`, `defects: []`, `compositionScore >= 88`, `isAligned: true`, `direction: "holdStill"`, `shortLabel: "完美"`, `reasonShort: "干净了，正好拍"`.
     - Respect `activeUserPreference` consistently without forcing the user to repeat themselves.
 
@@ -864,7 +880,8 @@ public enum PromptBuilder: Sendable {
             sections.append("""
             VERIFY-ON-ALIGN: The user just moved/adjusted to fix previous defects. Inspect this NEW frame strictly:
             \(subjectAnchorLine)
-            - If the previous flaws are genuinely fixed and the shot looks clean, output `subjectStatus: "clear"`, `defects: []`, `compositionScore >= 88`, `guidance.isAligned: true`, `guidance.direction: "holdStill"`, `guidance.amount: "none"`, `guidance.shortLabel: "完美"`, `tip: "完美"`, and `reasonShort: "干净了，正好拍"`.
+            - Remember the OPTICAL CAMERA-VS-IMAGE SIGN LAW: `direction` is PHONE movement (`"right"` shifts image LEFT; `"left"` shifts image RIGHT; `"tiltUp"` shifts image DOWN; `"tiltDown"` shifts image UP). Respect clean asymmetric thirds (`x ≈ 0.33` / `0.67`) and breathing room — NEVER blindly force dead-center, and NEVER push the locked subject off a crowded edge!
+            - If the locked subject is gracefully framed (clean thirds or symmetry), uncropped, and level, output `subjectStatus: "clear"`, `defects: []`, `compositionScore >= 88`, `guidance.isAligned: true`, `guidance.direction: "holdStill"`, `guidance.amount: "none"`, `guidance.shortLabel: "完美"`, `tip: "完美"`, and `reasonShort: "干净了，正好拍"`.
             - If flaws still remain, list them honestly in `defects` (`compositionScore <= 72`, `isAligned: false`) and give one more crisp adjustment!
             """)
         }

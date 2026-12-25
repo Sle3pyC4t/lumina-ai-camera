@@ -953,7 +953,7 @@ public struct ViewfinderScreen: View {
                         pendingCandidates: pendingCandidates,
                         isSubjectSelectionMode: isSubjectSelectionMode,
                         isCinemaLookActive: activeCinemaLook != nil && isUserOnNeutralOrCinemaLook,
-                        cinemaLookCaption: activeCinemaLook?.moodCaption,
+                        cinemaLookCaption: activeCinemaLook.map { cleanCinemaPillTitle(for: $0) },
                         cinemaWhisperText: cinemaWhisperText,
                         activeOpticalIntent: activeOpticalIntent,
                         onDismissGuidance: {
@@ -1369,66 +1369,18 @@ public struct ViewfinderScreen: View {
     }
 
     private var visualFilterStrip: some View {
-        HStack(spacing: 0) {
+        let pinned = persistenceStore.pinnedPresets
+        let neutralPreset = pinned.first { $0.recipe.isIdentity }
+        let filmPresets = pinned.filter { $0.id != neutralPreset?.id }
+
+        return HStack(spacing: 0) {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
-                    ForEach(persistenceStore.pinnedPresets) { preset in
-                        let isSelected = cameraEngine.activePresetID == preset.id
-                            || (preset.recipe.isIdentity && cameraEngine.activePresetID == nil && activeCinemaLook == nil)
-                        Button {
-                            selectFilterPreset(preset)
-                        } label: {
-                            VStack(spacing: 4) {
-                                ZStack {
-                                    PresetColorSignatureSwatch(recipe: preset.recipe, filmDNA: preset.filmDNA)
-                                        .frame(width: 34, height: 34)
-                                        .clipShape(Circle())
-                                    if preset.recipe.isIdentity {
-                                        Image(systemName: "circle.slash")
-                                            .font(.system(size: 13, weight: .semibold))
-                                            .foregroundStyle(.white.opacity(0.82))
-                                    } else if isSelected {
-                                        Image(systemName: "slider.horizontal.3")
-                                            .font(.system(size: 11, weight: .bold))
-                                            .foregroundStyle(.white)
-                                            .shadow(color: .black.opacity(0.75), radius: 2)
-                                    }
-
-                                    // Signature 3-dot palette accent for custom Look DNA film rolls
-                                    if let dna = preset.filmDNA {
-                                        VStack {
-                                            Spacer()
-                                            FilmDNASwatchDotsView(swatches: dna.swatches, dotSize: 4.5)
-                                                .padding(.horizontal, 3.5)
-                                                .padding(.vertical, 1.5)
-                                                .background(.black.opacity(0.75), in: Capsule())
-                                                .offset(y: 3)
-                                        }
-                                    }
-                                }
-                                .frame(width: 34, height: 34)
-                                .overlay(
-                                    Circle()
-                                        .strokeBorder(
-                                            isSelected ? Color("AccentColor") : Color.white.opacity(0.24),
-                                            lineWidth: isSelected ? 2.2 : 0.9
-                                        )
-                                )
-                                .rotationEffect(iconRotationAngle)
-                                .animation(.easeInOut(duration: 0.22), value: orientationModel.physicalOrientation)
-
-                                Text(preset.name)
-                                    .font(.system(size: 10.5, weight: isSelected ? .bold : .medium))
-                                    .foregroundStyle(isSelected ? Color("AccentColor") : .white.opacity(0.84))
-                                    .lineLimit(1)
-                            }
-                            .frame(minWidth: 48, minHeight: 52)
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
+                    if let neutralPreset {
+                        filterRollChip(neutralPreset)
                     }
 
-                    // V3.0 `+ 偷色` Look DNA shortcut right at the end of the Film Roll strip
+                    // V3.0.1 `+ 偷色` Look DNA shortcut immediately visible in slot 1 right next to `原图`!
                     Button {
                         openFilmDNAExtractorSheet()
                     } label: {
@@ -1443,7 +1395,7 @@ public struct ViewfinderScreen: View {
                             }
                             .overlay(
                                 Circle()
-                                    .strokeBorder(Color("AccentColor").opacity(0.72), style: StrokeStyle(lineWidth: 1.0, dash: [3, 2]))
+                                    .strokeBorder(Color("AccentColor").opacity(0.78), style: StrokeStyle(lineWidth: 1.1, dash: [3, 2]))
                             )
                             .rotationEffect(iconRotationAngle)
                             .animation(.easeInOut(duration: 0.22), value: orientationModel.physicalOrientation)
@@ -1458,6 +1410,10 @@ public struct ViewfinderScreen: View {
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("偷光偷色，从剧照提取专属胶片")
+
+                    ForEach(filmPresets) { preset in
+                        filterRollChip(preset)
+                    }
                 }
                 .padding(.leading, 14)
                 .padding(.trailing, 8)
@@ -1495,6 +1451,62 @@ public struct ViewfinderScreen: View {
             .buttonStyle(.plain)
             .accessibilityLabel("打开全部滤镜")
         }
+    }
+
+    private func filterRollChip(_ preset: UserPresetDTO) -> some View {
+        let isSelected = cameraEngine.activePresetID == preset.id
+            || (preset.recipe.isIdentity && cameraEngine.activePresetID == nil && activeCinemaLook == nil)
+        return Button {
+            selectFilterPreset(preset)
+        } label: {
+            VStack(spacing: 4) {
+                ZStack {
+                    PresetColorSignatureSwatch(recipe: preset.recipe, filmDNA: preset.filmDNA)
+                        .frame(width: 34, height: 34)
+                        .clipShape(Circle())
+                    if preset.recipe.isIdentity {
+                        Image(systemName: "circle.slash")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(.white.opacity(0.82))
+                    } else if isSelected {
+                        Image(systemName: "slider.horizontal.3")
+                            .font(.system(size: 11, weight: .bold))
+                            .foregroundStyle(.white)
+                            .shadow(color: .black.opacity(0.75), radius: 2)
+                    }
+
+                    // Signature 3-dot palette accent for custom Look DNA film rolls
+                    if let dna = preset.filmDNA {
+                        VStack {
+                            Spacer()
+                            FilmDNASwatchDotsView(swatches: dna.swatches, dotSize: 4.5)
+                                .padding(.horizontal, 3.5)
+                                .padding(.vertical, 1.5)
+                                .background(.black.opacity(0.75), in: Capsule())
+                                .offset(y: 3)
+                        }
+                    }
+                }
+                .frame(width: 34, height: 34)
+                .overlay(
+                    Circle()
+                        .strokeBorder(
+                            isSelected ? Color("AccentColor") : Color.white.opacity(0.24),
+                            lineWidth: isSelected ? 2.2 : 0.9
+                        )
+                )
+                .rotationEffect(iconRotationAngle)
+                .animation(.easeInOut(duration: 0.22), value: orientationModel.physicalOrientation)
+
+                Text(preset.name)
+                    .font(.system(size: 10.5, weight: isSelected ? .bold : .medium))
+                    .foregroundStyle(isSelected ? Color("AccentColor") : .white.opacity(0.84))
+                    .lineLimit(1)
+            }
+            .frame(minWidth: 48, minHeight: 52)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
     }
 
     private var galleryAndDarkroomButton: some View {
@@ -1660,6 +1672,35 @@ public struct ViewfinderScreen: View {
                 duration: 0.35
             )
             LuminaHapticsEngine.shared.playFilmRollDetent()
+        }
+    }
+
+    /// Extracts a crisp, whole-word Chinese title (`<= 6` chars) for the calm Cinema Autopilot chip,
+    /// falling back to the clean LUT stock name so captions are NEVER sliced mid-word (`清透纪实·白`).
+    private func cleanCinemaPillTitle(for look: CinemaLookDirective) -> String {
+        let caption = look.moodCaption.trimmingCharacters(in: .whitespacesAndNewlines)
+        let separators = CharacterSet(charactersIn: "·・，,、 ")
+        if let firstSegment = caption
+            .components(separatedBy: separators)
+            .first?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           !firstSegment.isEmpty,
+           firstSegment.count <= 6 {
+            return firstSegment
+        }
+
+        switch look.lutID {
+        case "fuji_classic_chrome": return "富士经典"
+        case "kodak_portra_400": return "柯达暖调"
+        case "ricoh_positive": return "理光街头"
+        case "cinestill_800t": return "港风青橙"
+        case "leica_monochrom": return "徕卡黑白"
+        default:
+            if !look.lutID.isEmpty,
+               let dnaPreset = persistenceStore.presets.first(where: { $0.filmDNA?.lutID == look.lutID }) {
+                return String(dnaPreset.name.prefix(6))
+            }
+            return "电影氛围"
         }
     }
 
@@ -2006,6 +2047,8 @@ public struct ViewfinderScreen: View {
             // or drop the locked subject!
             if selectedSubject == nil, decision.subjectStatus == .ambiguous {
                 motionTracker.clearGuidance()
+                cinemaWhisperTask?.cancel()
+                cinemaWhisperText = nil
                 if lockedSubject == nil, !decision.subjectCandidates.isEmpty {
                     detectedSubjectName = nil
                     detectedSubjectBox = nil
@@ -2015,7 +2058,7 @@ public struct ViewfinderScreen: View {
                 return
             }
 
-            // Clear subject confirmed -> update subject label/box and flash 1.5s corner brackets!
+            // Clear subject confirmed -> update subject label/box (skipping stale pre-zoom box flash if AI auto-zoomed!)
             pendingCandidates = []
             let resolvedName: String? = {
                 if let named = decision.detectedSubjectName, !named.isEmpty {
@@ -2031,7 +2074,6 @@ public struct ViewfinderScreen: View {
             }()
             let resolvedBox = decision.detectedSubjectBox ?? selectedSubject?.normalizedBox
             detectedSubjectName = resolvedName
-            detectedSubjectBox = resolvedBox
             if let selected = selectedSubject {
                 var updated = selected
                 if let resolvedName, !resolvedName.isEmpty {
@@ -2046,22 +2088,40 @@ public struct ViewfinderScreen: View {
                 lockedSubject = nil
                 lockedSubjectAnchor = nil
             }
-            if resolvedBox != nil {
-                confirmedSubjectFlashToken = UUID()
+
+            let allowZoom = (userIntent != nil && !userIntent!.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            let isSmartZoom = (decision.guidance?.direction == .zoomIn || decision.guidance?.direction == .zoomOut)
+            let currentZoom = telemetrySnapshot.zoomFactor
+            let targetAutoZoom = decision.hardware.zoomFactor ?? (isSmartZoom ? decision.guidance?.recommendedZoomFactor : nil)
+            let didAutoZoom = (allowZoom || isSmartZoom)
+                && (targetAutoZoom != nil && abs((targetAutoZoom ?? currentZoom) - currentZoom) > 0.12)
+
+            if didAutoZoom {
+                // Never flash stale pre-zoom coordinates over a newly zoomed frame; wait for post-zoom verify!
+                detectedSubjectBox = nil
+            } else {
+                detectedSubjectBox = resolvedBox
+                if resolvedBox != nil {
+                    confirmedSubjectFlashToken = UUID()
+                }
             }
             if resolvedName != nil || lockedSubject != nil {
                 motionTracker.setSubjectDriftAnchor(anchorAttitude, thresholdDegrees: 35.0)
             }
 
-            let allowZoom = (userIntent != nil && !userIntent!.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-            let isSmartZoom = (decision.guidance?.direction == .zoomIn || decision.guidance?.direction == .zoomOut)
             _ = await cameraEngine.apply(
                 directorDecision: decision,
                 allowZoomOverride: allowZoom,
                 isVerificationPass: false
             )
 
-            // V3.0 Live Cinema Autopilot (`一键入戏`) + Optical Intent Whisper (respects manual Film Roll overrides!)
+            let hasDirectionalMovementCue: Bool = {
+                guard let g = decision.guidance else { return false }
+                return !g.isAligned && g.direction != .holdStill
+            }()
+
+            // V3.0.1 Live Cinema Autopilot (`一键入戏`) + Optical Intent Whisper
+            // Respects manual Film Roll overrides & suppresses whisper while directional guidance card is active!
             activeOpticalIntent = decision.hardware.opticalIntent
             if let look = decision.cinemaLook,
                isLiveCinemaLookEnabled,
@@ -2075,19 +2135,21 @@ public struct ViewfinderScreen: View {
                     intensity: 1.0,
                     duration: 0.45
                 )
-                if !isSameLook {
+                if hasDirectionalMovementCue || isSmartZoom {
+                    cinemaWhisperTask?.cancel()
+                    cinemaWhisperText = nil
+                } else if !isSameLook {
                     LuminaHapticsEngine.shared.playCinemaDevelopPulse()
-                    let caption = look.moodCaption.isEmpty ? "电影光影已就绪" : look.moodCaption
+                    let caption = look.moodCaption.isEmpty ? cleanCinemaPillTitle(for: look) : look.moodCaption
                     flashCinemaWhisper(caption)
                 }
+            } else if hasDirectionalMovementCue {
+                cinemaWhisperTask?.cancel()
+                cinemaWhisperText = nil
             }
 
             // V3.0 Director's Hidden Frame (`寻景魔镜 · 徕卡亮线框`) — suppressed whenever a directional
             // movement arrow/reticle cue is active so brightlines NEVER clash with guidance arrows!
-            let hasDirectionalMovementCue: Bool = {
-                guard let g = decision.guidance else { return false }
-                return !g.isAligned && g.direction != .holdStill
-            }()
             if let hidden = decision.hiddenFrame,
                !hasDirectionalMovementCue,
                !isSubjectSelectionMode,
@@ -2280,6 +2342,8 @@ public struct ViewfinderScreen: View {
                     flashToast(zoomTip)
                 } else if let nextGuidance = decision.guidance {
                     // ALWAYS requiresVisualVerification: true on every adjustment round!
+                    cinemaWhisperTask?.cancel()
+                    cinemaWhisperText = nil
                     motionTracker.applyGuidance(
                         nextGuidance,
                         anchor: anchorAttitude,

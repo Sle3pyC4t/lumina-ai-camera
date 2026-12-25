@@ -3264,4 +3264,438 @@ final class DeepSeekClientTests: XCTestCase {
         XCTAssertNotEqual(stockB.lutID, "dna_neon_800t")
         XCTAssertTrue(stockA.lutID.hasPrefix("dna_") && stockB.lutID.hasPrefix("dna_"))
     }
+
+    // MARK: - 15. V3.0.1 Real-Device Spatial Sign Physics Guard, Off-Center Zoom-Crop Guard & Jargon Guard
+
+    func testV301SpatialDirectionPhysicsGuardFlipsAndBlocksEdgeSuicides() async throws {
+        let img = try makeSyntheticPNGData(width: 400, height: 300)
+
+        // 1) Right-edge clipped subject ("白色空调", x: 0.72, w: 0.26 -> maxX=0.98, midX=0.85) + AI emits "left"
+        //    -> Physics Guard MUST FLIP to `.right` (yawDeltaDegrees > 0, "往右移", rescue reason)!
+        let rightEdgeSuicideJSON = """
+        {
+          "defects": ["右侧有杂物遮挡"],
+          "subjectStatus": "clear",
+          "detectedSubjectName": "白色空调",
+          "detectedSubjectBox": { "x": 0.72, "y": 0.25, "w": 0.26, "h": 0.20 },
+          "subjectCandidates": [],
+          "compositionScore": 64,
+          "reasonShort": "避开右侧杂物",
+          "sceneType": "indoor_room",
+          "tip": "往左移",
+          "guidance": {
+            "direction": "left",
+            "amount": "medium",
+            "yawDeltaDegrees": -14.0,
+            "shortLabel": "往左移",
+            "isAligned": false
+          },
+          "hardware": { "mode": "autoWithBias" }
+        }
+        """
+        let (rightClient, _) = makeMockClient { request, _ in
+            return try Self.makeChatCompletionResponse(content: rightEdgeSuicideJSON, url: request.url!)
+        }
+        let rightFixed = try await rightClient.analyzeViewfinder(
+            imageData: img,
+            telemetry: .neutral,
+            capabilities: .iPhone16Main,
+            userIntent: nil
+        )
+        let rg = try XCTUnwrap(rightFixed.guidance)
+        XCTAssertEqual(rg.direction, .right, "Right-edge subject + AI 'left' must FLIP to .right")
+        XCTAssertTrue(rg.yawDeltaDegrees > 0.0)
+        XCTAssertEqual(rg.shortLabel, "往右移")
+        XCTAssertEqual(rightFixed.tip, "往右移")
+        XCTAssertFalse(rg.isAligned)
+        XCTAssertEqual(rightFixed.reasonShort, "右侧快切到了，往回带一点")
+
+        // 2) Healthy off-center Rule-of-Thirds placement (x: 0.56, w: 0.24 -> midX=0.68, maxX=0.80 <= 0.88)
+        //    MUST be preserved untouched (NEVER falsely forced back to dead-center)!
+        let healthyThirdsJSON = """
+        {
+          "defects": ["左侧空间不够舒展"],
+          "subjectStatus": "clear",
+          "detectedSubjectName": "窗边人像",
+          "detectedSubjectBox": { "x": 0.56, "y": 0.30, "w": 0.24, "h": 0.35 },
+          "subjectCandidates": [],
+          "compositionScore": 72,
+          "reasonShort": "留出左侧空间更舒展",
+          "sceneType": "portrait",
+          "tip": "往左移",
+          "guidance": {
+            "direction": "left",
+            "amount": "small",
+            "yawDeltaDegrees": -8.0,
+            "shortLabel": "往左移",
+            "isAligned": false
+          },
+          "hardware": { "mode": "autoWithBias" }
+        }
+        """
+        let (thirdsClient, _) = makeMockClient { request, _ in
+            return try Self.makeChatCompletionResponse(content: healthyThirdsJSON, url: request.url!)
+        }
+        let thirdsPreserved = try await thirdsClient.analyzeViewfinder(
+            imageData: img,
+            telemetry: .neutral,
+            capabilities: .iPhone16Main,
+            userIntent: nil
+        )
+        let tgPreserved = try XCTUnwrap(thirdsPreserved.guidance)
+        XCTAssertEqual(tgPreserved.direction, .left, "Healthy right-third placement (maxX=0.80) MUST NOT be overridden")
+        XCTAssertEqual(tgPreserved.shortLabel, "往左移")
+        XCTAssertEqual(thirdsPreserved.reasonShort, "留出左侧空间更舒展")
+
+        // 3) Symmetric Left-edge flip (`minX = 0.02` + AI "right" -> FLIP to `.left`, yaw < 0)
+        let leftEdgeJSON = """
+        {
+          "defects": ["左侧有窗框"],
+          "subjectStatus": "clear",
+          "detectedSubjectName": "黑猫",
+          "detectedSubjectBox": { "x": 0.02, "y": 0.35, "w": 0.24, "h": 0.25 },
+          "compositionScore": 65,
+          "sceneType": "indoor_room",
+          "tip": "往右移",
+          "guidance": { "direction": "right", "amount": "medium", "yawDeltaDegrees": 15.0, "shortLabel": "往右移", "isAligned": false },
+          "hardware": { "mode": "autoWithBias" }
+        }
+        """
+        let (leftClient, _) = makeMockClient { request, _ in
+            return try Self.makeChatCompletionResponse(content: leftEdgeJSON, url: request.url!)
+        }
+        let leftFixed = try await leftClient.analyzeViewfinder(
+            imageData: img,
+            telemetry: .neutral,
+            capabilities: .iPhone16Main,
+            userIntent: nil
+        )
+        let lg = try XCTUnwrap(leftFixed.guidance)
+        XCTAssertEqual(lg.direction, .left)
+        XCTAssertTrue(lg.yawDeltaDegrees < 0.0)
+        XCTAssertEqual(lg.shortLabel, "往左移")
+        XCTAssertEqual(leftFixed.reasonShort, "左侧快切到了，往回带一点")
+
+        // 4) Symmetric Top-edge flip (`minY = 0.03` + AI "tiltDown" -> FLIP to `.tiltUp`, pitch > 0)
+        let topEdgeJSON = """
+        {
+          "defects": ["顶部太挤"],
+          "subjectStatus": "clear",
+          "detectedSubjectName": "吊灯",
+          "detectedSubjectBox": { "x": 0.35, "y": 0.03, "w": 0.30, "h": 0.20 },
+          "compositionScore": 66,
+          "sceneType": "indoor_room",
+          "tip": "压低镜头",
+          "guidance": { "direction": "tiltDown", "amount": "medium", "pitchDeltaDegrees": -12.0, "shortLabel": "压低镜头", "isAligned": false },
+          "hardware": { "mode": "autoWithBias" }
+        }
+        """
+        let (topClient, _) = makeMockClient { request, _ in
+            return try Self.makeChatCompletionResponse(content: topEdgeJSON, url: request.url!)
+        }
+        let topFixed = try await topClient.analyzeViewfinder(
+            imageData: img,
+            telemetry: .neutral,
+            capabilities: .iPhone16Main,
+            userIntent: nil
+        )
+        let tg = try XCTUnwrap(topFixed.guidance)
+        XCTAssertEqual(tg.direction, .tiltUp)
+        XCTAssertTrue(tg.pitchDeltaDegrees > 0.0)
+        XCTAssertEqual(tg.shortLabel, "抬高镜头")
+        XCTAssertEqual(topFixed.reasonShort, "顶部快切到了，往上带一点")
+
+        // 5) Symmetric Bottom-edge flip (`maxY = 0.98` + AI "tiltUp" -> FLIP to `.tiltDown`, pitch < 0)
+        let bottomEdgeJSON = """
+        {
+          "defects": ["底部快切掉了"],
+          "subjectStatus": "clear",
+          "detectedSubjectName": "咖啡杯",
+          "detectedSubjectBox": { "x": 0.35, "y": 0.74, "w": 0.30, "h": 0.24 },
+          "compositionScore": 66,
+          "sceneType": "cafe",
+          "tip": "抬高镜头",
+          "guidance": { "direction": "tiltUp", "amount": "medium", "pitchDeltaDegrees": 13.0, "shortLabel": "抬高镜头", "isAligned": false },
+          "hardware": { "mode": "autoWithBias" }
+        }
+        """
+        let (bottomClient, _) = makeMockClient { request, _ in
+            return try Self.makeChatCompletionResponse(content: bottomEdgeJSON, url: request.url!)
+        }
+        let bottomFixed = try await bottomClient.analyzeViewfinder(
+            imageData: img,
+            telemetry: .neutral,
+            capabilities: .iPhone16Main,
+            userIntent: nil
+        )
+        let bg = try XCTUnwrap(bottomFixed.guidance)
+        XCTAssertEqual(bg.direction, .tiltDown)
+        XCTAssertTrue(bg.pitchDeltaDegrees < 0.0)
+        XCTAssertEqual(bg.shortLabel, "压低镜头")
+        XCTAssertEqual(bottomFixed.reasonShort, "底部快切到了，往下带一点")
+
+        // 5b) `.down` on top-edge subject & `.up` on bottom-edge subject also flip identically!
+        let downOnTopJSON = topEdgeJSON.replacingOccurrences(of: "\"tiltDown\"", with: "\"down\"")
+        let (downTopClient, _) = makeMockClient { request, _ in
+            return try Self.makeChatCompletionResponse(content: downOnTopJSON, url: request.url!)
+        }
+        let downTopFixed = try await downTopClient.analyzeViewfinder(
+            imageData: img,
+            telemetry: .neutral,
+            capabilities: .iPhone16Main,
+            userIntent: nil
+        )
+        XCTAssertEqual(downTopFixed.guidance?.direction, .tiltUp)
+        XCTAssertTrue((downTopFixed.guidance?.pitchDeltaDegrees ?? 0) > 0.0)
+
+        let upOnBottomJSON = bottomEdgeJSON.replacingOccurrences(of: "\"tiltUp\"", with: "\"up\"")
+        let (upBottomClient, _) = makeMockClient { request, _ in
+            return try Self.makeChatCompletionResponse(content: upOnBottomJSON, url: request.url!)
+        }
+        let upBottomFixed = try await upBottomClient.analyzeViewfinder(
+            imageData: img,
+            telemetry: .neutral,
+            capabilities: .iPhone16Main,
+            userIntent: nil
+        )
+        XCTAssertEqual(upBottomFixed.guidance?.direction, .tiltDown)
+        XCTAssertTrue((upBottomFixed.guidance?.pitchDeltaDegrees ?? 0) < 0.0)
+
+        // 6) DirectorSessionMemory MUST NOT suppress an edge-rescue reversal even within 2 seconds!
+        var memory = DirectorSessionMemory()
+        let t0 = Date(timeIntervalSince1970: 1_736_500_000)
+        memory.record(
+            decision: DirectorDecision(
+                sceneType: "indoor_room",
+                compositionScore: 68,
+                tip: "往左移",
+                guidance: SpatialGuidance(direction: .left, amount: .small, yawDeltaDegrees: -10, shortLabel: "往左移", isAligned: false),
+                detectedSubjectName: "白色空调",
+                detectedSubjectBox: NormalizedRect(x: 0.58, y: 0.25, w: 0.26, h: 0.20)
+            ),
+            now: t0
+        )
+        let rescueStabilized = memory.stabilize(decision: rightFixed, now: t0.addingTimeInterval(2.0))
+        XCTAssertEqual(rescueStabilized.guidance?.direction, .right)
+    }
+
+    func testV301OffCenterZoomCropSafetyGuardSuppressesUnsafeZoomAndAllowsCenteredZoom() async throws {
+        let img = try makeSyntheticPNGData(width: 400, height: 300)
+
+        // 1) Off-center circled subject at 0.6x (x: 0.62, y: 0.18, w: 0.24, h: 0.14) + AI emits zoomFactor 2.0
+        //    -> MUST suppress `hardware.zoomFactor = nil` and guide camera `.right` / `.tiltUp` toward subject!
+        let offCenterZoomJSON = """
+        {
+          "defects": [],
+          "subjectStatus": "clear",
+          "detectedSubjectName": "白色空调",
+          "detectedSubjectBox": { "x": 0.62, "y": 0.18, "w": 0.24, "h": 0.14 },
+          "compositionScore": 84,
+          "reasonShort": "切2倍拍空调",
+          "sceneType": "indoor_room",
+          "tip": "切2倍更干净",
+          "guidance": {
+            "direction": "zoomIn",
+            "amount": "medium",
+            "shortLabel": "切2倍更干净",
+            "isAligned": false,
+            "recommendedZoomFactor": 2.0
+          },
+          "hardware": { "mode": "autoWithBias", "zoomFactor": 2.0 }
+        }
+        """
+        let (offCenterClient, _) = makeMockClient { request, _ in
+            return try Self.makeChatCompletionResponse(content: offCenterZoomJSON, url: request.url!)
+        }
+        let wideTelemetry = CameraTelemetry(
+            iso: 100,
+            shutterSeconds: 1.0 / 120.0,
+            aperture: 1.6,
+            evBias: 0.0,
+            exposureTargetOffset: 0.0,
+            zoomFactor: 0.6,
+            equivalentFocalLengthMM: 16,
+            kelvin: 5200,
+            tint: 0,
+            focusLensPosition: 0.5,
+            highlightClipPct: 1.0,
+            shadowClipPct: 1.0,
+            meanLuma: 0.5
+        )
+        let selection = UserSubjectSelection(
+            name: "白色空调",
+            normalizedBox: NormalizedRect(x: 0.62, y: 0.18, w: 0.24, h: 0.14),
+            mode: .freehandLasso
+        )
+        let guarded = try await offCenterClient.analyzeViewfinder(
+            imageData: img,
+            telemetry: wideTelemetry,
+            capabilities: .iPhone16Main,
+            userIntent: nil,
+            sessionContext: nil,
+            isVerificationPass: false,
+            selectedSubject: selection
+        )
+        XCTAssertNil(guarded.hardware.zoomFactor, "Unsafe off-center 0.6x -> 2.0x zoom MUST be suppressed")
+        let gg = try XCTUnwrap(guarded.guidance)
+        XCTAssertTrue(gg.direction == .right || gg.direction == .tiltUp, "Must guide camera toward upper-right subject")
+        XCTAssertNil(gg.recommendedZoomFactor)
+        XCTAssertFalse(gg.isAligned)
+        XCTAssertEqual(guarded.reasonShort, "先把白色空调带进画面里")
+
+        // 2) Centered subject at 1.0x (x: 0.40, y: 0.40, w: 0.20, h: 0.20) + AI emits zoomFactor 2.0
+        //    -> Fits cleanly inside safe [0.28, 0.72] center crop -> zoomFactor = 2.0 is PRESERVED!
+        let centeredZoomJSON = """
+        {
+          "defects": ["四周边缘太乱"],
+          "subjectStatus": "clear",
+          "detectedSubjectName": "白色空调",
+          "detectedSubjectBox": { "x": 0.40, "y": 0.40, "w": 0.20, "h": 0.20 },
+          "compositionScore": 68,
+          "reasonShort": "去掉边缘杂物",
+          "sceneType": "indoor_room",
+          "tip": "切2倍更干净",
+          "guidance": {
+            "direction": "zoomIn",
+            "amount": "medium",
+            "shortLabel": "切2倍更干净",
+            "isAligned": false,
+            "recommendedZoomFactor": 2.0
+          },
+          "hardware": { "mode": "autoWithBias", "zoomFactor": 2.0 }
+        }
+        """
+        let (centeredClient, _) = makeMockClient { request, _ in
+            return try Self.makeChatCompletionResponse(content: centeredZoomJSON, url: request.url!)
+        }
+        let preserved = try await centeredClient.analyzeViewfinder(
+            imageData: img,
+            telemetry: .neutral,
+            capabilities: .iPhone16Main,
+            userIntent: nil
+        )
+        XCTAssertEqual(preserved.hardware.zoomFactor, 2.0, "Centered subject fitting in 2x crop must preserve zoomFactor = 2.0")
+        XCTAssertEqual(preserved.guidance?.direction, .zoomIn)
+        XCTAssertEqual(preserved.guidance?.recommendedZoomFactor, 2.0)
+
+        // 3) Red-Team P1 regression — Nil-Zoom Bypass:
+        //    `direction: "zoomIn"` with nil `recommendedZoomFactor` AND nil `hardware.zoomFactor` on
+        //    far-right subject (x: 0.72..0.94) at 1.0x -> `validateAndFormatSmartZoom` auto-fills 2.0x ->
+        //    post-snap zoom-crop guard MUST still catch & suppress it!
+        let nilZoomBypassJSON = """
+        {
+          "defects": ["边缘太乱"],
+          "subjectStatus": "clear",
+          "detectedSubjectName": "白色空调",
+          "detectedSubjectBox": { "x": 0.72, "y": 0.35, "w": 0.22, "h": 0.25 },
+          "compositionScore": 65,
+          "reasonShort": "拉近更干净",
+          "sceneType": "indoor_room",
+          "tip": "切2倍更干净",
+          "guidance": {
+            "direction": "zoomIn",
+            "amount": "medium",
+            "shortLabel": "切2倍更干净",
+            "isAligned": false,
+            "recommendedZoomFactor": null
+          },
+          "hardware": { "mode": "autoWithBias", "zoomFactor": null }
+        }
+        """
+        let (nilZoomClient, _) = makeMockClient { request, _ in
+            return try Self.makeChatCompletionResponse(content: nilZoomBypassJSON, url: request.url!)
+        }
+        let nilZoomGuarded = try await nilZoomClient.analyzeViewfinder(
+            imageData: img,
+            telemetry: .neutral,
+            capabilities: .iPhone16Main,
+            userIntent: nil
+        )
+        XCTAssertNil(nilZoomGuarded.hardware.zoomFactor, "Nil-zoom auto-filled 2.0x must still be caught by post-snap guard")
+        XCTAssertEqual(nilZoomGuarded.guidance?.direction, .right)
+        XCTAssertNil(nilZoomGuarded.guidance?.recommendedZoomFactor)
+
+        // 4) Red-Team P1 regression — Optical-Stop Snap Bypass:
+        //    At 1.0x ([0.5, 1.0, 2.0]) with subjectBox(x: 0.24..0.49), 1.5x passes (minSafe=0.197 <= 0.24),
+        //    but snapping 1.5x -> 2.0x makes minSafe=0.28 > 0.24 -> post-snap guard MUST catch & suppress!
+        let snapBypassJSON = """
+        {
+          "defects": ["边缘有杂物"],
+          "subjectStatus": "clear",
+          "detectedSubjectName": "桌角咖啡",
+          "detectedSubjectBox": { "x": 0.24, "y": 0.35, "w": 0.25, "h": 0.30 },
+          "compositionScore": 66,
+          "reasonShort": "切焦段更干净",
+          "sceneType": "cafe",
+          "tip": "切2倍更干净",
+          "guidance": {
+            "direction": "zoomIn",
+            "amount": "medium",
+            "shortLabel": "切2倍更干净",
+            "isAligned": false,
+            "recommendedZoomFactor": 1.5
+          },
+          "hardware": { "mode": "autoWithBias", "zoomFactor": 1.5 }
+        }
+        """
+        let (snapClient, _) = makeMockClient { request, _ in
+            return try Self.makeChatCompletionResponse(content: snapBypassJSON, url: request.url!)
+        }
+        let snapGuarded = try await snapClient.analyzeViewfinder(
+            imageData: img,
+            telemetry: .neutral,
+            capabilities: .iPhone16Main,
+            userIntent: nil
+        )
+        XCTAssertNil(snapGuarded.hardware.zoomFactor, "1.5x -> 2.0x snap clipping minX=0.24 MUST be caught post-snap")
+        XCTAssertEqual(snapGuarded.guidance?.direction, .left)
+        XCTAssertNil(snapGuarded.guidance?.recommendedZoomFactor)
+    }
+
+    func testV301CandidateHintJargonSanitizationAndCameraSignPromptRules() async throws {
+        let img = try makeSyntheticPNGData(width: 400, height: 300)
+        let jargonCandJSON = """
+        {
+          "defects": ["画面主角不明确"],
+          "subjectStatus": "ambiguous",
+          "subjectCandidates": [
+            { "id": "chair", "name": "白椅", "box": { "x": 0.15, "y": 0.50, "w": 0.30, "h": 0.40 }, "hint": "居中构图更利落" },
+            { "id": "desk",  "name": "木桌", "box": { "x": 0.45, "y": 0.55, "w": 0.30, "h": 0.35 }, "hint": "重心抬高更稳重" },
+            { "id": "ac",    "name": "白色空调", "box": { "x": 0.62, "y": 0.18, "w": 0.24, "h": 0.14 }, "hint": "凑近拍更干净" }
+          ],
+          "compositionScore": 55,
+          "reasonShort": "请点选你想拍的主角",
+          "sceneType": "indoor_room",
+          "tip": "",
+          "guidance": null,
+          "hardware": { "mode": "autoWithBias" }
+        }
+        """
+        let (client, _) = makeMockClient { request, _ in
+            return try Self.makeChatCompletionResponse(content: jargonCandJSON, url: request.url!)
+        }
+        let result = try await client.analyzeViewfinder(
+            imageData: img,
+            telemetry: .neutral,
+            capabilities: .iPhone16Main,
+            userIntent: nil
+        )
+        XCTAssertEqual(result.subjectCandidates.count, 3)
+        XCTAssertEqual(result.subjectCandidates[0].name, "白椅")
+        XCTAssertFalse(result.subjectCandidates[0].hint.contains("构图"))
+        XCTAssertEqual(result.subjectCandidates[0].hint, "")
+        XCTAssertEqual(result.subjectCandidates[1].name, "木桌")
+        XCTAssertFalse(result.subjectCandidates[1].hint.contains("重心"))
+        XCTAssertEqual(result.subjectCandidates[1].hint, "")
+        XCTAssertEqual(result.subjectCandidates[2].name, "白色空调")
+        XCTAssertEqual(result.subjectCandidates[2].hint, "凑近拍更干净")
+
+        XCTAssertTrue(PromptBuilder.directorSystemPrompt.contains("镜头移动方向正负铁律"))
+        XCTAssertTrue(PromptBuilder.directorSystemPrompt.contains("INTERNAL COMPOSITION GRAMMAR"))
+        XCTAssertTrue(PromptBuilder.directorSystemPrompt.contains("x ≈ 0.33"))
+        XCTAssertTrue(PromptBuilder.directorSystemPrompt.contains("x ≈ 0.67"))
+        XCTAssertTrue(PromptBuilder.containsBannedJargon("居中构图更利落"))
+        XCTAssertTrue(PromptBuilder.containsBannedJargon("重心抬高更稳重"))
+        XCTAssertTrue(PromptBuilder.containsBannedJargon("三分线更稳"))
+    }
 }

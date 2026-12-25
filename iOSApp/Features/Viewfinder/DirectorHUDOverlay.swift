@@ -237,30 +237,28 @@ public struct DirectorHUDOverlay: View {
 
                     Spacer(minLength: 0)
 
-                    // V3.0 Fleeting Poetic Cinema Autopilot + Optical Intent Whisper (auto-fades in 2.2s!)
-                    if !isSubjectSelectionMode,
-                       pendingCandidates.isEmpty,
-                       countdownRemaining == nil,
-                       let whisper = cinemaWhisperText,
-                       !whisper.isEmpty {
+                    // V3.0.1 Zero-Clutter Bottom Slot (MAX 1 calm row above Telemetry — NEVER stack Whisper + Active Pill!)
+                    let hasWhisper = !isSubjectSelectionMode
+                        && pendingCandidates.isEmpty
+                        && !isAnalyzing
+                        && countdownRemaining == nil
+                        && (cinemaWhisperText?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+
+                    if hasWhisper, let whisper = cinemaWhisperText {
                         cinemaWhisperPill(whisper)
                             .allowsHitTesting(false)
                             .transition(.opacity.combined(with: .move(edge: .bottom)))
-                    }
-
-                    // Thumb-Friendly Bottom Disambiguation Strip (when scene is ambiguous!)
-                    if !pendingCandidates.isEmpty && !isAnalyzing && !isSubjectSelectionMode && countdownRemaining == nil {
+                    } else if !pendingCandidates.isEmpty && !isAnalyzing && !isSubjectSelectionMode && countdownRemaining == nil {
+                        // Thumb-Friendly Bottom Disambiguation Strip (when scene is ambiguous!)
                         candidateDisambiguationStrip
                             .transition(.move(edge: .bottom).combined(with: .opacity))
-                    }
-
-                    // V3.0 Calm 1-Tap Reset Pill (`✨ 入戏 ✕`) beside/above telemetry bar when AI cinema look is live
-                    if isCinemaLookActive,
-                       !isSubjectSelectionMode,
-                       pendingCandidates.isEmpty,
-                       !isAnalyzing,
-                       countdownRemaining == nil,
-                       let onResetCinemaLook {
+                    } else if isCinemaLookActive,
+                              !isSubjectSelectionMode,
+                              pendingCandidates.isEmpty,
+                              !isAnalyzing,
+                              countdownRemaining == nil,
+                              let onResetCinemaLook {
+                        // Calm 1-Tap Reset Pill (`✨ 清透纪实 ✕`) shown ONLY after fleeting whisper fades
                         cinemaActiveResetRow(onReset: onResetCinemaLook)
                             .transition(.opacity)
                     }
@@ -372,11 +370,31 @@ public struct DirectorHUDOverlay: View {
                 Image(systemName: "sparkles")
                     .font(.caption2.weight(.bold))
                     .foregroundStyle(Color("AccentColor"))
-                Text("想拍哪个？点画面标签或选一个")
+                Text("想拍哪个？点画面或选一个")
                     .font(.caption2.weight(.semibold))
                     .foregroundStyle(.white.opacity(0.92))
                     .lineLimit(1)
+                    .minimumScaleFactor(0.82)
                 Spacer(minLength: 4)
+                // Always-visible 1-tap `◎ 自己圈` pinned in header (zero horizontal scrolling!)
+                if let onEnterLassoMode {
+                    Button(action: onEnterLassoMode) {
+                        HStack(spacing: 3.5) {
+                            Image(systemName: "scope")
+                                .font(.system(size: 11, weight: .bold))
+                            Text("自己圈")
+                                .font(.caption2.weight(.bold))
+                        }
+                        .foregroundStyle(.black)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(Color("AccentColor"), in: Capsule())
+                        .frame(minHeight: 38)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("自己在画面上圈选主角")
+                }
                 if let onDismissCandidates {
                     Button(action: onDismissCandidates) {
                         Image(systemName: "xmark")
@@ -392,7 +410,7 @@ public struct DirectorHUDOverlay: View {
                 }
             }
             .padding(.leading, 12)
-            .padding(.trailing, onDismissCandidates != nil ? 2 : 12)
+            .padding(.trailing, onDismissCandidates != nil ? 2 : 10)
 
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
@@ -424,29 +442,11 @@ public struct DirectorHUDOverlay: View {
                         }
                         .buttonStyle(.plain)
                     }
-
-                    if let onEnterLassoMode {
-                        Button(action: onEnterLassoMode) {
-                            HStack(spacing: 4) {
-                                Image(systemName: "scope")
-                                    .font(.caption.weight(.bold))
-                                Text("自己圈")
-                                    .font(.caption.weight(.bold))
-                            }
-                            .foregroundStyle(.black)
-                            .padding(.horizontal, 12)
-                            .frame(minHeight: 44)
-                            .background(Color("AccentColor"), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("自己在画面上圈选主角")
-                    }
                 }
                 .padding(.horizontal, 10)
             }
         }
-        .padding(.top, onDismissCandidates != nil ? 2 : 9)
+        .padding(.top, (onDismissCandidates != nil || onEnterLassoMode != nil) ? 2 : 9)
         .padding(.bottom, 9)
         .background(.black.opacity(0.82), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
         .overlay(
@@ -456,10 +456,11 @@ public struct DirectorHUDOverlay: View {
         .shadow(color: .black.opacity(0.55), radius: 8, y: 2)
     }
 
-    // MARK: - V3.0 Cinema Autopilot Whisper & 1-Tap Reset Pill
+    // MARK: - V3.0.1 Cinema Autopilot Whisper & Clean 1-Tap Reset Pill
 
     private func cinemaWhisperPill(_ whisper: String) -> some View {
-        HStack(spacing: 6) {
+        let showIntentBadge = activeOpticalIntent.map { !whisper.contains($0.displayLabel) } ?? false
+        return HStack(spacing: 6) {
             Image(systemName: "film.stack")
                 .font(.caption2.weight(.bold))
                 .foregroundStyle(Color("AccentColor"))
@@ -468,7 +469,7 @@ public struct DirectorHUDOverlay: View {
                 .foregroundStyle(.white)
                 .lineLimit(1)
                 .minimumScaleFactor(0.85)
-            if let intent = activeOpticalIntent {
+            if showIntentBadge, let intent = activeOpticalIntent {
                 Text("· \(intent.displayLabel)")
                     .font(.caption2.weight(.bold))
                     .foregroundStyle(Color("AccentColor"))
@@ -485,49 +486,36 @@ public struct DirectorHUDOverlay: View {
     private func cinemaActiveResetRow(onReset: @escaping () -> Void) -> some View {
         let shortTag: String = {
             if let caption = cinemaLookCaption?.trimmingCharacters(in: .whitespacesAndNewlines), !caption.isEmpty {
-                return String(caption.prefix(8))
+                return caption
             }
-            return "入戏"
+            return "电影氛围"
         }()
 
-        return HStack(spacing: 6) {
-            if let intent = activeOpticalIntent {
-                Text(intent.displayLabel)
+        return Button(action: onReset) {
+            HStack(spacing: 4) {
+                Image(systemName: "sparkles")
                     .font(.system(size: 10, weight: .bold))
                     .foregroundStyle(Color("AccentColor"))
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
-                    .background(.black.opacity(0.68), in: Capsule())
-                    .overlay(Capsule().strokeBorder(Color("AccentColor").opacity(0.45), lineWidth: 0.7))
-                    .allowsHitTesting(false)
+                Text(shortTag)
+                    .font(.system(size: 10.5, weight: .bold))
+                    .foregroundStyle(.white)
+                    .lineLimit(1)
+                Image(systemName: "xmark")
+                    .font(.system(size: 9, weight: .bold))
+                    .foregroundStyle(.white.opacity(0.82))
+                    .frame(width: 18, height: 18)
+                    .background(Color.white.opacity(0.16), in: Circle())
             }
-
-            Button(action: onReset) {
-                HStack(spacing: 4) {
-                    Image(systemName: "sparkles")
-                        .font(.system(size: 10, weight: .bold))
-                        .foregroundStyle(Color("AccentColor"))
-                    Text(shortTag)
-                        .font(.system(size: 10.5, weight: .bold))
-                        .foregroundStyle(.white)
-                        .lineLimit(1)
-                    Image(systemName: "xmark")
-                        .font(.system(size: 9, weight: .bold))
-                        .foregroundStyle(.white.opacity(0.82))
-                        .frame(width: 18, height: 18)
-                        .background(Color.white.opacity(0.16), in: Circle())
-                }
-                .padding(.leading, 9)
-                .padding(.trailing, 5)
-                .padding(.vertical, 4)
-                .background(.black.opacity(0.74), in: Capsule())
-                .overlay(Capsule().strokeBorder(Color("AccentColor").opacity(0.62), lineWidth: 0.85))
-                .frame(minHeight: 40)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("退出电影入戏，恢复原图")
+            .padding(.leading, 9)
+            .padding(.trailing, 5)
+            .padding(.vertical, 4)
+            .background(.black.opacity(0.74), in: Capsule())
+            .overlay(Capsule().strokeBorder(Color("AccentColor").opacity(0.62), lineWidth: 0.85))
+            .frame(minHeight: 40)
+            .contentShape(Rectangle())
         }
+        .buttonStyle(.plain)
+        .accessibilityLabel("退出\(shortTag)，恢复原图")
     }
 
     // MARK: - Single-Line Cinema Autopilot Dashboard Telemetry Bar
