@@ -89,7 +89,7 @@ public struct ViewfinderScreen: View {
     @State private var showPhotosPermissionAlert: Bool = false
     @State private var showMicPermissionAlert: Bool = false
 
-    // Inline filter intensity, Pro manual strip & V2.4 subject alignment state
+    // Inline filter intensity, Pro manual strip, V2.4 subject alignment & V3.0 Cinema/HiddenFrame/DNA state
     @State private var showFilterIntensitySlider: Bool = false
     @State private var showProApertureStrip: Bool = false
     @State private var isSubjectSelectionMode: Bool = false
@@ -99,6 +99,13 @@ public struct ViewfinderScreen: View {
     @State private var detectedSubjectBox: NormalizedRect?
     @State private var confirmedSubjectFlashToken: UUID = UUID()
     @State private var pendingCandidates: [SubjectCandidate] = []
+    @State private var isLiveCinemaLookEnabled: Bool = true
+    @State private var isLiveCinemaLookDismissedForScene: Bool = false
+    @State private var activeCinemaLook: CinemaLookDirective?
+    @State private var activeOpticalIntent: OpticalIntent?
+    @State private var cinemaWhisperText: String?
+    @State private var cinemaWhisperTask: Task<Void, Never>?
+    @State private var activeHiddenFrame: HiddenFrameSuggestion?
 
     private enum ActiveFullScreenCover: Identifiable {
         case darkroom(DarkroomSessionInput)
@@ -112,6 +119,14 @@ public struct ViewfinderScreen: View {
         }
     }
 
+    private enum ActiveModalSheet: String, Identifiable {
+        case settings
+        case presetLibrary
+        case filmDNAExtractor
+
+        var id: String { rawValue }
+    }
+
     // Cached gallery thumbnail (updated ONLY when lastCapturedPhoto.id changes — zero per-frame allocation!)
     @State private var cachedGalleryThumbnail: UIImage?
     @State private var latestSavedAsset: (photoID: UUID, localID: String)?
@@ -119,8 +134,8 @@ public struct ViewfinderScreen: View {
     @State private var presetLibrarySampleImage: UIImage?
     @State private var activeCover: ActiveFullScreenCover?
     @State private var pendingCover: ActiveFullScreenCover?
-    @State private var showPresetLibrary: Bool = false
-    @State private var showSettings: Bool = false
+    @State private var activeSheet: ActiveModalSheet?
+    @State private var pendingSheet: ActiveModalSheet?
     @State private var showPhotosPicker: Bool = false
     @State private var selectedPhotoPickerItem: PhotosPickerItem?
 
@@ -129,7 +144,11 @@ public struct ViewfinderScreen: View {
     }
 
     private var hasAnyModalSheet: Bool {
-        showSettings || showPresetLibrary || showPhotosPicker
+        activeSheet != nil || showPhotosPicker
+    }
+
+    private var isUserOnNeutralOrCinemaLook: Bool {
+        cameraEngine.activePresetID == nil || cameraEngine.activePresetID == UserPresetDTO.originalPresetID
     }
 
     private var isCameraCaptureReady: Bool {
@@ -227,45 +246,78 @@ public struct ViewfinderScreen: View {
             } message: {
                 Text("请在「设置 → Lumina」中开启麦克风和语音识别权限，即可按住说话指挥相机。")
             }
-            .sheet(isPresented: $showSettings) {
-                SettingsView(
-                    settings: settings,
-                    updateChecker: updateChecker,
-                    capabilities: cameraEngine.capabilities,
-                    deepSeekClient: deepSeekClient
-                )
-            }
-            .sheet(isPresented: $showPresetLibrary) {
-                PresetLibraryView(
-                    presets: persistenceStore.presets,
-                    activePresetID: cameraEngine.activePresetID,
-                    previewSampleImage: presetLibrarySampleImage,
-                    onSelectPreset: { preset in
-                        selectFilterPreset(preset)
-                    },
-                    onTogglePin: { preset in
-                        persistenceStore.togglePinPreset(id: preset.id)
-                    },
-                    onDuplicatePreset: { preset in
-                        let copy = UserPresetDTO(
-                            name: "\(preset.name) 副本",
-                            recipe: preset.recipe,
-                            thumbnailData: preset.thumbnailData,
-                            isPinnedToViewfinder: false
-                        )
-                        persistenceStore.savePreset(copy)
-                    },
-                    onDeletePreset: { preset in
-                        persistenceStore.deletePreset(id: preset.id)
-                    },
-                    onRenamePreset: { preset, newName in
-                        var updated = preset
-                        updated.name = newName
-                        updated.updatedAt = Date()
-                        persistenceStore.savePreset(updated)
-                    }
-                )
-                .presentationDetents([.medium, .large])
+            .sheet(item: $activeSheet, onDismiss: {
+                promotePendingSheetIfNeeded()
+            }) { sheet in
+                switch sheet {
+                case .settings:
+                    SettingsView(
+                        settings: settings,
+                        updateChecker: updateChecker,
+                        capabilities: cameraEngine.capabilities,
+                        deepSeekClient: deepSeekClient
+                    )
+                case .presetLibrary:
+                    PresetLibraryView(
+                        presets: persistenceStore.presets,
+                        activePresetID: cameraEngine.activePresetID,
+                        previewSampleImage: presetLibrarySampleImage,
+                        onSelectPreset: { preset in
+                            selectFilterPreset(preset)
+                        },
+                        onTogglePin: { preset in
+                            persistenceStore.togglePinPreset(id: preset.id)
+                        },
+                        onDuplicatePreset: { preset in
+                            let copy = UserPresetDTO(
+                                name: "\(preset.name) 副本",
+                                recipe: preset.recipe,
+                                thumbnailData: preset.thumbnailData,
+                                isPinnedToViewfinder: false,
+                                filmDNA: preset.filmDNA
+                            )
+                            persistenceStore.savePreset(copy)
+                        },
+                        onDeletePreset: { preset in
+                            if cameraEngine.activePresetID == preset.id {
+                                activeCinemaLook = nil
+                                activeOpticalIntent = nil
+                                showFilterIntensitySlider = false
+                                cameraEngine.animateLivePreviewRecipe(
+                                    to: .identity,
+                                    presetID: UserPresetDTO.originalPresetID,
+                                    intensity: 1.0,
+                                    duration: 0.25
+                                )
+                            }
+                            persistenceStore.deletePreset(id: preset.id)
+                        },
+                        onRenamePreset: { preset, newName in
+                            var updated = preset
+                            updated.name = newName
+                            updated.updatedAt = Date()
+                            persistenceStore.savePreset(updated)
+                        },
+                        onOpenFilmDNAExtractor: {
+                            openFilmDNAExtractorSheet()
+                        }
+                    )
+                    .presentationDetents([.medium, .large])
+                case .filmDNAExtractor:
+                    FilmDNAExtractorSheet(
+                        settings: settings,
+                        persistenceStore: persistenceStore,
+                        deepSeekClient: deepSeekClient,
+                        samplePreviewImage: presetLibrarySampleImage,
+                        onOpenSettings: {
+                            presentModalSheet(.settings)
+                        },
+                        onLoadFilmRoll: { preset in
+                            loadNewlyExtractedFilmRoll(preset)
+                        }
+                    )
+                    .presentationDetents([.large])
+                }
             }
             .fullScreenCover(item: $activeCover, onDismiss: {
                 promotePendingCoverIfNeeded()
@@ -364,6 +416,7 @@ public struct ViewfinderScreen: View {
 
             motionTracker.attach(cameraEngine: cameraEngine)
             motionTracker.hapticsEnabled = settings.enableHaptics
+            LuminaHapticsEngine.shared.isEnabled = settings.enableHaptics
             motionTracker.isFrontCamera = (cameraEngine.cameraPosition == .front)
             motionTracker.isAutoSteadyEnabled = shouldAutoSteadyRun
             motionTracker.setAutoSteadyPaused(isSubjectInteractionActive)
@@ -379,11 +432,14 @@ public struct ViewfinderScreen: View {
             motionTracker.onPhysicalOrientationChanged = { _ in
                 focusReticlePoint = nil
                 isAdjustingExposureDrag = false
+                activeHiddenFrame = nil
                 clearSubjectAlignmentState()
                 cancelVerificationAndResetRound()
                 cancelInFlightDirectorAnalysis()
             }
             motionTracker.onSubjectAnchorExceededDrift = {
+                activeHiddenFrame = nil
+                isLiveCinemaLookDismissedForScene = false
                 clearSubjectAlignmentState()
             }
             motionTracker.start()
@@ -400,6 +456,7 @@ public struct ViewfinderScreen: View {
             cancelCountdown()
             missingKeyDismissTask?.cancel()
             focusReticleHideTask?.cancel()
+            cinemaWhisperTask?.cancel()
             motionTracker.onReadyForVisualVerification = nil
             motionTracker.onAutoSteadyTrigger = nil
             motionTracker.onPhysicalOrientationChanged = nil
@@ -431,6 +488,7 @@ public struct ViewfinderScreen: View {
                 }
             } else {
                 cancelCountdown()
+                activeHiddenFrame = nil
                 clearSubjectAlignmentState()
                 cancelVerificationAndResetRound()
                 cancelInFlightDirectorAnalysis()
@@ -448,6 +506,7 @@ public struct ViewfinderScreen: View {
             .onChange(of: activeCover != nil) { _, hasCover in
                 if hasCover {
                     cancelCountdown()
+                    activeHiddenFrame = nil
                     clearSubjectAlignmentState()
                     cancelVerificationAndResetRound()
                     cancelInFlightDirectorAnalysis()
@@ -488,6 +547,7 @@ public struct ViewfinderScreen: View {
             }
             .onChange(of: settings.enableHaptics) { _, enabled in
                 motionTracker.hapticsEnabled = enabled
+                LuminaHapticsEngine.shared.isEnabled = enabled
             }
             .onChange(of: settings.hasAPIKey) { _, hasKey in
                 if hasKey {
@@ -500,10 +560,20 @@ public struct ViewfinderScreen: View {
             }
             .onChange(of: settings.directorMode) { _, newMode in
                 if newMode != .autoPatrol {
+                    activeHiddenFrame = nil
+                    resetLiveCinemaLookIfActive(markDismissedForScene: false)
                     clearSubjectAlignmentState()
                     cancelVerificationAndResetRound()
                     cancelInFlightDirectorAnalysis(resetSession: true)
                     motionTracker.clearGuidance()
+                }
+            }
+            .onChange(of: cameraEngine.activePresetID) { _, newID in
+                // Yield Cinema Autopilot cleanly if preset changes externally (e.g. Camera Control wheel)
+                if activeCinemaLook != nil, let id = newID, id != UserPresetDTO.originalPresetID {
+                    activeCinemaLook = nil
+                    cinemaWhisperTask?.cancel()
+                    cinemaWhisperText = nil
                 }
             }
             .photosPicker(
@@ -689,6 +759,7 @@ public struct ViewfinderScreen: View {
 
     private var aspectRatioPillButton: some View {
         Button {
+            activeHiddenFrame = nil
             cameraEngine.cycleCaptureAspectRatio()
         } label: {
             Text(cameraEngine.captureAspectRatio.rawValue)
@@ -714,7 +785,7 @@ public struct ViewfinderScreen: View {
 
     private var settingsGearButton: some View {
         Button {
-            showSettings = true
+            presentModalSheet(.settings)
         } label: {
             ZStack(alignment: .topTrailing) {
                 Image(systemName: "gearshape.fill")
@@ -741,7 +812,9 @@ public struct ViewfinderScreen: View {
         Button {
             captureSequence &+= 1
             cancelCountdown()
+            activeHiddenFrame = nil
             clearSubjectAlignmentState()
+            resetLiveCinemaLookIfActive(markDismissedForScene: false)
             cancelVerificationAndResetRound()
             cancelInFlightDirectorAnalysis(resetSession: true)
             motionTracker.clearGuidance()
@@ -769,6 +842,8 @@ public struct ViewfinderScreen: View {
         }
         settings.isAutoGuidanceEnabled = nextState
         if !nextState {
+            activeHiddenFrame = nil
+            resetLiveCinemaLookIfActive(markDismissedForScene: false)
             clearSubjectAlignmentState()
             cancelVerificationAndResetRound()
             cancelInFlightDirectorAnalysis(resetSession: true)
@@ -826,6 +901,11 @@ public struct ViewfinderScreen: View {
                         } else {
                             scheduleFocusReticleAutoHide(locked: cameraEngine.isAEAFUserLocked)
                         }
+                    },
+                    onPinchZoomScaleDelta: { _ in
+                        if activeHiddenFrame != nil {
+                            activeHiddenFrame = nil
+                        }
                     }
                 )
 
@@ -872,6 +952,10 @@ public struct ViewfinderScreen: View {
                         hasLockedSubjectSelection: lockedSubject != nil,
                         pendingCandidates: pendingCandidates,
                         isSubjectSelectionMode: isSubjectSelectionMode,
+                        isCinemaLookActive: activeCinemaLook != nil && isUserOnNeutralOrCinemaLook,
+                        cinemaLookCaption: activeCinemaLook?.moodCaption,
+                        cinemaWhisperText: cinemaWhisperText,
+                        activeOpticalIntent: activeOpticalIntent,
                         onDismissGuidance: {
                             cancelVerificationAndResetRound()
                             cancelInFlightDirectorAnalysis()
@@ -909,6 +993,9 @@ public struct ViewfinderScreen: View {
                         onEnterLassoMode: {
                             enterSubjectSelectionMode()
                         },
+                        onResetCinemaLook: {
+                            resetLiveCinemaLookIfActive(markDismissedForScene: true)
+                        },
                         onTapTelemetryBar: {
                             if settings.isProMode {
                                 withAnimation(.snappy(duration: 0.2)) {
@@ -919,7 +1006,7 @@ public struct ViewfinderScreen: View {
                     )
                 }
 
-                // V2.4 Interactive Candidate Pins, Transient 1.5s Confirmation Brackets & Freehand Lasso Canvas
+                // V2.4/V3.0 Interactive Candidate Pins, Confirmation Brackets, Leica Hidden Frame & Freehand Lasso Canvas
                 if !cameraEngine.isCameraControlsFullscreen {
                     SubjectSelectionOverlay(
                         previewRenderer: cameraEngine.previewRenderer,
@@ -929,6 +1016,7 @@ public struct ViewfinderScreen: View {
                         confirmedSubjectBox: detectedSubjectBox,
                         confirmedSubjectName: activeSubjectLabel,
                         confirmedFlashToken: confirmedSubjectFlashToken,
+                        hiddenFrame: (isAnalyzingDirector || countdownRemaining != nil || isSubjectSelectionMode || !pendingCandidates.isEmpty) ? nil : activeHiddenFrame,
                         onSelectCandidate: { candidate in
                             handleCandidateSelected(candidate)
                         },
@@ -938,6 +1026,14 @@ public struct ViewfinderScreen: View {
                         onCancelSelectionMode: {
                             withAnimation(.snappy(duration: 0.18)) {
                                 isSubjectSelectionMode = false
+                            }
+                        },
+                        onAcceptHiddenFrame: { frame in
+                            acceptHiddenFrame(frame)
+                        },
+                        onDismissHiddenFrame: {
+                            withAnimation(.easeOut(duration: 0.18)) {
+                                activeHiddenFrame = nil
                             }
                         }
                     )
@@ -964,7 +1060,7 @@ public struct ViewfinderScreen: View {
                                 Spacer(minLength: 2)
                                 Button("去设置") {
                                     dismissMissingKeyBanner()
-                                    showSettings = true
+                                    presentModalSheet(.settings)
                                 }
                                 .font(.caption.weight(.bold))
                                 .foregroundStyle(.black)
@@ -1245,6 +1341,7 @@ public struct ViewfinderScreen: View {
             ForEach(stops, id: \.self) { factor in
                 let isSelected = isZoomFactorActive(factor, current: currentZoom, allStops: stops)
                 Button {
+                    activeHiddenFrame = nil
                     cameraEngine.setDisplayZoomFactor(factor, animated: true)
                 } label: {
                     Text(formatZoomStop(factor, currentZoom: currentZoom, isSelected: isSelected))
@@ -1277,12 +1374,13 @@ public struct ViewfinderScreen: View {
                 HStack(spacing: 8) {
                     ForEach(persistenceStore.pinnedPresets) { preset in
                         let isSelected = cameraEngine.activePresetID == preset.id
+                            || (preset.recipe.isIdentity && cameraEngine.activePresetID == nil && activeCinemaLook == nil)
                         Button {
                             selectFilterPreset(preset)
                         } label: {
                             VStack(spacing: 4) {
                                 ZStack {
-                                    PresetColorSignatureSwatch(recipe: preset.recipe)
+                                    PresetColorSignatureSwatch(recipe: preset.recipe, filmDNA: preset.filmDNA)
                                         .frame(width: 34, height: 34)
                                         .clipShape(Circle())
                                     if preset.recipe.isIdentity {
@@ -1295,7 +1393,20 @@ public struct ViewfinderScreen: View {
                                             .foregroundStyle(.white)
                                             .shadow(color: .black.opacity(0.75), radius: 2)
                                     }
+
+                                    // Signature 3-dot palette accent for custom Look DNA film rolls
+                                    if let dna = preset.filmDNA {
+                                        VStack {
+                                            Spacer()
+                                            FilmDNASwatchDotsView(swatches: dna.swatches, dotSize: 4.5)
+                                                .padding(.horizontal, 3.5)
+                                                .padding(.vertical, 1.5)
+                                                .background(.black.opacity(0.75), in: Capsule())
+                                                .offset(y: 3)
+                                        }
+                                    }
                                 }
+                                .frame(width: 34, height: 34)
                                 .overlay(
                                     Circle()
                                         .strokeBorder(
@@ -1316,6 +1427,37 @@ public struct ViewfinderScreen: View {
                         }
                         .buttonStyle(.plain)
                     }
+
+                    // V3.0 `+ 偷色` Look DNA shortcut right at the end of the Film Roll strip
+                    Button {
+                        openFilmDNAExtractorSheet()
+                    } label: {
+                        VStack(spacing: 4) {
+                            ZStack {
+                                Circle()
+                                    .fill(Color("AccentColor").opacity(0.18))
+                                    .frame(width: 34, height: 34)
+                                Image(systemName: "eyedropper.halffull")
+                                    .font(.system(size: 13, weight: .bold))
+                                    .foregroundStyle(Color("AccentColor"))
+                            }
+                            .overlay(
+                                Circle()
+                                    .strokeBorder(Color("AccentColor").opacity(0.72), style: StrokeStyle(lineWidth: 1.0, dash: [3, 2]))
+                            )
+                            .rotationEffect(iconRotationAngle)
+                            .animation(.easeInOut(duration: 0.22), value: orientationModel.physicalOrientation)
+
+                            Text("+ 偷色")
+                                .font(.system(size: 10.5, weight: .bold))
+                                .foregroundStyle(Color("AccentColor"))
+                                .lineLimit(1)
+                        }
+                        .frame(minWidth: 48, minHeight: 52)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("偷光偷色，从剧照提取专属胶片")
                 }
                 .padding(.leading, 14)
                 .padding(.trailing, 8)
@@ -1455,31 +1597,138 @@ public struct ViewfinderScreen: View {
     }
 
     private func selectFilterPreset(_ preset: UserPresetDTO) {
+        let wasDifferentPreset = (cameraEngine.activePresetID != preset.id) || (activeCinemaLook != nil)
+        activeCinemaLook = nil
+        cinemaWhisperTask?.cancel()
+        cinemaWhisperText = nil
+
         if preset.recipe.isIdentity {
-            cameraEngine.applyPreset(preset)
+            isLiveCinemaLookDismissedForScene = false
+            cameraEngine.animateLivePreviewRecipe(to: .identity, presetID: preset.id, intensity: 1.0, duration: 0.30)
+            if wasDifferentPreset {
+                LuminaHapticsEngine.shared.playFilmRollDetent()
+            }
             withAnimation(.snappy(duration: 0.2)) {
                 showFilterIntensitySlider = false
             }
-        } else if cameraEngine.activePresetID == preset.id {
+        } else if !wasDifferentPreset {
             withAnimation(.snappy(duration: 0.2)) {
                 showFilterIntensitySlider.toggle()
             }
         } else {
-            cameraEngine.applyPreset(preset)
+            cameraEngine.animateLivePreviewRecipe(to: preset.recipe, presetID: preset.id, intensity: 1.0, duration: 0.28)
+            LuminaHapticsEngine.shared.playFilmRollDetent()
             withAnimation(.snappy(duration: 0.2)) {
                 showFilterIntensitySlider = false
             }
         }
     }
 
+    private func openFilmDNAExtractorSheet() {
+        let engine = cameraEngine
+        if let cg = engine.captureCurrentPreviewCGImage(maxEdge: 640) {
+            presetLibrarySampleImage = UIImage(cgImage: cg)
+        }
+        presentModalSheet(.filmDNAExtractor)
+    }
+
+    private func loadNewlyExtractedFilmRoll(_ preset: UserPresetDTO) {
+        activeCinemaLook = nil
+        activeOpticalIntent = preset.filmDNA?.preferredOpticalIntent
+        cinemaWhisperTask?.cancel()
+        cameraEngine.animateLivePreviewRecipe(to: preset.recipe, presetID: preset.id, intensity: 1.0, duration: 0.38)
+        withAnimation(.snappy(duration: 0.2)) {
+            showFilterIntensitySlider = false
+        }
+        flashCinemaWhisper("已装卷「\(preset.name)」")
+    }
+
+    private func resetLiveCinemaLookIfActive(markDismissedForScene: Bool) {
+        if markDismissedForScene {
+            isLiveCinemaLookDismissedForScene = true
+        }
+        let hadLook = (activeCinemaLook != nil)
+        activeCinemaLook = nil
+        activeOpticalIntent = nil
+        cinemaWhisperTask?.cancel()
+        cinemaWhisperText = nil
+        if hadLook {
+            cameraEngine.animateLivePreviewRecipe(
+                to: .identity,
+                presetID: UserPresetDTO.originalPresetID,
+                intensity: 1.0,
+                duration: 0.35
+            )
+            LuminaHapticsEngine.shared.playFilmRollDetent()
+        }
+    }
+
+    private func flashCinemaWhisper(_ text: String) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        cinemaWhisperTask?.cancel()
+        withAnimation(.easeOut(duration: 0.22)) {
+            cinemaWhisperText = trimmed
+        }
+        cinemaWhisperTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 2_200_000_000)
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeOut(duration: 0.35)) {
+                if cinemaWhisperText == trimmed {
+                    cinemaWhisperText = nil
+                }
+            }
+        }
+    }
+
+    private func acceptHiddenFrame(_ frame: HiddenFrameSuggestion) {
+        let portraitFocus = MotionMath.uprightNormalizedPointToPortrait(
+            frame.box.center,
+            orientation: orientationModel.physicalOrientation
+        )
+        let targetAspect: CaptureAspectRatio? = (frame.recommendedAspect == .original)
+            ? nil
+            : CaptureAspectRatio.from(preset: frame.recommendedAspect)
+
+        withAnimation(.easeOut(duration: 0.16)) {
+            activeHiddenFrame = nil
+        }
+        cancelVerificationAndResetRound()
+        motionTracker.clearGuidance()
+
+        cameraEngine.applyHiddenFrame(
+            zoomFactor: frame.recommendedZoom,
+            aspectRatio: targetAspect,
+            portraitFocusPoint: portraitFocus
+        )
+
+        let label = frame.tag.isEmpty ? "已切入隐藏大师构图" : "已切入 · \(frame.tag)"
+        flashCinemaWhisper(label)
+    }
+
     private func openPresetLibraryHalfSheet() {
-        showPresetLibrary = true
+        presentModalSheet(.presetLibrary)
         let engine = cameraEngine
         Task { @MainActor in
             if let cg = engine.captureCurrentPreviewCGImage(maxEdge: 640) {
                 presetLibrarySampleImage = UIImage(cgImage: cg)
             }
         }
+    }
+
+    private func presentModalSheet(_ sheet: ActiveModalSheet) {
+        if activeSheet == nil {
+            activeSheet = sheet
+        } else if activeSheet != sheet {
+            pendingSheet = sheet
+            activeSheet = nil
+        }
+    }
+
+    private func promotePendingSheetIfNeeded() {
+        guard activeSheet == nil, let next = pendingSheet else { return }
+        pendingSheet = nil
+        activeSheet = next
     }
 
     private var subjectLassoButton: some View {
@@ -1535,6 +1784,7 @@ public struct ViewfinderScreen: View {
         }
         cancelVerificationAndResetRound()
         cancelInFlightDirectorAnalysis()
+        activeHiddenFrame = nil
         motionTracker.clearGuidance()
         pendingCandidates = []
         withAnimation(.snappy(duration: 0.18)) {
@@ -1649,6 +1899,11 @@ public struct ViewfinderScreen: View {
 
         // Clear prior guidance & candidates immediately so cancel/error can NEVER resurrect stale green `拍！`
         pendingCandidates = []
+        activeHiddenFrame = nil
+        if !silentOnMissingKey {
+            // Manual `✨ 帮我拍` / voice / lasso re-enables Cinema Autopilot for this scene
+            isLiveCinemaLookDismissedForScene = false
+        }
         if selectedSubject == nil,
            let intent = userIntent?.trimmingCharacters(in: .whitespacesAndNewlines),
            !intent.isEmpty {
@@ -1805,6 +2060,45 @@ public struct ViewfinderScreen: View {
                 allowZoomOverride: allowZoom,
                 isVerificationPass: false
             )
+
+            // V3.0 Live Cinema Autopilot (`一键入戏`) + Optical Intent Whisper (respects manual Film Roll overrides!)
+            activeOpticalIntent = decision.hardware.opticalIntent
+            if let look = decision.cinemaLook,
+               isLiveCinemaLookEnabled,
+               isUserOnNeutralOrCinemaLook,
+               !isLiveCinemaLookDismissedForScene {
+                let isSameLook = (activeCinemaLook == look)
+                activeCinemaLook = look
+                cameraEngine.animateLivePreviewRecipe(
+                    to: look.toColorRecipe(),
+                    presetID: nil,
+                    intensity: 1.0,
+                    duration: 0.45
+                )
+                if !isSameLook {
+                    LuminaHapticsEngine.shared.playCinemaDevelopPulse()
+                    let caption = look.moodCaption.isEmpty ? "电影光影已就绪" : look.moodCaption
+                    flashCinemaWhisper(caption)
+                }
+            }
+
+            // V3.0 Director's Hidden Frame (`寻景魔镜 · 徕卡亮线框`) — suppressed whenever a directional
+            // movement arrow/reticle cue is active so brightlines NEVER clash with guidance arrows!
+            let hasDirectionalMovementCue: Bool = {
+                guard let g = decision.guidance else { return false }
+                return !g.isAligned && g.direction != .holdStill
+            }()
+            if let hidden = decision.hiddenFrame,
+               !hasDirectionalMovementCue,
+               !isSubjectSelectionMode,
+               countdownRemaining == nil {
+                activeHiddenFrame = hidden
+                if resolvedName == nil && lockedSubject == nil {
+                    motionTracker.setSubjectDriftAnchor(anchorAttitude, thresholdDegrees: 35.0)
+                }
+            } else {
+                activeHiddenFrame = nil
+            }
 
             let driftFromAnchor = anchorAttitude.map { motionTracker.angularDriftDegrees(from: $0) } ?? 0.0
 
@@ -2071,6 +2365,7 @@ public struct ViewfinderScreen: View {
         countdownTask?.cancel()
         isSubjectSelectionMode = false
         pendingCandidates = []
+        activeHiddenFrame = nil
         cancelVerificationAndResetRound()
         cancelInFlightDirectorAnalysis()
         motionTracker.clearGuidance()
@@ -2101,6 +2396,8 @@ public struct ViewfinderScreen: View {
         guard !cameraEngine.isCapturingPhoto, !cameraEngine.isCapturingBurst else { return }
 
         captureSequence &+= 1
+        activeHiddenFrame = nil
+        isLiveCinemaLookDismissedForScene = false
         clearSubjectAlignmentState()
         cancelVerificationAndResetRound()
         cancelInFlightDirectorAnalysis()
@@ -2108,10 +2405,6 @@ public struct ViewfinderScreen: View {
         motionTracker.recordShotCaptured()
         Task {
             await directorCoordinator.recordShutterCaptured()
-        }
-
-        if settings.enableHaptics {
-            UIImpactFeedbackGenerator(style: .light).impactOccurred()
         }
 
         if cameraEngine.cameraPosition == .front && cameraEngine.flashMode == .on {
@@ -2179,6 +2472,8 @@ public struct ViewfinderScreen: View {
         }
         captureSequence &+= 1
         cancelCountdown()
+        activeHiddenFrame = nil
+        isLiveCinemaLookDismissedForScene = false
         clearSubjectAlignmentState()
         cancelVerificationAndResetRound()
         cancelInFlightDirectorAnalysis()

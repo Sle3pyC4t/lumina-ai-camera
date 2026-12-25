@@ -1651,4 +1651,239 @@ final class GradingEngineTests: XCTestCase {
         XCTAssertLessThan(lrRedInterior.meanG, 0.22)
         XCTAssertLessThan(lrRedInterior.meanB, 0.22)
     }
+
+    // MARK: - 17. V3.0 Look DNA 33×33×33 3D LUT Compiler
+
+    func testFilmDNACompilerThreeDistinctStocksSkinProtectionMonochromeAndDeterminism() throws {
+        let chart = CIImage(cgImage: makeMacbethChartCGImage())
+        let origPatches = (0..<8).map { sampleRegionStats(of: chart, rect: macbethPatchRect(index: $0)) }
+
+        // (a) Hong Kong Neon Teal/Orange DNA
+        let hkDNA = FilmDNARecipe(
+            id: "test_hk_neon_800t",
+            name: "深宵便利店 800T",
+            usageNote: "雨夜街拍与霓虹灯牌",
+            redBand: FilmDNAColorBand(hueShiftDegrees: -6, saturationDelta: 0.15, luminanceDelta: 0.0),
+            orangeBand: FilmDNAColorBand(hueShiftDegrees: 4, saturationDelta: 0.18, luminanceDelta: 0.04),
+            yellowBand: FilmDNAColorBand(hueShiftDegrees: -8, saturationDelta: 0.10, luminanceDelta: 0.0),
+            greenBand: FilmDNAColorBand(hueShiftDegrees: 28, saturationDelta: 0.12, luminanceDelta: -0.06),
+            cyanBand: FilmDNAColorBand(hueShiftDegrees: -6, saturationDelta: 0.20, luminanceDelta: -0.04),
+            blueBand: FilmDNAColorBand(hueShiftDegrees: -18, saturationDelta: 0.16, luminanceDelta: -0.06),
+            skinProtection: 0.78,
+            contrast: 1.18,
+            pivot: 0.45,
+            toeLift: 0.012,
+            shoulderRoll: 0.12,
+            isMonochrome: false,
+            shadowTintHue: 195,
+            shadowTintSat: 0.36,
+            highlightTintHue: 36,
+            highlightTintSat: 0.34,
+            halation: 0.0,
+            grain: 0.0,
+            vignette: 0.0
+        )
+
+        // (b) Warm Portrait Film DNA with strong skinProtection (0.85) despite aggressive green/blue/orange shifts
+        let portraitDNA = FilmDNARecipe(
+            id: "test_warm_portrait_dna",
+            name: "午后奶油人像",
+            usageNote: "自然光人像与柔焦皮肤",
+            orangeBand: FilmDNAColorBand(hueShiftDegrees: 30, saturationDelta: 0.55, luminanceDelta: 0.0),
+            greenBand: FilmDNAColorBand(hueShiftDegrees: -28, saturationDelta: -0.50, luminanceDelta: -0.08),
+            cyanBand: FilmDNAColorBand(hueShiftDegrees: -20, saturationDelta: -0.30, luminanceDelta: 0.05),
+            blueBand: FilmDNAColorBand(hueShiftDegrees: -25, saturationDelta: -0.40, luminanceDelta: 0.06),
+            skinProtection: 0.85,
+            contrast: 0.96,
+            pivot: 0.44,
+            toeLift: 0.045,
+            shoulderRoll: 0.15,
+            isMonochrome: false,
+            shadowTintHue: 205,
+            shadowTintSat: 0.12,
+            highlightTintHue: 40,
+            highlightTintSat: 0.18,
+            halation: 0.0,
+            grain: 0.0,
+            vignette: 0.0
+        )
+        var unprotectedPortraitDNA = portraitDNA
+        unprotectedPortraitDNA.id = "test_unprotected_portrait_dna"
+        unprotectedPortraitDNA.lutID = "dna_test_unprotected_portrait_dna"
+        unprotectedPortraitDNA.skinProtection = 0.0
+
+        // (c) High-Contrast Monochrome Silver-Halide DNA
+        let monoDNA = FilmDNARecipe(
+            id: "test_silver_mono_dna",
+            name: "暗房银盐黑白",
+            usageNote: "强烈明暗与建筑几何",
+            blueBand: FilmDNAColorBand(hueShiftDegrees: 0, saturationDelta: 0, luminanceDelta: -0.25),
+            skinProtection: 0.5,
+            contrast: 1.36,
+            pivot: 0.46,
+            toeLift: 0.0,
+            shoulderRoll: 0.05,
+            isMonochrome: true,
+            monochromeWeights: FilmDNASwatch(r: 0.45, g: 0.47, b: 0.08),
+            shadowTintHue: 210,
+            shadowTintSat: 0.30,
+            highlightTintHue: 40,
+            highlightTintSat: 0.30,
+            halation: 0.25, // Must be stripped to 0.0 by monoDNA.toColorRecipe() (QA #211 #1)
+            grain: 0.0,
+            vignette: 0.0
+        )
+
+        // Verify isLUTRegistered reports false before compile & true after compileAndRegisterFilmDNA
+        let freshID = "dna_never_registered_\(UUID().uuidString)"
+        XCTAssertFalse(FilmLUTEngine.isLUTRegistered(id: freshID))
+        XCTAssertTrue(FilmLUTEngine.isLUTRegistered(id: BuiltInFilmLUT.fujiClassicChrome.rawValue))
+
+        // Verify deterministic byte-for-byte compilation & fast execution
+        let t0 = CFAbsoluteTimeGetCurrent()
+        let firstCompile = FilmLUTEngine.compileFilmDNA(hkDNA)
+        let compileMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
+        let secondCompile = FilmLUTEngine.compileFilmDNA(hkDNA)
+        XCTAssertEqual(firstCompile.dimension, 33)
+        XCTAssertEqual(firstCompile.data.count, 33 * 33 * 33 * 4 * MemoryLayout<Float>.stride)
+        XCTAssertEqual(firstCompile.data, secondCompile.data, "compileFilmDNA must be 100% deterministic")
+        XCTAssertLessThan(compileMs, 250.0, "33³ DNA compilation should complete rapidly")
+
+        let hkID = FilmLUTEngine.compileAndRegisterFilmDNA(hkDNA)
+        let portraitID = FilmLUTEngine.compileAndRegisterFilmDNA(portraitDNA)
+        let unprotectedID = FilmLUTEngine.compileAndRegisterFilmDNA(unprotectedPortraitDNA)
+        let monoID = FilmLUTEngine.compileAndRegisterFilmDNA(monoDNA)
+        XCTAssertTrue(FilmLUTEngine.isLUTRegistered(id: hkID))
+        XCTAssertTrue(FilmLUTEngine.isLUTRegistered(id: portraitID))
+        XCTAssertTrue(FilmLUTEngine.isLUTRegistered(id: monoID))
+
+        func renderDNA(_ dna: FilmDNARecipe, useDirectToColorRecipe: Bool = false) throws -> [(r: Float, g: Float, b: Float, luma: Float)] {
+            var recipe = dna.toColorRecipe()
+            if !useDirectToColorRecipe {
+                recipe.film.lutIntensity = 1.0
+            }
+            let out = engine.renderPreview(ciImage: chart, recipe: recipe)
+            XCTAssertEqual(out.extent, chart.extent)
+            let cg = try engine.createCGImage(from: out)
+            XCTAssertEqual(cg.width, Int(chart.extent.width))
+            return (0..<8).map { idx in
+                let s = sampleRegionStats(of: out, rect: macbethPatchRect(index: idx))
+                return (s.meanR, s.meanG, s.meanB, s.meanLuma)
+            }
+        }
+
+        let hkPatches = try renderDNA(hkDNA)
+        let portraitPatches = try renderDNA(portraitDNA)
+        let unprotectedPatches = try renderDNA(unprotectedPortraitDNA)
+        // Render monochrome DNA strictly through unmodified dna.toColorRecipe() to catch any color/halation leak!
+        let monoPatches = try renderDNA(monoDNA, useDirectToColorRecipe: true)
+
+        // (a) Verify Hong Kong Neon DNA: cyan shadows, warm amber highlights, non-crushed 0.20 shadow gray!
+        XCTAssertGreaterThan(hkPatches[1].b, hkPatches[1].r + 0.04, "HK Neon DNA must push shadows toward cyan/teal")
+        XCTAssertGreaterThan(hkPatches[2].r, hkPatches[2].b + 0.04, "HK Neon DNA must push highlights toward warm amber")
+        let gray20 = CIImage(cgImage: makeSolidCGImage(width: 48, height: 48, r: 51, g: 51, b: 51))
+        var hkRecipe = hkDNA.toColorRecipe()
+        hkRecipe.film.lutIntensity = 1.0
+        let hkGray20 = sampleRegionStats(of: engine.renderPreview(ciImage: gray20, recipe: hkRecipe))
+        XCTAssertGreaterThan(hkGray20.meanLuma, 0.10, "HK Neon DNA must never crush 0.20 gray shadows")
+
+        // (b) Verify Warm Portrait DNA: lifted matte toe + green band strongly muted + skinProtection preserves natural skin!
+        XCTAssertGreaterThan(portraitPatches[0].luma, 0.035, "Warm Portrait DNA must lift matte blacks")
+        let origGreenChroma = origPatches[3].meanG - max(origPatches[3].meanR, origPatches[3].meanB)
+        let portGreenChroma = portraitPatches[3].g - max(portraitPatches[3].r, portraitPatches[3].b)
+        XCTAssertLessThan(portGreenChroma, origGreenChroma - 0.15, "Warm Portrait DNA must shift/desaturate green band")
+
+        let skinDriftProtected = hypot(
+            Double(portraitPatches[6].r - origPatches[6].meanR),
+            hypot(Double(portraitPatches[6].g - origPatches[6].meanG), Double(portraitPatches[6].b - origPatches[6].meanB))
+        )
+        let skinDriftUnprotected = hypot(
+            Double(unprotectedPatches[6].r - origPatches[6].meanR),
+            hypot(Double(unprotectedPatches[6].g - origPatches[6].meanG), Double(unprotectedPatches[6].b - origPatches[6].meanB))
+        )
+        XCTAssertLessThan(
+            skinDriftProtected,
+            skinDriftUnprotected - 0.03,
+            "skinProtection = 0.85 must keep skin patch significantly closer to natural skin than unprotected DNA"
+        )
+        XCTAssertTrue(FilmLUTEngine.isLUTRegistered(id: unprotectedID))
+
+        // (c) Verify High-Contrast Monochrome DNA: |R-G| < 0.01 && |G-B| < 0.01 across ALL 8 patches + rich contrast!
+        for k in 0..<8 {
+            XCTAssertEqual(monoPatches[k].r, monoPatches[k].g, accuracy: 0.01, "Monochrome DNA patch \(k) must satisfy |R-G| < 0.01")
+            XCTAssertEqual(monoPatches[k].g, monoPatches[k].b, accuracy: 0.01, "Monochrome DNA patch \(k) must satisfy |G-B| < 0.01")
+        }
+        let origSpread = origPatches[2].meanLuma - origPatches[1].meanLuma
+        let monoSpread = monoPatches[2].luma - monoPatches[1].luma
+        XCTAssertGreaterThan(monoSpread, origSpread + 0.05, "High-contrast monochrome DNA must expand shadow-to-highlight spread")
+        XCTAssertGreaterThan(monoPatches[4].luma, monoPatches[5].luma + 0.15, "Monochrome DNA red-heavy weights + dark blue band must render red >> blue")
+
+        // Verify all 3 compiled DNA looks are radically distinct from each other
+        let triples = [hkPatches, portraitPatches, monoPatches]
+        for i in 0..<triples.count {
+            for j in (i + 1)..<triples.count {
+                var distSum: Double = 0
+                for k in 0..<8 {
+                    let dr = Double(triples[i][k].r - triples[j][k].r)
+                    let dg = Double(triples[i][k].g - triples[j][k].g)
+                    let db = Double(triples[i][k].b - triples[j][k].b)
+                    distSum += sqrt(dr * dr + dg * dg + db * db)
+                }
+                XCTAssertGreaterThan(distSum / 8.0, 0.08, "Compiled DNA looks must be radically distinct")
+            }
+        }
+
+        // (d) QA Regression #211 #2: Non-warm (green) highlight split-tone must respect skinProtection on lit faces
+        let matrixGreenProtected = FilmDNARecipe(
+            id: "test_matrix_green_protected",
+            name: "黑客帝国绿调",
+            skinProtection: 0.95,
+            contrast: 1.08,
+            pivot: 0.45,
+            toeLift: 0.015,
+            shoulderRoll: 0.10,
+            isMonochrome: false,
+            shadowTintHue: 155,
+            shadowTintSat: 0.32,
+            highlightTintHue: 140,
+            highlightTintSat: 0.38,
+            halation: 0.0,
+            grain: 0.0,
+            vignette: 0.0
+        )
+        var matrixGreenUnprotected = matrixGreenProtected
+        matrixGreenUnprotected.id = "test_matrix_green_unprotected"
+        matrixGreenUnprotected.lutID = "dna_test_matrix_green_unprotected"
+        matrixGreenUnprotected.skinProtection = 0.0
+
+        FilmLUTEngine.compileAndRegisterFilmDNA(matrixGreenProtected)
+        FilmLUTEngine.compileAndRegisterFilmDNA(matrixGreenUnprotected)
+        let litSkin = CIImage(cgImage: makeSolidCGImage(width: 48, height: 48, r: 238, g: 192, b: 161))
+        var mpRec = matrixGreenProtected.toColorRecipe(); mpRec.film.lutIntensity = 1.0
+        var muRec = matrixGreenUnprotected.toColorRecipe(); muRec.film.lutIntensity = 1.0
+        let protSkinStats = sampleRegionStats(of: engine.renderPreview(ciImage: litSkin, recipe: mpRec))
+        let unprotSkinStats = sampleRegionStats(of: engine.renderPreview(ciImage: litSkin, recipe: muRec))
+        let protRG = protSkinStats.meanR - protSkinStats.meanG
+        let unprotRG = unprotSkinStats.meanR - unprotSkinStats.meanG
+        XCTAssertGreaterThan(protRG, unprotRG + 0.035, "skinProtection = 0.95 must protect lit skin warmth from green highlight tint")
+
+        // (e) QA Regression #211 #3: Smooth toeLift across 0.014 -> 0.016 -> 0.020 with zero binary jump & zero red zero-clip
+        let pureBlack = CIImage(cgImage: makeSolidCGImage(width: 32, height: 32, r: 0, g: 0, b: 0))
+        func blackUnderToe(_ toe: Double, suffix: String) -> (r: Float, g: Float, b: Float) {
+            var d = hkDNA
+            d.id = "test_toe_\(suffix)"
+            d.lutID = "dna_test_toe_\(suffix)"
+            d.toeLift = toe
+            FilmLUTEngine.compileAndRegisterFilmDNA(d)
+            var rec = d.toColorRecipe(); rec.film.lutIntensity = 1.0
+            let s = sampleRegionStats(of: engine.renderPreview(ciImage: pureBlack, recipe: rec))
+            return (s.meanR, s.meanG, s.meanB)
+        }
+        let b014 = blackUnderToe(0.014, suffix: "014")
+        let b016 = blackUnderToe(0.016, suffix: "016")
+        let b020 = blackUnderToe(0.020, suffix: "020")
+        XCTAssertLessThan(abs((b016.b - b016.r) - (b014.b - b014.r)), 0.015, "No binary toeLift jump across 0.015")
+        XCTAssertGreaterThan(b020.r, 0.012, "Default toeLift = 0.020 must never zero-clip red channel on pure black")
+        XCTAssertLessThan(b020.b - b020.r, 0.015, "Pure black at toeLift = 0.020 must remain clean charcoal, not neon cyan")
+    }
 }

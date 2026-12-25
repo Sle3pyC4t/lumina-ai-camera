@@ -493,4 +493,144 @@ final class ExposureSolverTests: XCTestCase {
         try store.deleteDeepSeekAPIKey()
         XCTAssertNil(try store.readDeepSeekAPIKey())
     }
+
+    // MARK: - V3.0 OpticalIntent Solving (Variable & Fixed Aperture)
+
+    func testOpticalIntentAllFourCasesOniPhone18ProVariableAperture() {
+        // 1. .starburst -> narrowest stop (f/4.0) + highlight protection <= -0.30 EV
+        let nightTelemetry = CameraTelemetry(
+            iso: 200,
+            shutterSeconds: 1.0 / 60.0,
+            aperture: 1.48,
+            zoomFactor: 1.0,
+            equivalentFocalLengthMM: 24
+        )
+        let starburstPlan = ExposureSolver.solve(
+            command: HardwareControlCommand(mode: .autoWithBias, opticalIntent: .starburst),
+            telemetry: nightTelemetry,
+            capabilities: .iPhone18ProMain
+        )
+        XCTAssertEqual(starburstPlan.mode, .aperturePriority)
+        XCTAssertEqual(starburstPlan.apertureRouting, .physical(aperture: 4.0))
+        if case .custom(_, _, let physAp) = starburstPlan.exposure {
+            XCTAssertEqual(physAp, 4.0)
+        } else {
+            XCTFail("Expected custom exposure for .starburst on variable aperture lens")
+        }
+        // Highlight protection -0.30 EV reflected in target exposure
+        let starburstExpectedK = ExposureSolver.targetLinearExposureFactor(telemetry: nightTelemetry, evBias: -0.30)
+        let starburstAchievedK = ExposureSolver.linearExposureFactor(
+            shutterSeconds: starburstPlan.resolvedShutterSeconds ?? 0,
+            iso: starburstPlan.resolvedISO ?? 0,
+            aperture: 4.0
+        )
+        XCTAssertEqual(starburstAchievedK, starburstExpectedK, accuracy: 1e-6)
+
+        // 2. .edgeToEdgeSharp -> f/2.8 indoors (EV100 < 11), f/4.0 in bright daylight (EV100 >= 11)
+        // Indoor: f/1.48, 1/60s, ISO 400 -> EV100 = log2(2.1904*60) - log2(4) ≈ 5.04 (< 11)
+        let indoorTelemetry = CameraTelemetry(iso: 400, shutterSeconds: 1.0 / 60.0, aperture: 1.48)
+        XCTAssertLessThan(ExposureSolver.estimatedSceneEV100(telemetry: indoorTelemetry), 11.0)
+        let indoorSharp = ExposureSolver.solve(
+            command: HardwareControlCommand(mode: .autoWithBias, opticalIntent: .edgeToEdgeSharp),
+            telemetry: indoorTelemetry,
+            capabilities: .iPhone18ProMain
+        )
+        XCTAssertEqual(indoorSharp.apertureRouting, .physical(aperture: 2.8))
+
+        // Bright sun: f/1.48, 1/2000s, ISO 50 -> EV100 = log2(2.1904*2000) - log2(0.5) ≈ 13.1 (>= 11)
+        let sunnyTelemetry = CameraTelemetry(iso: 50, shutterSeconds: 1.0 / 2000.0, aperture: 1.48)
+        XCTAssertGreaterThanOrEqual(ExposureSolver.estimatedSceneEV100(telemetry: sunnyTelemetry), 11.0)
+        let sunnySharp = ExposureSolver.solve(
+            command: HardwareControlCommand(mode: .autoWithBias, opticalIntent: .edgeToEdgeSharp),
+            telemetry: sunnyTelemetry,
+            capabilities: .iPhone18ProMain
+        )
+        XCTAssertEqual(sunnySharp.apertureRouting, .physical(aperture: 4.0))
+
+        // 3. .bokeh -> widest stop (f/1.48)
+        let bokehPlan = ExposureSolver.solve(
+            command: HardwareControlCommand(mode: .autoWithBias, opticalIntent: .bokeh),
+            telemetry: indoorTelemetry,
+            capabilities: .iPhone18ProMain
+        )
+        XCTAssertEqual(bokehPlan.apertureRouting, .physical(aperture: 1.48))
+        XCTAssertEqual(bokehPlan.virtualBlurRadius, 0.0, accuracy: 1e-9)
+
+        // 4. .freezeMotion -> shutter <= 1/500s, opens aperture wide first; speeds faster in bright sun
+        let actionIndoor = CameraTelemetry(iso: 200, shutterSeconds: 1.0 / 120.0, aperture: 2.8)
+        let freezeIndoor = ExposureSolver.solve(
+            command: HardwareControlCommand(mode: .autoWithBias, opticalIntent: .freezeMotion),
+            telemetry: actionIndoor,
+            capabilities: .iPhone18ProMain
+        )
+        XCTAssertEqual(freezeIndoor.mode, .shutterPriority)
+        XCTAssertEqual(freezeIndoor.apertureRouting, .physical(aperture: 1.48))
+        XCTAssertLessThanOrEqual(freezeIndoor.resolvedShutterSeconds ?? 1.0, 1.0 / 500.0 + 1e-9)
+        XCTAssertEqual(freezeIndoor.exposureDeltaEV, 0.0, accuracy: 1e-3)
+
+        let freezeSunny = ExposureSolver.solve(
+            command: HardwareControlCommand(mode: .autoWithBias, opticalIntent: .freezeMotion),
+            telemetry: sunnyTelemetry,
+            capabilities: .iPhone18ProMain
+        )
+        XCTAssertEqual(freezeSunny.mode, .shutterPriority)
+        XCTAssertLessThan(freezeSunny.resolvedShutterSeconds ?? 1.0, 1.0 / 500.0)
+        XCTAssertEqual(freezeSunny.exposureDeltaEV, 0.0, accuracy: 1e-3)
+
+        // 5. Explicit targetAperture overrides opticalIntent default stop
+        let explicitOverride = ExposureSolver.solve(
+            command: HardwareControlCommand(mode: .aperturePriority, targetAperture: 1.8, opticalIntent: .starburst),
+            telemetry: nightTelemetry,
+            capabilities: .iPhone18ProMain
+        )
+        XCTAssertEqual(explicitOverride.apertureRouting, .physical(aperture: 1.8))
+    }
+
+    func testOpticalIntentAllFourCasesOniPhone16FixedAperture() {
+        let telemetry = CameraTelemetry(iso: 100, shutterSeconds: 1.0 / 250.0, aperture: 1.6, equivalentFocalLengthMM: 26)
+
+        // 1. .starburst -> fixed lens biases EV <= -0.35, no physical variable aperture
+        let starburst = ExposureSolver.solve(
+            command: HardwareControlCommand(mode: .autoWithBias, opticalIntent: .starburst),
+            telemetry: telemetry,
+            capabilities: .iPhone16Main
+        )
+        XCTAssertEqual(starburst.mode, .autoWithBias)
+        XCTAssertFalse(starburst.usesPhysicalVariableAperture)
+        XCTAssertLessThanOrEqual(starburst.resolvedEVBias ?? 0.0, -0.35)
+
+        // 2. .bokeh -> routes to virtualBokeh (virtualBlurRadius > 0), fixed physical f/1.6
+        let bokeh = ExposureSolver.solve(
+            command: HardwareControlCommand(mode: .autoWithBias, opticalIntent: .bokeh),
+            telemetry: telemetry,
+            capabilities: .iPhone16Main
+        )
+        XCTAssertFalse(bokeh.usesPhysicalVariableAperture)
+        XCTAssertEqual(bokeh.resolvedPhysicalAperture, 1.6)
+        XCTAssertGreaterThan(bokeh.virtualBlurRadius, 0.0)
+
+        // 3. .edgeToEdgeSharp -> remains fixed f/1.6 with zero virtual blur
+        let sharp = ExposureSolver.solve(
+            command: HardwareControlCommand(mode: .autoWithBias, opticalIntent: .edgeToEdgeSharp),
+            telemetry: telemetry,
+            capabilities: .iPhone16Main
+        )
+        XCTAssertEqual(sharp.apertureRouting, .fixed(aperture: 1.6))
+        XCTAssertEqual(sharp.virtualBlurRadius, 0.0, accuracy: 1e-9)
+
+        // 4. .freezeMotion -> shutter <= 1/500s, physicalAperture == nil
+        let freeze = ExposureSolver.solve(
+            command: HardwareControlCommand(mode: .autoWithBias, opticalIntent: .freezeMotion),
+            telemetry: telemetry,
+            capabilities: .iPhone16Main
+        )
+        XCTAssertEqual(freeze.mode, .shutterPriority)
+        guard case .custom(let shutter, let iso, let physAp) = freeze.exposure else {
+            return XCTFail("Expected custom exposure for .freezeMotion")
+        }
+        XCTAssertNil(physAp)
+        XCTAssertLessThanOrEqual(shutter, 1.0 / 500.0 + 1e-9)
+        XCTAssertGreaterThanOrEqual(iso, CameraCapabilityProfile.iPhone16Main.minISO)
+        XCTAssertEqual(freeze.exposureDeltaEV, 0.0, accuracy: 1e-3)
+    }
 }

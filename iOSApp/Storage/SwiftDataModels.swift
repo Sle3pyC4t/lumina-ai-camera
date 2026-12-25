@@ -154,6 +154,8 @@ public final class UserPresetEntity {
     public var isPinnedToViewfinder: Bool
     public var createdAt: Date
     public var updatedAt: Date
+    /// Optional V3.0 Look DNA recipe JSON (`FilmDNARecipe`) — lightweight optional column for seamless SwiftData migration.
+    public var filmDNAJSON: Data?
 
     public init(
         id: UUID = UUID(),
@@ -162,7 +164,8 @@ public final class UserPresetEntity {
         thumbnailData: Data? = nil,
         isPinnedToViewfinder: Bool = false,
         createdAt: Date = Date(),
-        updatedAt: Date = Date()
+        updatedAt: Date = Date(),
+        filmDNAJSON: Data? = nil
     ) {
         self.id = id
         self.name = name
@@ -173,6 +176,7 @@ public final class UserPresetEntity {
         self.isPinnedToViewfinder = isPinnedToViewfinder
         self.createdAt = createdAt
         self.updatedAt = updatedAt
+        self.filmDNAJSON = filmDNAJSON
     }
 
     // MARK: - Typed Accessors
@@ -186,6 +190,15 @@ public final class UserPresetEntity {
         }
     }
 
+    public var filmDNA: FilmDNARecipe? {
+        get {
+            filmDNAJSON.flatMap { LuminaEntityCodec.decode(FilmDNARecipe.self, from: $0)?.clamped() }
+        }
+        set {
+            filmDNAJSON = newValue.map { LuminaEntityCodec.encode($0.clamped()) }
+        }
+    }
+
     // MARK: - DTO Bridging
 
     public static func fromDTO(_ dto: UserPresetDTO) -> UserPresetEntity {
@@ -196,7 +209,8 @@ public final class UserPresetEntity {
             thumbnailData: dto.thumbnailData,
             isPinnedToViewfinder: dto.isPinnedToViewfinder,
             createdAt: dto.createdAt,
-            updatedAt: dto.updatedAt
+            updatedAt: dto.updatedAt,
+            filmDNAJSON: dto.filmDNA.map { LuminaEntityCodec.encode($0.clamped()) }
         )
     }
 
@@ -206,6 +220,7 @@ public final class UserPresetEntity {
         thumbnailData = dto.thumbnailData
         isPinnedToViewfinder = dto.isPinnedToViewfinder
         updatedAt = dto.updatedAt
+        filmDNA = dto.filmDNA
     }
 
     public func toDTO() -> UserPresetDTO {
@@ -216,7 +231,8 @@ public final class UserPresetEntity {
             thumbnailData: thumbnailData,
             isPinnedToViewfinder: isPinnedToViewfinder,
             createdAt: createdAt,
-            updatedAt: updatedAt
+            updatedAt: updatedAt,
+            filmDNA: filmDNA
         )
     }
 }
@@ -262,13 +278,27 @@ public enum LuminaModelContainer {
         fatalError("Failed to initialize Lumina SwiftData ModelContainer.")
     }
 
-    /// Initializes the SwiftData `ModelContainer` and seeds starter built-in presets off the main thread.
+    /// Initializes the SwiftData `ModelContainer`, seeds starter built-in presets, and pre-compiles
+    /// all persisted Look DNA 3D LUTs off the main thread so frame 0 renders custom film rolls immediately.
     public static func makeContainerAsync(inMemory: Bool = false) async -> ModelContainer {
         await Task.detached(priority: .utility) {
             let container = makeResilientContainer(inMemory: inMemory)
             seedBuiltInPresetsIfNeeded(in: container, inMemory: inMemory)
+            rehydratePersistedFilmDNALUTs(in: container)
             return container
         }.value
+    }
+
+    /// Compiles and registers every persisted `FilmDNARecipe` 3D LUT in `FilmLUTEngine` off the main thread.
+    public static func rehydratePersistedFilmDNALUTs(in container: ModelContainer) {
+        let context = ModelContext(container)
+        let entities: [UserPresetEntity] = (try? context.fetch(FetchDescriptor<UserPresetEntity>())) ?? []
+        for entity in entities {
+            guard let dna = entity.filmDNA else { continue }
+            if !FilmLUTEngine.isLUTRegistered(id: dna.lutID) {
+                _ = FilmLUTEngine.compileAndRegisterFilmDNA(dna)
+            }
+        }
     }
 
     private static let builtInSchemaVersionKey = "lumina.presets.builtinSchemaVersion"
@@ -409,6 +439,7 @@ public final class LuminaPersistenceStore: ObservableObject {
             presets = dtos.isEmpty ? UserPresetDTO.builtInPresets : dtos
             let pinned = presets.filter(\.isPinnedToViewfinder)
             pinnedPresets = pinned.isEmpty ? [UserPresetDTO.builtInPresets[0]] : pinned
+            rehydrateFilmDNALUTs()
         }
 
         let projectDescriptor = FetchDescriptor<PhotoProjectEntity>(
@@ -420,6 +451,66 @@ public final class LuminaPersistenceStore: ObservableObject {
         if let projectEntities = try? context.fetch(projectDescriptor) {
             projects = projectEntities.map { $0.toDTO() }
         }
+    }
+
+    // MARK: - Film DNA Rehydration & 1-Tap Save
+
+    /// Compiles and registers any persisted Look DNA 3D LUTs not yet active in `FilmLUTEngine`
+    /// asynchronously off `@MainActor` (`< 9ms` each) so custom film rolls render at 60fps from cold start.
+    public func rehydrateFilmDNALUTs() {
+        let pendingDNA: [FilmDNARecipe] = presets.compactMap { preset in
+            guard let dna = preset.filmDNA else { return nil }
+            return FilmLUTEngine.isLUTRegistered(id: dna.lutID) ? nil : dna
+        }
+        guard !pendingDNA.isEmpty else { return }
+        Task.detached(priority: .userInitiated) {
+            for dna in pendingDNA {
+                if !FilmLUTEngine.isLUTRegistered(id: dna.lutID) {
+                    _ = FilmLUTEngine.compileAndRegisterFilmDNA(dna)
+                }
+            }
+        }
+    }
+
+    /// Compiles and registers a `FilmDNARecipe` into `FilmLUTEngine`, persists it as a `UserPresetDTO`
+    /// in SwiftData with collision-free `lutID` protection, and returns the saved DTO ready for 60fps viewfinder use.
+    @discardableResult
+    public func saveFilmDNAPreset(
+        _ dna: FilmDNARecipe,
+        thumbnailData: Data? = nil,
+        pinnedToViewfinder: Bool = true
+    ) -> UserPresetDTO {
+        var sanitized = dna.clamped()
+        let parsedID = UUID(uuidString: sanitized.id)
+        let collidesWithOtherPreset = presets.contains { existing in
+            let existingLUT = existing.filmDNA?.lutID ?? existing.recipe.film.lutID
+            return existingLUT == sanitized.lutID && existing.id != parsedID
+        }
+        let presetID: UUID
+        if let parsedID = parsedID, !collidesWithOtherPreset {
+            presetID = parsedID
+        } else {
+            let freshID = UUID()
+            presetID = freshID
+            sanitized.id = freshID.uuidString
+            sanitized.lutID = "dna_\(freshID.uuidString)"
+        }
+        // Unconditionally compile & register so the saved stock's 33^3 LUT is guaranteed fresh in cache (#220).
+        _ = FilmLUTEngine.compileAndRegisterFilmDNA(sanitized)
+
+        let now = Date()
+        let dto = UserPresetDTO(
+            id: presetID,
+            name: sanitized.name,
+            recipe: sanitized.toColorRecipe(),
+            thumbnailData: thumbnailData,
+            isPinnedToViewfinder: pinnedToViewfinder,
+            createdAt: now,
+            updatedAt: now,
+            filmDNA: sanitized
+        )
+        savePreset(dto)
+        return dto
     }
 
     // MARK: - Preset CRUD

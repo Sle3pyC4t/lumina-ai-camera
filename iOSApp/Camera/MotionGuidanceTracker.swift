@@ -172,8 +172,12 @@ public final class MotionGuidanceTracker: ObservableObject {
 
     // MARK: - Non-Published Configuration Properties (Zero SwiftUI Diff Churn)
 
-    /// Enables or mutes lock-in haptic taps.
-    public var hapticsEnabled: Bool = true
+    /// Enables or mutes lock-in and mechanical detent haptic taps.
+    public var hapticsEnabled: Bool = true {
+        didSet {
+            LuminaHapticsEngine.shared.isEnabled = hapticsEnabled
+        }
+    }
 
     /// Enables hands-free `SteadyHoldDetector` auto-trigger when holding phone steady upright for `0.55s`.
     public var isAutoSteadyEnabled: Bool = true {
@@ -269,6 +273,7 @@ public final class MotionGuidanceTracker: ObservableObject {
     private var hasReliableHeading: Bool = false
     private var smoothedHorizonRoll: Double = 0.0
     private var hasHorizonSample: Bool = false
+    private var isInsideHorizonZeroBand: Bool = false
 
     private var lastLockHapticTimestamp: TimeInterval = 0
     private nonisolated(unsafe) var hapticEngine: CHHapticEngine?
@@ -283,6 +288,7 @@ public final class MotionGuidanceTracker: ObservableObject {
         alignmentBadgeModel: AlignmentBadgeModel? = nil
     ) {
         self.hapticsEnabled = hapticsEnabled
+        LuminaHapticsEngine.shared.isEnabled = hapticsEnabled
         self.stateMachine = GuidanceStateMachine(configuration: configuration)
         self.steadyHoldDetector = SteadyHoldDetector(configuration: steadyConfiguration)
         self.orientationModel = orientationModel ?? DeviceOrientationModel()
@@ -602,6 +608,7 @@ public final class MotionGuidanceTracker: ObservableObject {
         // Snap horizon smoothing cleanly on 90° rotation, clear stale cross-orientation guidance,
         // and re-arm SteadyHoldDetector so holding steady 0.55s in the new portrait/landscape framing auto-analyzes.
         hasHorizonSample = false
+        isInsideHorizonZeroBand = false
         steadyHoldDetector.reset()
         if stateMachine.hasActiveGuidance {
             clearGuidance()
@@ -644,9 +651,11 @@ public final class MotionGuidanceTracker: ObservableObject {
         latestOrientation = orientation
 
         // 2. Offline horizon level smoothing (EMA alpha = 0.25) with strict != & 0.2° deadband guards.
-        if !hasHorizonSample {
+        let isFirstHorizonSample = !hasHorizonSample
+        if isFirstHorizonSample {
             smoothedHorizonRoll = orientation.rollDegrees
             hasHorizonSample = true
+            isInsideHorizonZeroBand = orientation.isUprightForHorizon && abs(smoothedHorizonRoll) <= 0.8
         } else {
             smoothedHorizonRoll = smoothedHorizonRoll * 0.75 + orientation.rollDegrees * 0.25
         }
@@ -658,6 +667,18 @@ public final class MotionGuidanceTracker: ObservableObject {
             nextHorizonLevel = orientation.isUprightForHorizon && absHorizon <= 2.2
         } else {
             nextHorizonLevel = orientation.isUprightForHorizon && absHorizon <= 1.5
+        }
+
+        // V3.0 Mechanical horizon zero-crossing detent: clicks ONCE entering |roll| <= 0.8°,
+        // re-arms only after tilting clearly past >= 2.2° (zero rattle!).
+        // Sound & haptics toggles are independently respected inside LuminaHapticsEngine / LuminaSoundEngine.
+        if !orientation.isUprightForHorizon {
+            isInsideHorizonZeroBand = false
+        } else if !isInsideHorizonZeroBand && absHorizon <= 0.8 {
+            isInsideHorizonZeroBand = true
+            LuminaHapticsEngine.shared.playHorizonZeroDetent()
+        } else if isInsideHorizonZeroBand && absHorizon >= 2.2 {
+            isInsideHorizonZeroBand = false
         }
 
         if isWithinHorizonIndicatorRange != nextInRange {
@@ -816,8 +837,9 @@ public final class MotionGuidanceTracker: ObservableObject {
         generator.impactOccurred(intensity: 0.6)
     }
 
-    /// Celebratory crisp double-detent haptic ONLY when AI explicitly confirms the shot is clean and locked in!
+    /// Celebratory crisp double-detent haptic + subtle optical lock click ONLY when AI explicitly confirms the shot is clean!
     private func triggerLockInHaptic() {
+        LuminaSoundEngine.shared.playOpticalLockConfirm()
         guard hapticsEnabled else { return }
         let now = ProcessInfo.processInfo.systemUptime
         guard (now - lastLockHapticTimestamp) >= Self.hapticCooldownSeconds else { return }

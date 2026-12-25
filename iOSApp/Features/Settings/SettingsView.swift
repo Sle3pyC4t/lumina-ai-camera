@@ -19,6 +19,7 @@ public struct SettingsView: View {
     @State private var revealAPIKey: Bool = false
     @State private var isTestingConnection: Bool = false
     @State private var connectionResult: ConnectionTestState = .idle
+    @AppStorage("lumina.enableSoundEffects") private var enableSoundEffects: Bool = true
 
     private enum ConnectionTestState: Equatable {
         case idle
@@ -65,6 +66,10 @@ public struct SettingsView: View {
             }
             .onAppear {
                 apiKeyDraft = settings.apiKey
+                LuminaSoundEngine.shared.setEnabled(enableSoundEffects)
+            }
+            .onChange(of: enableSoundEffects) { _, enabled in
+                LuminaSoundEngine.shared.setEnabled(enabled)
             }
             .onDisappear {
                 // Ensure swipe-to-dismiss never discards a typed API key (P2-4)
@@ -257,6 +262,15 @@ public struct SettingsView: View {
             }
 
             Toggle("到位震动提醒", isOn: $settings.enableHaptics)
+
+            Toggle(isOn: $enableSoundEffects) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("机械微声")
+                    Text("轻柔的镜头拨盘与光圈机械声，遵循系统静音键，不打断音乐")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+            }
 
             Toggle("画面参考网格线", isOn: $settings.showGridOverlay)
 

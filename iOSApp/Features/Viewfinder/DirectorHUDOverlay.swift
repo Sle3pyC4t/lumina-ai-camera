@@ -35,6 +35,10 @@ public struct DirectorHUDOverlay: View {
     public let hasLockedSubjectSelection: Bool
     public let pendingCandidates: [SubjectCandidate]
     public let isSubjectSelectionMode: Bool
+    public let isCinemaLookActive: Bool
+    public let cinemaLookCaption: String?
+    public let cinemaWhisperText: String?
+    public let activeOpticalIntent: OpticalIntent?
     public let onDismissGuidance: (() -> Void)?
     public let onCancelAnalyzing: (() -> Void)?
     public let onUnlockAEAF: (() -> Void)?
@@ -43,6 +47,7 @@ public struct DirectorHUDOverlay: View {
     public let onDismissCandidates: (() -> Void)?
     public let onSelectCandidate: ((SubjectCandidate) -> Void)?
     public let onEnterLassoMode: (() -> Void)?
+    public let onResetCinemaLook: (() -> Void)?
     public let onTapTelemetryBar: (() -> Void)?
 
     @State private var thinkingBorderPulse: Bool = false
@@ -67,6 +72,10 @@ public struct DirectorHUDOverlay: View {
         hasLockedSubjectSelection: Bool = false,
         pendingCandidates: [SubjectCandidate] = [],
         isSubjectSelectionMode: Bool = false,
+        isCinemaLookActive: Bool = false,
+        cinemaLookCaption: String? = nil,
+        cinemaWhisperText: String? = nil,
+        activeOpticalIntent: OpticalIntent? = nil,
         onDismissGuidance: (() -> Void)? = nil,
         onCancelAnalyzing: (() -> Void)? = nil,
         onUnlockAEAF: (() -> Void)? = nil,
@@ -75,6 +84,7 @@ public struct DirectorHUDOverlay: View {
         onDismissCandidates: (() -> Void)? = nil,
         onSelectCandidate: ((SubjectCandidate) -> Void)? = nil,
         onEnterLassoMode: (() -> Void)? = nil,
+        onResetCinemaLook: (() -> Void)? = nil,
         onTapTelemetryBar: (() -> Void)? = nil
     ) {
         self.motionTracker = motionTracker
@@ -94,6 +104,10 @@ public struct DirectorHUDOverlay: View {
         self.hasLockedSubjectSelection = hasLockedSubjectSelection
         self.pendingCandidates = pendingCandidates
         self.isSubjectSelectionMode = isSubjectSelectionMode
+        self.isCinemaLookActive = isCinemaLookActive
+        self.cinemaLookCaption = cinemaLookCaption
+        self.cinemaWhisperText = cinemaWhisperText
+        self.activeOpticalIntent = activeOpticalIntent
         self.onDismissGuidance = onDismissGuidance
         self.onCancelAnalyzing = onCancelAnalyzing
         self.onUnlockAEAF = onUnlockAEAF
@@ -102,6 +116,7 @@ public struct DirectorHUDOverlay: View {
         self.onDismissCandidates = onDismissCandidates
         self.onSelectCandidate = onSelectCandidate
         self.onEnterLassoMode = onEnterLassoMode
+        self.onResetCinemaLook = onResetCinemaLook
         self.onTapTelemetryBar = onTapTelemetryBar
     }
 
@@ -222,10 +237,32 @@ public struct DirectorHUDOverlay: View {
 
                     Spacer(minLength: 0)
 
+                    // V3.0 Fleeting Poetic Cinema Autopilot + Optical Intent Whisper (auto-fades in 2.2s!)
+                    if !isSubjectSelectionMode,
+                       pendingCandidates.isEmpty,
+                       countdownRemaining == nil,
+                       let whisper = cinemaWhisperText,
+                       !whisper.isEmpty {
+                        cinemaWhisperPill(whisper)
+                            .allowsHitTesting(false)
+                            .transition(.opacity.combined(with: .move(edge: .bottom)))
+                    }
+
                     // Thumb-Friendly Bottom Disambiguation Strip (when scene is ambiguous!)
                     if !pendingCandidates.isEmpty && !isAnalyzing && !isSubjectSelectionMode && countdownRemaining == nil {
                         candidateDisambiguationStrip
                             .transition(.move(edge: .bottom).combined(with: .opacity))
+                    }
+
+                    // V3.0 Calm 1-Tap Reset Pill (`✨ 入戏 ✕`) beside/above telemetry bar when AI cinema look is live
+                    if isCinemaLookActive,
+                       !isSubjectSelectionMode,
+                       pendingCandidates.isEmpty,
+                       !isAnalyzing,
+                       countdownRemaining == nil,
+                       let onResetCinemaLook {
+                        cinemaActiveResetRow(onReset: onResetCinemaLook)
+                            .transition(.opacity)
                     }
 
                     if !isSubjectSelectionMode {
@@ -419,34 +456,112 @@ public struct DirectorHUDOverlay: View {
         .shadow(color: .black.opacity(0.55), radius: 8, y: 2)
     }
 
+    // MARK: - V3.0 Cinema Autopilot Whisper & 1-Tap Reset Pill
+
+    private func cinemaWhisperPill(_ whisper: String) -> some View {
+        HStack(spacing: 6) {
+            Image(systemName: "film.stack")
+                .font(.caption2.weight(.bold))
+                .foregroundStyle(Color("AccentColor"))
+            Text(whisper)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.white)
+                .lineLimit(1)
+                .minimumScaleFactor(0.85)
+            if let intent = activeOpticalIntent {
+                Text("· \(intent.displayLabel)")
+                    .font(.caption2.weight(.bold))
+                    .foregroundStyle(Color("AccentColor"))
+                    .lineLimit(1)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .background(.black.opacity(0.76), in: Capsule())
+        .overlay(Capsule().strokeBorder(Color("AccentColor").opacity(0.65), lineWidth: 0.9))
+        .shadow(color: .black.opacity(0.55), radius: 6, y: 2)
+    }
+
+    private func cinemaActiveResetRow(onReset: @escaping () -> Void) -> some View {
+        let shortTag: String = {
+            if let caption = cinemaLookCaption?.trimmingCharacters(in: .whitespacesAndNewlines), !caption.isEmpty {
+                return String(caption.prefix(8))
+            }
+            return "入戏"
+        }()
+
+        return HStack(spacing: 6) {
+            if let intent = activeOpticalIntent {
+                Text(intent.displayLabel)
+                    .font(.system(size: 10, weight: .bold))
+                    .foregroundStyle(Color("AccentColor"))
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(.black.opacity(0.68), in: Capsule())
+                    .overlay(Capsule().strokeBorder(Color("AccentColor").opacity(0.45), lineWidth: 0.7))
+                    .allowsHitTesting(false)
+            }
+
+            Button(action: onReset) {
+                HStack(spacing: 4) {
+                    Image(systemName: "sparkles")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundStyle(Color("AccentColor"))
+                    Text(shortTag)
+                        .font(.system(size: 10.5, weight: .bold))
+                        .foregroundStyle(.white)
+                        .lineLimit(1)
+                    Image(systemName: "xmark")
+                        .font(.system(size: 9, weight: .bold))
+                        .foregroundStyle(.white.opacity(0.82))
+                        .frame(width: 18, height: 18)
+                        .background(Color.white.opacity(0.16), in: Circle())
+                }
+                .padding(.leading, 9)
+                .padding(.trailing, 5)
+                .padding(.vertical, 4)
+                .background(.black.opacity(0.74), in: Capsule())
+                .overlay(Capsule().strokeBorder(Color("AccentColor").opacity(0.62), lineWidth: 0.85))
+                .frame(minHeight: 40)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("退出电影入戏，恢复原图")
+        }
+    }
+
     // MARK: - Single-Line Cinema Autopilot Dashboard Telemetry Bar
 
     private var cinemaAutopilotDashboard: some View {
+        let isGlowing = isCinemaLookActive || isHardwareLockedByAI || !recentlyAIAdjustedFields.isEmpty
         let barContent = HStack(spacing: 4) {
             HStack(spacing: 3) {
                 Circle()
-                    .fill(isHardwareLockedByAI || !recentlyAIAdjustedFields.isEmpty ? Color("AccentColor") : emerald)
+                    .fill(isGlowing ? Color("AccentColor") : emerald)
                     .frame(width: 5, height: 5)
                 Text("AI")
                     .font(.system(size: 9.5, weight: .bold, design: .monospaced))
-                    .foregroundStyle(.white.opacity(0.92))
+                    .foregroundStyle(isCinemaLookActive ? Color("AccentColor") : .white.opacity(0.92))
                     .lineLimit(1)
             }
             .padding(.horizontal, 5.5)
             .padding(.vertical, 2)
-            .background(Color.white.opacity(0.12), in: Capsule())
+            .background(
+                isCinemaLookActive ? Color("AccentColor").opacity(0.18) : Color.white.opacity(0.12),
+                in: Capsule()
+            )
 
             telemetrySegment("\(telemetry.equivalentFocalLengthMM)mm", highlighted: recentlyAIAdjustedFields.contains(.zoom))
             dot
-            telemetrySegment(formattedAperture, highlighted: recentlyAIAdjustedFields.contains(.aperture))
+            telemetrySegment(formattedAperture, highlighted: recentlyAIAdjustedFields.contains(.aperture) || (isCinemaLookActive && activeOpticalIntent != nil))
             dot
             telemetrySegment(telemetry.formattedShutterSpeed, highlighted: recentlyAIAdjustedFields.contains(.shutter))
             dot
             telemetrySegment("ISO \(Int(telemetry.iso.rounded()))", highlighted: recentlyAIAdjustedFields.contains(.iso))
             dot
-            telemetrySegment("\(Int((telemetry.kelvin / 50.0).rounded() * 50))K", highlighted: recentlyAIAdjustedFields.contains(.kelvin))
+            telemetrySegment("\(Int((telemetry.kelvin / 50.0).rounded() * 50))K", highlighted: recentlyAIAdjustedFields.contains(.kelvin) || isCinemaLookActive)
             dot
-            telemetrySegment(formattedEV, highlighted: recentlyAIAdjustedFields.contains(.evBias))
+            telemetrySegment(formattedEV, highlighted: recentlyAIAdjustedFields.contains(.evBias) || isCinemaLookActive)
         }
         .font(.system(size: 10, weight: .medium, design: .monospaced))
         .monospacedDigit()
@@ -457,11 +572,13 @@ public struct DirectorHUDOverlay: View {
         .background(.black.opacity(0.68), in: Capsule())
         .overlay(
             Capsule().strokeBorder(
-                recentlyAIAdjustedFields.isEmpty ? Color.white.opacity(0.16) : Color("AccentColor").opacity(0.60),
-                lineWidth: 0.75
+                isGlowing ? Color("AccentColor").opacity(0.68) : Color.white.opacity(0.16),
+                lineWidth: isCinemaLookActive ? 0.95 : 0.75
             )
         )
-        .animation(.easeInOut(duration: 0.22), value: recentlyAIAdjustedFields)
+        .shadow(color: isCinemaLookActive ? Color("AccentColor").opacity(0.26) : .clear, radius: 7)
+        .animation(.easeInOut(duration: 0.25), value: recentlyAIAdjustedFields)
+        .animation(.easeInOut(duration: 0.35), value: isCinemaLookActive)
 
         return Group {
             if isProMode, let onTapTelemetryBar {

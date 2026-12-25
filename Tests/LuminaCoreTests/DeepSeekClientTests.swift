@@ -363,7 +363,7 @@ final class DeepSeekClientTests: XCTestCase {
         let bodyData = try XCTUnwrap(capturedBody.get())
         let jsonObj = try XCTUnwrap(JSONSerialization.jsonObject(with: bodyData) as? [String: Any])
         XCTAssertEqual(jsonObj["model"] as? String, "deepseek-flash")
-        XCTAssertEqual(jsonObj["max_tokens"] as? Int, 450)
+        XCTAssertEqual(jsonObj["max_tokens"] as? Int, 650)
         XCTAssertEqual(try XCTUnwrap(jsonObj["temperature"] as? Double), 0.1, accuracy: 0.0001)
 
         let thinking = try XCTUnwrap(jsonObj["thinking"] as? [String: Any])
@@ -2732,5 +2732,536 @@ final class DeepSeekClientTests: XCTestCase {
         XCTAssertEqual(v2.subjectStatus, .clear)
         XCTAssertEqual(v2.detectedSubjectName, "红色巴士")
         XCTAssertTrue(GuidanceStateMachine.shouldAcceptVerificationPass(decision: v2))
+    }
+
+    // MARK: - 14. V3.0 Protocol A (CinemaLook + HiddenFrame + OpticalIntent), Protocol B-ContactSheet, Protocol D (Film DNA)
+
+    func testV30ProtocolACinemaLookHiddenFrameAndOpticalIntent() async throws {
+        let img = try makeSyntheticPNGData(width: 480, height: 360)
+
+        // 1) Valid cinemaLook + hiddenFrame zoom snapping (3.8 -> 4.0 on iPhone 18 Pro, 4.0 -> 2.0 on iPhone 16) + opticalIntent
+        let richJSON = """
+        {
+          "defects": [],
+          "subjectStatus": "clear",
+          "detectedSubjectName": "霓虹招牌",
+          "detectedSubjectBox": { "x": 0.30, "y": 0.25, "w": 0.40, "h": 0.45 },
+          "subjectCandidates": [],
+          "compositionScore": 91,
+          "reasonShort": "夜色氛围正好",
+          "sceneType": "night_neon",
+          "tip": "完美",
+          "guidance": {
+            "direction": "holdStill",
+            "amount": "none",
+            "shortLabel": "完美",
+            "isAligned": true
+          },
+          "cinemaLook": {
+            "lutID": "cinestill_800t",
+            "lutIntensity": 0.92,
+            "halation": 0.34,
+            "grain": 0.16,
+            "exposureDelta": -0.35,
+            "contrast": 1.08,
+            "highlightsDelta": -0.30,
+            "shadowsDelta": 0.12,
+            "temperatureDelta": -240,
+            "tintDelta": 6,
+            "vibrance": 0.10,
+            "vignette": 0.20,
+            "moodCaption": "雨夜青橙 · 压光留霓虹"
+          },
+          "hiddenFrame": {
+            "box": { "x": 0.32, "y": 0.24, "w": 0.36, "h": 0.42 },
+            "recommendedZoom": 3.8,
+            "recommendedAspect": "2.39:1",
+            "tag": "4× 电影感",
+            "reasonShort": "切掉路人更有电影味"
+          },
+          "hardware": {
+            "mode": "aperturePriority",
+            "evBias": -0.4,
+            "opticalIntent": "starburst"
+          },
+          "suggestedPresetName": "港风青橙"
+        }
+        """
+        let (richClient, _) = makeMockClient { request, _ in
+            return try Self.makeChatCompletionResponse(content: richJSON, url: request.url!)
+        }
+
+        let proDecision = try await richClient.analyzeViewfinder(
+            imageData: img,
+            telemetry: .neutral,
+            capabilities: .iPhone18ProMain,
+            userIntent: nil
+        )
+        let look = try XCTUnwrap(proDecision.cinemaLook)
+        XCTAssertEqual(look.lutID, "cinestill_800t")
+        XCTAssertEqual(look.halation, 0.34, accuracy: 0.0001)
+        XCTAssertEqual(look.moodCaption, "雨夜青橙 · 压光留霓虹")
+        let lookRecipe = look.toColorRecipe()
+        XCTAssertEqual(lookRecipe.film.lutID, "cinestill_800t")
+        XCTAssertEqual(lookRecipe.film.halationAmount, 0.34, accuracy: 0.0001)
+        XCTAssertEqual(proDecision.hardware.opticalIntent, .starburst)
+
+        let proHidden = try XCTUnwrap(proDecision.hiddenFrame)
+        XCTAssertEqual(proHidden.recommendedZoom, 4.0, accuracy: 0.0001, "3.8x must snap to 4.0x on iPhone 18 Pro")
+        XCTAssertEqual(proHidden.recommendedAspect, .ratio239x100)
+        XCTAssertEqual(proHidden.tag, "4× 电影感")
+        XCTAssertEqual(proHidden.reasonShort, "切掉路人更有电影味")
+
+        // Same response on iPhone 16 ([0.5, 1.0, 2.0]) snaps 3.8x down to 2.0x
+        let baseDecision = try await richClient.analyzeViewfinder(
+            imageData: img,
+            telemetry: .neutral,
+            capabilities: .iPhone16Main,
+            userIntent: nil
+        )
+        let baseHidden = try XCTUnwrap(baseDecision.hiddenFrame)
+        XCTAssertEqual(baseHidden.recommendedZoom, 2.0, accuracy: 0.0001, "3.8x must clamp/snap to 2.0x on iPhone 16")
+
+        // On Verify-on-Align pass, hiddenFrame MUST always be nil!
+        let verifyDecision = try await richClient.analyzeViewfinder(
+            imageData: img,
+            telemetry: .neutral,
+            capabilities: .iPhone18ProMain,
+            userIntent: nil,
+            sessionContext: nil,
+            isVerificationPass: true,
+            selectedSubject: nil
+        )
+        XCTAssertNil(verifyDecision.hiddenFrame, "hiddenFrame must NEVER be emitted on Verify-on-Align pass")
+        _ = try XCTUnwrap(verifyDecision.cinemaLook)
+
+        // 2) Extreme cinemaLook clamping, hallucinated LUT stripping, jargon sanitization, degenerate/no-op hiddenFrame rejection
+        let noisyJSON = """
+        {
+          "defects": [],
+          "subjectStatus": "clear",
+          "detectedSubjectName": "白咖啡杯",
+          "compositionScore": 90,
+          "reasonShort": "正好拍",
+          "sceneType": "cafe",
+          "tip": "完美",
+          "guidance": { "direction": "holdStill", "amount": "none", "shortLabel": "完美", "isAligned": true },
+          "cinemaLook": {
+            "lutID": "hallucinated_vintage_lut",
+            "lutIntensity": 2.5,
+            "halation": 3.0,
+            "grain": 1.8,
+            "exposureDelta": -4.0,
+            "contrast": 3.5,
+            "highlightsDelta": -2.0,
+            "shadowsDelta": 2.0,
+            "temperatureDelta": 5000,
+            "tintDelta": -99,
+            "vibrance": 2.0,
+            "vignette": 1.5,
+            "moodCaption": "高光过曝三分法构图"
+          },
+          "hiddenFrame": {
+            "box": { "x": 0.45, "y": 0.45, "w": 0.08, "h": 0.08 },
+            "recommendedZoom": 2.0,
+            "recommendedAspect": "16:9",
+            "tag": "焦段景深",
+            "reasonShort": "三分法构图"
+          },
+          "hardware": { "mode": "autoWithBias", "opticalIntent": "bokeh" }
+        }
+        """
+        let (noisyClient, _) = makeMockClient { request, _ in
+            return try Self.makeChatCompletionResponse(content: noisyJSON, url: request.url!)
+        }
+        let noisy = try await noisyClient.analyzeViewfinder(
+            imageData: img,
+            telemetry: .neutral,
+            capabilities: .iPhone18ProMain,
+            userIntent: nil
+        )
+        let clampedLook = try XCTUnwrap(noisy.cinemaLook)
+        XCTAssertEqual(clampedLook.lutID, "", "Unknown LUT ID must be cleared")
+        XCTAssertEqual(clampedLook.lutIntensity, 1.0, accuracy: 0.0001)
+        XCTAssertEqual(clampedLook.halation, 0.65, accuracy: 0.0001)
+        XCTAssertEqual(clampedLook.grain, 0.35, accuracy: 0.0001)
+        XCTAssertEqual(clampedLook.exposureDelta, -1.2, accuracy: 0.0001)
+        XCTAssertEqual(clampedLook.contrast, 1.30, accuracy: 0.0001)
+        XCTAssertFalse(PromptBuilder.containsBannedJargon(clampedLook.moodCaption))
+        XCTAssertNil(noisy.hiddenFrame, "Degenerate < 0.14 box must be dropped")
+        XCTAssertEqual(noisy.hardware.opticalIntent, .bokeh)
+
+        // 3) No-op hiddenFrame (zoom 1.0 on [1.0] front cam + .original aspect) must be dropped,
+        //    and ambiguous subjectStatus must ALWAYS drop hiddenFrame even with valid box/zoom!
+        let noopHiddenJSON = """
+        {
+          "defects": [],
+          "subjectStatus": "clear",
+          "detectedSubjectName": "人物",
+          "compositionScore": 89,
+          "sceneType": "selfie",
+          "tip": "完美",
+          "guidance": { "direction": "holdStill", "amount": "none", "shortLabel": "完美", "isAligned": true },
+          "cinemaLook": { "lutID": "dna_custom_film_01", "lutIntensity": 0.85, "moodCaption": "私人暖胶片" },
+          "hiddenFrame": {
+            "box": { "x": 0.20, "y": 0.20, "w": 0.60, "h": 0.60 },
+            "recommendedZoom": 1.0,
+            "recommendedAspect": "original",
+            "tag": "1× 原画",
+            "reasonShort": "维持原样"
+          },
+          "hardware": { "mode": "autoWithBias", "opticalIntent": "edgeToEdgeSharp" }
+        }
+        """
+        let frontCaps = CameraCapabilityProfile(
+            deviceClass: "FrontCamera",
+            availableZoomFactors: [1.0],
+            minISO: 50,
+            maxISO: 3200,
+            minShutterSeconds: 1.0 / 4000.0,
+            maxShutterSeconds: 1.0 / 15.0,
+            supportsVariableAperture: false,
+            supportedApertureStops: [],
+            fixedAperture: 1.9,
+            supportsProRAW: false
+        )
+        let (noopClient, _) = makeMockClient { request, _ in
+            return try Self.makeChatCompletionResponse(content: noopHiddenJSON, url: request.url!)
+        }
+        let frontDecision = try await noopClient.analyzeViewfinder(
+            imageData: img,
+            telemetry: .neutral,
+            capabilities: frontCaps,
+            userIntent: nil
+        )
+        XCTAssertEqual(frontDecision.cinemaLook?.lutID, "dna_custom_film_01", "Custom dna_ LUT prefix must be preserved")
+        XCTAssertNil(frontDecision.hiddenFrame, "No-op hiddenFrame changing neither zoom nor aspect must be dropped")
+        XCTAssertEqual(frontDecision.hardware.opticalIntent, .edgeToEdgeSharp)
+
+        let ambiguousWithHiddenJSON = """
+        {
+          "defects": ["画面主角不明确"],
+          "subjectStatus": "ambiguous",
+          "subjectCandidates": [
+            { "id": "a", "name": "红色巴士", "box": { "x": 0.2, "y": 0.2, "w": 0.3, "h": 0.3 }, "hint": "切2倍突出" }
+          ],
+          "compositionScore": 55,
+          "sceneType": "street",
+          "tip": "",
+          "guidance": null,
+          "hiddenFrame": {
+            "box": { "x": 0.20, "y": 0.20, "w": 0.50, "h": 0.50 },
+            "recommendedZoom": 2.0,
+            "recommendedAspect": "16:9",
+            "tag": "2× 电影感",
+            "reasonShort": "更紧凑"
+          },
+          "hardware": { "mode": "autoWithBias" }
+        }
+        """
+        let (ambigClient, _) = makeMockClient { request, _ in
+            return try Self.makeChatCompletionResponse(content: ambiguousWithHiddenJSON, url: request.url!)
+        }
+        let ambigDecision = try await ambigClient.analyzeViewfinder(
+            imageData: img,
+            telemetry: .neutral,
+            capabilities: .iPhone18ProMain,
+            userIntent: nil
+        )
+        XCTAssertEqual(ambigDecision.subjectStatus, .ambiguous)
+        XCTAssertNil(ambigDecision.hiddenFrame, "hiddenFrame must ALWAYS be nil on ambiguous scenes")
+
+        // 4) Validate V3.0 EXAMPLE OUTPUT JSON across all 3 upgraded/new prompts has zero banned jargon
+        let directorMarker = try XCTUnwrap(PromptBuilder.directorSystemPrompt.range(of: "EXAMPLE OUTPUT:"))
+        let directorEx = try JSONSanitizer.decode(
+            DirectorDecision.self,
+            from: String(PromptBuilder.directorSystemPrompt[directorMarker.upperBound...])
+        )
+        let exLook = try XCTUnwrap(directorEx.cinemaLook)
+        XCTAssertFalse(PromptBuilder.containsBannedJargon(exLook.moodCaption))
+        let exHidden = try XCTUnwrap(directorEx.hiddenFrame)
+        XCTAssertFalse(PromptBuilder.containsBannedJargon(exHidden.tag))
+        XCTAssertFalse(PromptBuilder.containsBannedJargon(exHidden.reasonShort))
+        XCTAssertEqual(directorEx.hardware.opticalIntent, .freezeMotion)
+
+        let contactMarker = try XCTUnwrap(PromptBuilder.contactSheetSystemPrompt.range(of: "EXAMPLE OUTPUT:"))
+        let contactEx = try JSONSanitizer.decode(
+            MasterContactSheetResult.self,
+            from: String(PromptBuilder.contactSheetSystemPrompt[contactMarker.upperBound...])
+        )
+        XCTAssertEqual(contactEx.variants.count, 3)
+        XCTAssertFalse(PromptBuilder.containsBannedJargon(contactEx.curatorNote))
+        for variant in contactEx.variants {
+            XCTAssertFalse(PromptBuilder.containsBannedJargon(variant.title))
+            XCTAssertFalse(PromptBuilder.containsBannedJargon(variant.subtitle))
+            XCTAssertFalse(PromptBuilder.containsBannedJargon(variant.recipe.styleName))
+            XCTAssertFalse(PromptBuilder.containsBannedJargon(variant.recipe.explanation))
+        }
+
+        let dnaMarker = try XCTUnwrap(PromptBuilder.filmDNASystemPrompt.range(of: "EXAMPLE OUTPUT:"))
+        let dnaEx = try JSONSanitizer.decode(
+            FilmDNARecipe.self,
+            from: String(PromptBuilder.filmDNASystemPrompt[dnaMarker.upperBound...])
+        )
+        XCTAssertEqual(dnaEx.swatches.count, 3)
+        XCTAssertFalse(PromptBuilder.containsBannedJargon(dnaEx.name))
+        XCTAssertFalse(PromptBuilder.containsBannedJargon(dnaEx.usageNote))
+        XCTAssertEqual(dnaEx.preferredOpticalIntent, .starburst)
+    }
+
+    func testV30ProtocolBContactSheetWirePayloadAndFallbackGuarantee() async throws {
+        let capturedBody = LockedBox<Data?>(nil)
+        let contactSheetJSON = """
+        {
+          "curatorNote": "同一瞬间洗出三种胶片味道",
+          "variants": [
+            {
+              "id": "v1_narrative",
+              "title": "境一 · 午后胶片",
+              "subtitle": "温暖通透，留住轻松呼吸感",
+              "aspectBadge": "3:2",
+              "recipe": {
+                "styleName": "午后胶片",
+                "explanation": "暖润柔和自然",
+                "global": { "exposure": 0.1, "contrast": 1.04, "highlights": -0.15, "shadows": 0.15 },
+                "film": { "grainAmount": 0.12, "halationAmount": 0.10, "lutID": "kodak_portra_400", "lutIntensity": 0.9 },
+                "local": { "subjectExposure": 0.25, "backgroundExposure": -0.15, "skyExposure": -0.20 },
+                "geometry": { "straightenDegrees": -1.5, "aspectRatio": "3:2", "cropScale": 0.94 }
+              }
+            },
+            {
+              "id": "v2_cinema",
+              "title": "境二 · 银幕宽画",
+              "subtitle": "宽银幕青橙光影",
+              "aspectBadge": "2.39:1",
+              "recipe": {
+                "styleName": "银幕宽画",
+                "explanation": "压暗四周更有故事感",
+                "global": { "exposure": -0.15, "contrast": 1.08, "temperatureDelta": -180 },
+                "film": { "grainAmount": 0.16, "halationAmount": 0.26, "lutID": "cinestill_800t", "lutIntensity": 0.92 },
+                "geometry": { "straightenDegrees": 0.0, "aspectRatio": "2.39:1", "cropScale": 0.86 }
+              }
+            },
+            {
+              "id": "v3_gallery",
+              "title": "三分法构图高光",
+              "subtitle": "调低ISO曝光和色温",
+              "aspectBadge": "构图",
+              "recipe": {
+                "styleName": "黑白胶片",
+                "explanation": "明暗纯粹",
+                "global": { "exposure": 9.9, "contrast": 1.12 },
+                "film": { "grainAmount": 0.20, "lutID": "fake_hallucinated_lut", "lutIntensity": 1.5 },
+                "geometry": { "straightenDegrees": 0.0, "aspectRatio": "4:5", "cropScale": 0.88 }
+              }
+            }
+          ]
+        }
+        """
+
+        let (client, _) = makeMockClient { request, body in
+            capturedBody.set(body)
+            return try Self.makeChatCompletionResponse(
+                content: contactSheetJSON,
+                reasoningContent: "Composing 3 radically distinct darkroom interpretations.",
+                url: request.url!
+            )
+        }
+
+        // Exercise through existential `any DeepSeekClientProtocol` as well to verify non-recursive witness dispatch!
+        let protoClient: any DeepSeekClientProtocol = client
+        let inputImage = try makeSyntheticPNGData(width: 2400, height: 1600)
+        let baseRecipe = ColorRecipe(
+            styleName: "基础调色",
+            geometry: GeometryAdjustments(straightenDegrees: -1.8)
+        )
+        let result = try await protoClient.generateMasterContactSheet(
+            imageData: inputImage,
+            telemetry: .neutral,
+            masks: ["subject", "sky", "background"],
+            baseRecipe: baseRecipe
+        )
+
+        // Verify exact wire payload (`thinking: enabled + low`, temperature omitted, 1024px, detail: auto)
+        let bodyData = try XCTUnwrap(capturedBody.get())
+        let jsonObj = try XCTUnwrap(JSONSerialization.jsonObject(with: bodyData) as? [String: Any])
+        XCTAssertEqual(jsonObj["model"] as? String, "deepseek-flash")
+        XCTAssertNil(jsonObj["temperature"], "temperature MUST be omitted when thinking is enabled")
+        XCTAssertEqual(jsonObj["max_tokens"] as? Int, 2800)
+        let thinking = try XCTUnwrap(jsonObj["thinking"] as? [String: Any])
+        XCTAssertEqual(thinking["type"] as? String, "enabled")
+        XCTAssertEqual(thinking["reasoning_effort"] as? String, "low")
+        let responseFormat = try XCTUnwrap(jsonObj["response_format"] as? [String: Any])
+        XCTAssertEqual(responseFormat["type"] as? String, "json_object")
+
+        let decodedReq = try JSONDecoder().decode(DeepSeekChatRequest.self, from: bodyData)
+        guard case .parts(let parts) = decodedReq.messages[1].content,
+              case .text(let userText) = parts[0],
+              case .imageURL(let imageURL) = parts[1] else {
+            return XCTFail("Expected multimodal parts for Contact Sheet")
+        }
+        XCTAssertEqual(imageURL.detail, .auto)
+        let dims = try XCTUnwrap(imageDimensions(fromJPEGDataURI: imageURL.url))
+        XCTAssertEqual(max(dims.0, dims.1), 1024)
+        XCTAssertTrue(userText.contains("subject"))
+        XCTAssertTrue(userText.contains("sky"))
+        XCTAssertTrue(userText.contains("Current base ColorRecipe"))
+        XCTAssertTrue(userText.contains("基础调色"))
+
+        // Verify parsed + clamped + sanitized 3 variants
+        XCTAssertEqual(result.variants.count, 3)
+        XCTAssertEqual(result.variants[0].recipe.film.lutID, "kodak_portra_400")
+        XCTAssertEqual(result.variants[1].recipe.geometry.aspectRatio, .ratio239x100)
+        XCTAssertEqual(result.variants[2].recipe.global.exposure, 3.0, accuracy: 0.0001)
+        XCTAssertNil(result.variants[2].recipe.film.lutID, "Hallucinated LUT ID must be stripped")
+        XCTAssertEqual(result.variants[2].aspectBadge, "4:5", "Jargon aspectBadge must fall back to aspectRatio rawValue")
+        XCTAssertFalse(PromptBuilder.containsBannedJargon(result.variants[2].title))
+        XCTAssertFalse(PromptBuilder.containsBannedJargon(result.variants[2].subtitle))
+
+        // Verify fallback synthesis guarantees exactly 3 distinct variants when model returns only 1!
+        let partialJSON = """
+        {
+          "curatorNote": "曝光和三分法构图不错",
+          "variants": [
+            {
+              "id": "v1_narrative",
+              "title": "境一 · 街头纪实",
+              "subtitle": "克制真实",
+              "aspectBadge": "3:2",
+              "recipe": {
+                "styleName": "街头纪实",
+                "film": { "lutID": "fuji_classic_chrome", "lutIntensity": 0.9 },
+                "geometry": { "aspectRatio": "3:2", "cropScale": 0.95 }
+              }
+            }
+          ]
+        }
+        """
+        let (partialClient, _) = makeMockClient { request, _ in
+            return try Self.makeChatCompletionResponse(content: partialJSON, url: request.url!)
+        }
+        let filled = try await partialClient.generateMasterContactSheet(
+            imageData: inputImage,
+            telemetry: .neutral,
+            masks: [],
+            baseRecipe: baseRecipe
+        )
+        XCTAssertEqual(filled.variants.count, 3, "Must guarantee 3 master variants even if model returns 1")
+        XCTAssertEqual(Set(filled.variants.map(\.id)).count, 3, "All 3 variant IDs must be unique")
+        XCTAssertEqual(Set(filled.variants.compactMap(\.recipe.film.lutID)).count, 3, "All 3 variants should carry distinct film LUTs")
+        XCTAssertEqual(filled.variants[1].recipe.geometry.straightenDegrees, -1.8, accuracy: 0.0001)
+        XCTAssertFalse(PromptBuilder.containsBannedJargon(filled.curatorNote))
+    }
+
+    func testV30ProtocolDFilmDNAWirePayloadNormalizationAndConversion() async throws {
+        let capturedBody = LockedBox<Data?>(nil)
+        let rawDNAJSON = """
+        {
+          "id": "hongkong_midnight",
+          "lutID": "bad_prefix_800t",
+          "name": "三分法高光ISO胶片卷超级无敌长名字",
+          "usageNote": "调高快门和色温适合雨夜",
+          "swatches": [
+            { "r": 0.08, "g": 0.24, "b": 0.28 }
+          ],
+          "redBand":    { "hueShiftDegrees": 120, "saturationDelta": 2.0, "luminanceDelta": -1.5 },
+          "orangeBand": { "hueShiftDegrees": -4, "saturationDelta": 0.14, "luminanceDelta": 0.05 },
+          "yellowBand": { "hueShiftDegrees": -12, "saturationDelta": -0.10, "luminanceDelta": 0.02 },
+          "greenBand":  { "hueShiftDegrees": 20, "saturationDelta": -0.20, "luminanceDelta": -0.05 },
+          "cyanBand":   { "hueShiftDegrees": -8, "saturationDelta": 0.24, "luminanceDelta": 0.04 },
+          "blueBand":   { "hueShiftDegrees": -14, "saturationDelta": 0.12, "luminanceDelta": -0.06 },
+          "skinProtection": 1.8,
+          "contrast": 4.5,
+          "pivot": 0.44,
+          "toeLift": 0.50,
+          "shoulderRoll": 0.80,
+          "isMonochrome": false,
+          "monochromeWeights": { "r": 0.4, "g": 0.6, "b": 0.0 },
+          "shadowTintHue": 195,
+          "shadowTintSat": 0.90,
+          "highlightTintHue": 36,
+          "highlightTintSat": 0.18,
+          "halation": 3.0,
+          "grain": 1.2,
+          "vignette": 0.9,
+          "preferredEVBias": -4.0,
+          "preferredOpticalIntent": "starburst"
+        }
+        """
+
+        let (client, _) = makeMockClient { request, body in
+            capturedBody.set(body)
+            return try Self.makeChatCompletionResponse(
+                content: rawDNAJSON,
+                reasoningContent: "Deconstructing cyan shadow split-tone and amber tungsten highlights.",
+                url: request.url!
+            )
+        }
+
+        let inputImage = try makeSyntheticPNGData(width: 2048, height: 1536)
+        let dna = try await client.extractFilmDNA(referenceImageData: inputImage)
+
+        // Verify exact wire payload (`thinking: enabled + low`, temperature omitted, 1024px, detail: auto)
+        let bodyData = try XCTUnwrap(capturedBody.get())
+        let jsonObj = try XCTUnwrap(JSONSerialization.jsonObject(with: bodyData) as? [String: Any])
+        XCTAssertEqual(jsonObj["model"] as? String, "deepseek-flash")
+        XCTAssertNil(jsonObj["temperature"], "temperature MUST be omitted when thinking is enabled")
+        XCTAssertEqual(jsonObj["max_tokens"] as? Int, 1600)
+        let thinking = try XCTUnwrap(jsonObj["thinking"] as? [String: Any])
+        XCTAssertEqual(thinking["type"] as? String, "enabled")
+        XCTAssertEqual(thinking["reasoning_effort"] as? String, "low")
+        let responseFormat = try XCTUnwrap(jsonObj["response_format"] as? [String: Any])
+        XCTAssertEqual(responseFormat["type"] as? String, "json_object")
+
+        let decodedReq = try JSONDecoder().decode(DeepSeekChatRequest.self, from: bodyData)
+        guard case .parts(let parts) = decodedReq.messages[1].content,
+              case .imageURL(let imageURL) = parts[1] else {
+            return XCTFail("Expected multimodal parts for Film DNA extraction")
+        }
+        XCTAssertEqual(imageURL.detail, .auto)
+        let dims = try XCTUnwrap(imageDimensions(fromJPEGDataURI: imageURL.url))
+        XCTAssertEqual(max(dims.0, dims.1), 1024)
+
+        // Verify strict clamping, dna_ prefix, 3-swatch padding, jargon sanitization, and LUT compiler handoff!
+        XCTAssertTrue(dna.lutID.hasPrefix("dna_") && dna.lutID.count > 4)
+        XCTAssertEqual(dna.swatches.count, 3, "Missing swatches must pad to exactly 3")
+        XCTAssertFalse(PromptBuilder.containsBannedJargon(dna.name))
+        XCTAssertLessThanOrEqual(dna.name.count, 12)
+        XCTAssertFalse(PromptBuilder.containsBannedJargon(dna.usageNote))
+        XCTAssertLessThanOrEqual(dna.usageNote.count, 20)
+        XCTAssertEqual(dna.redBand.hueShiftDegrees, 35.0, accuracy: 0.0001)
+        XCTAssertEqual(dna.redBand.saturationDelta, 0.65, accuracy: 0.0001)
+        XCTAssertEqual(dna.redBand.luminanceDelta, -0.35, accuracy: 0.0001)
+        XCTAssertEqual(dna.skinProtection, 1.0, accuracy: 0.0001)
+        XCTAssertEqual(dna.contrast, 1.45, accuracy: 0.0001)
+        XCTAssertEqual(dna.toeLift, 0.10, accuracy: 0.0001)
+        XCTAssertEqual(dna.shoulderRoll, 0.35, accuracy: 0.0001)
+        XCTAssertEqual(dna.shadowTintSat, 0.45, accuracy: 0.0001)
+        XCTAssertEqual(dna.halation, 0.60, accuracy: 0.0001)
+        XCTAssertEqual(dna.grain, 0.35, accuracy: 0.0001)
+        XCTAssertEqual(dna.vignette, 0.40, accuracy: 0.0001)
+        XCTAssertEqual(dna.preferredEVBias, -1.2, accuracy: 0.0001)
+        XCTAssertEqual(dna.preferredOpticalIntent, .starburst)
+        XCTAssertEqual(dna.monochromeWeights.r + dna.monochromeWeights.g + dna.monochromeWeights.b, 1.0, accuracy: 0.0001)
+
+        let recipe = dna.toColorRecipe()
+        XCTAssertEqual(recipe.film.lutID, dna.lutID)
+        let registeredID = FilmLUTEngine.compileAndRegisterFilmDNA(dna)
+        XCTAssertEqual(registeredID, dna.lutID)
+        XCTAssertTrue(FilmLUTEngine.isLUTRegistered(id: dna.lutID))
+
+        // Red-Team P1 regression: two extractions returning identical AI `id` & `dna_*` `lutID`
+        // MUST mint distinct UUIDs so they never overwrite each other in `FilmLUTEngine`'s global cache.
+        let collidingJSON = rawDNAJSON.replacingOccurrences(of: "bad_prefix_800t", with: "dna_neon_800t")
+        let (collidingClient, _) = makeMockClient { request, _ in
+            return try Self.makeChatCompletionResponse(content: collidingJSON, url: request.url!)
+        }
+        let stockA = try await collidingClient.extractFilmDNA(referenceImageData: inputImage)
+        let stockB = try await collidingClient.extractFilmDNA(referenceImageData: inputImage)
+        XCTAssertNotEqual(stockA.id, stockB.id)
+        XCTAssertNotEqual(stockA.lutID, stockB.lutID)
+        XCTAssertNotEqual(stockA.lutID, "dna_neon_800t")
+        XCTAssertNotEqual(stockB.lutID, "dna_neon_800t")
+        XCTAssertTrue(stockA.lutID.hasPrefix("dna_") && stockB.lutID.hasPrefix("dna_"))
     }
 }

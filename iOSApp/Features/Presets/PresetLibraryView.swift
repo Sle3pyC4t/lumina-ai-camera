@@ -17,6 +17,7 @@ public struct PresetLibraryView: View {
     public let onDuplicatePreset: (UserPresetDTO) -> Void
     public let onDeletePreset: (UserPresetDTO) -> Void
     public let onRenamePreset: ((UserPresetDTO, String) -> Void)?
+    public let onOpenFilmDNAExtractor: (() -> Void)?
 
     @Environment(\.dismiss) private var dismiss
     @State private var filterPinnedOnly: Bool = false
@@ -38,7 +39,8 @@ public struct PresetLibraryView: View {
         onTogglePin: @escaping (UserPresetDTO) -> Void,
         onDuplicatePreset: @escaping (UserPresetDTO) -> Void,
         onDeletePreset: @escaping (UserPresetDTO) -> Void,
-        onRenamePreset: ((UserPresetDTO, String) -> Void)? = nil
+        onRenamePreset: ((UserPresetDTO, String) -> Void)? = nil,
+        onOpenFilmDNAExtractor: (() -> Void)? = nil
     ) {
         self.presets = presets
         self.activePresetID = activePresetID
@@ -48,6 +50,7 @@ public struct PresetLibraryView: View {
         self.onDuplicatePreset = onDuplicatePreset
         self.onDeletePreset = onDeletePreset
         self.onRenamePreset = onRenamePreset
+        self.onOpenFilmDNAExtractor = onOpenFilmDNAExtractor
     }
 
     private var displayedPresets: [UserPresetDTO] {
@@ -73,9 +76,15 @@ public struct PresetLibraryView: View {
                     )
                 } else {
                     ScrollView {
-                        LazyVGrid(columns: columns, spacing: 14) {
-                            ForEach(displayedPresets) { preset in
-                                presetCard(preset)
+                        VStack(spacing: 14) {
+                            if let onOpenFilmDNAExtractor {
+                                filmDNAHeroBanner(action: onOpenFilmDNAExtractor)
+                            }
+
+                            LazyVGrid(columns: columns, spacing: 14) {
+                                ForEach(displayedPresets) { preset in
+                                    presetCard(preset)
+                                }
                             }
                         }
                         .padding(.horizontal, 16)
@@ -152,6 +161,60 @@ public struct PresetLibraryView: View {
         .preferredColorScheme(.dark)
     }
 
+    // MARK: - V3.0 Look DNA Hero Banner (`偷光偷色`)
+
+    private func filmDNAHeroBanner(action: @escaping () -> Void) -> some View {
+        Button {
+            action()
+            dismiss()
+        } label: {
+            HStack(spacing: 12) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(
+                            LinearGradient(
+                                colors: [
+                                    Color(red: 0.14, green: 0.42, blue: 0.48),
+                                    Color("AccentColor")
+                                ],
+                                startPoint: .bottomLeading,
+                                endPoint: .topTrailing
+                            )
+                        )
+                        .frame(width: 44, height: 44)
+                    Image(systemName: "eyedropper.halffull")
+                        .font(.system(size: 18, weight: .bold))
+                        .foregroundStyle(.black)
+                }
+
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("偷光偷色 · 提取电影 DNA")
+                        .font(.subheadline.weight(.bold))
+                        .foregroundStyle(.white)
+                    Text("选一张喜欢的电影剧照，1 秒炼成专属 60fps 实时胶片卷")
+                        .font(.caption2)
+                        .foregroundStyle(.white.opacity(0.72))
+                        .lineLimit(1)
+                }
+
+                Spacer(minLength: 4)
+
+                Image(systemName: "chevron.right")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(Color("AccentColor"))
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .strokeBorder(Color("AccentColor").opacity(0.55), lineWidth: 1.0)
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+        }
+        .buttonStyle(.plain)
+    }
+
     // MARK: - Visual Filter Card
 
     private func presetCard(_ preset: UserPresetDTO) -> some View {
@@ -183,16 +246,25 @@ public struct PresetLibraryView: View {
                 .buttonStyle(.plain)
                 .accessibilityLabel(preset.isPinnedToViewfinder ? "取消固定到拍照滤镜条" : "固定到拍照滤镜条")
 
-                if isActive {
+                if isActive || preset.filmDNA != nil {
                     VStack {
                         Spacer()
-                        HStack {
-                            Text("使用中")
-                                .font(.system(size: 10, weight: .bold))
-                                .foregroundStyle(.black)
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 3)
-                                .background(Color("AccentColor"), in: Capsule())
+                        HStack(spacing: 6) {
+                            if isActive {
+                                Text("使用中")
+                                    .font(.system(size: 10, weight: .bold))
+                                    .foregroundStyle(.black)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 3)
+                                    .background(Color("AccentColor"), in: Capsule())
+                            }
+                            if let dna = preset.filmDNA {
+                                FilmDNASwatchDotsView(swatches: dna.swatches, dotSize: 7.5)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 3.5)
+                                    .background(.black.opacity(0.68), in: Capsule())
+                                    .overlay(Capsule().strokeBorder(Color.white.opacity(0.22), lineWidth: 0.6))
+                            }
                             Spacer()
                         }
                         .padding(8)
@@ -325,7 +397,7 @@ private struct PresetThumbnailView: View {
                     .resizable()
                     .scaledToFill()
             } else {
-                PresetColorSignatureSwatch(recipe: preset.recipe)
+                PresetColorSignatureSwatch(recipe: preset.recipe, filmDNA: preset.filmDNA)
             }
         }
         .task(id: "\(preset.id.uuidString)-\(scenePhase == .active)") {
@@ -349,12 +421,38 @@ private struct PresetThumbnailView: View {
     }
 }
 
+/// Compact 3-dot palette signature pill for custom Look DNA film stocks (`偷光偷色`).
+public struct FilmDNASwatchDotsView: View {
+    public let swatches: [FilmDNASwatch]
+    public let dotSize: CGFloat
+
+    public init(swatches: [FilmDNASwatch], dotSize: CGFloat = 6.5) {
+        self.swatches = swatches
+        self.dotSize = dotSize
+    }
+
+    public var body: some View {
+        let items = Array((swatches.isEmpty ? FilmDNARecipe.defaultSwatches : swatches).prefix(3))
+        HStack(spacing: 3) {
+            ForEach(Array(items.enumerated()), id: \.offset) { _, swatch in
+                let c = swatch.clamped()
+                Circle()
+                    .fill(Color(red: c.r, green: c.g, blue: c.b))
+                    .frame(width: dotSize, height: dotSize)
+                    .overlay(Circle().strokeBorder(.white.opacity(0.45), lineWidth: 0.5))
+            }
+        }
+    }
+}
+
 /// Visual gradient color signature used on viewfinder filter discs and fallback thumbnails.
 public struct PresetColorSignatureSwatch: View {
     public let recipe: ColorRecipe
+    public let filmDNA: FilmDNARecipe?
 
-    public init(recipe: ColorRecipe) {
+    public init(recipe: ColorRecipe, filmDNA: FilmDNARecipe? = nil) {
         self.recipe = recipe
+        self.filmDNA = filmDNA
     }
 
     public var body: some View {
@@ -367,6 +465,12 @@ public struct PresetColorSignatureSwatch: View {
     }
 
     private func signatureColors(for recipe: ColorRecipe) -> [Color] {
+        if let dna = filmDNA, !dna.swatches.isEmpty {
+            return dna.swatches.prefix(3).map { s in
+                let c = s.clamped()
+                return Color(red: c.r, green: c.g, blue: c.b)
+            }
+        }
         if let lutID = recipe.film.lutID, recipe.film.lutIntensity > 0.01 {
             switch lutID {
             case "fuji_classic_chrome":

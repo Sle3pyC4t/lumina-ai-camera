@@ -603,4 +603,133 @@ public struct ColorRecipe: Codable, Equatable, Hashable, Sendable {
             geometry: .identity
         )
     }
+
+    /// Smoothly interpolates between `self` (`t = 0`) and `other` (`t = 1`) for silky 0.45s live GPU morphs.
+    ///
+    /// 3D LUT transitions never snap abruptly:
+    /// - Same `lutID`: linearly ramps `lutIntensity`.
+    /// - Neutral (`nil`/`""`) <-> LUT: retains the active `lutID` and ramps `lutIntensity` continuously across the full `0...1` curve.
+    /// - Different non-empty LUTs (`A -> B`): fades `A` to `0` at `t = 0.5`, then develops `B` from `0 -> B.lutIntensity` over `0.5...1.0`.
+    public func interpolated(to other: ColorRecipe, t rawT: Double) -> ColorRecipe {
+        let t = clampFinite(rawT, to: 0.0...1.0, fallback: 0.0)
+        if t <= 0.0 { return self }
+        if t >= 1.0 { return other }
+
+        func lerp(_ a: Double, _ b: Double) -> Double {
+            a + (b - a) * t
+        }
+
+        func lerpHue(from a: Double, satA: Double, to b: Double, satB: Double) -> Double {
+            if satA <= 1e-4 { return b }
+            if satB <= 1e-4 { return a }
+            var delta = (b - a).truncatingRemainder(dividingBy: 360.0)
+            if delta > 180.0 { delta -= 360.0 }
+            if delta < -180.0 { delta += 360.0 }
+            var result = (a + delta * t).truncatingRemainder(dividingBy: 360.0)
+            if result < 0.0 { result += 360.0 }
+            return result
+        }
+
+        let blendedGlobal = GlobalAdjustments(
+            exposure: lerp(global.exposure, other.global.exposure),
+            contrast: lerp(global.contrast, other.global.contrast),
+            highlights: lerp(global.highlights, other.global.highlights),
+            shadows: lerp(global.shadows, other.global.shadows),
+            blacks: lerp(global.blacks, other.global.blacks),
+            whites: lerp(global.whites, other.global.whites),
+            temperatureDelta: lerp(global.temperatureDelta, other.global.temperatureDelta),
+            tintDelta: lerp(global.tintDelta, other.global.tintDelta),
+            vibrance: lerp(global.vibrance, other.global.vibrance),
+            saturation: lerp(global.saturation, other.global.saturation)
+        )
+
+        let blendedSplitTone = SplitToneAdjustments(
+            shadowHue: lerpHue(
+                from: splitTone.shadowHue,
+                satA: splitTone.shadowSaturation,
+                to: other.splitTone.shadowHue,
+                satB: other.splitTone.shadowSaturation
+            ),
+            shadowSaturation: lerp(splitTone.shadowSaturation, other.splitTone.shadowSaturation),
+            highlightHue: lerpHue(
+                from: splitTone.highlightHue,
+                satA: splitTone.highlightSaturation,
+                to: other.splitTone.highlightHue,
+                satB: other.splitTone.highlightSaturation
+            ),
+            highlightSaturation: lerp(splitTone.highlightSaturation, other.splitTone.highlightSaturation),
+            balance: lerp(splitTone.balance, other.splitTone.balance)
+        )
+
+        // Smooth 3D LUT transition without abrupt snapping
+        let rawLhsID = film.lutID?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lhsID = (rawLhsID?.isEmpty == false) ? rawLhsID : nil
+        let rawRhsID = other.film.lutID?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rhsID = (rawRhsID?.isEmpty == false) ? rawRhsID : nil
+
+        let lhsInt = lhsID == nil ? 0.0 : clampFinite(film.lutIntensity, to: 0.0...1.0, fallback: 1.0)
+        let rhsInt = rhsID == nil ? 0.0 : clampFinite(other.film.lutIntensity, to: 0.0...1.0, fallback: 1.0)
+
+        let resolvedLUTID: String?
+        let resolvedLUTIntensity: Double
+        if lhsID == rhsID {
+            resolvedLUTID = lhsID
+            resolvedLUTIntensity = lhsID == nil ? 1.0 : lerp(lhsInt, rhsInt)
+        } else if lhsID == nil, let targetID = rhsID {
+            // Neutral -> LUT: full continuous optical develop over 0...1
+            resolvedLUTID = targetID
+            resolvedLUTIntensity = rhsInt * t
+        } else if let startID = lhsID, rhsID == nil {
+            // LUT -> Neutral: full continuous fade over 0...1
+            resolvedLUTID = startID
+            resolvedLUTIntensity = lhsInt * (1.0 - t)
+        } else {
+            // Distinct LUT A -> LUT B: fade A through 0 at t = 0.5, then develop B
+            if t < 0.5 {
+                resolvedLUTID = lhsID
+                resolvedLUTIntensity = lhsInt * (1.0 - 2.0 * t)
+            } else {
+                resolvedLUTID = rhsID
+                resolvedLUTIntensity = rhsInt * (2.0 * t - 1.0)
+            }
+        }
+
+        let blendedFilm = FilmAdjustments(
+            grainAmount: lerp(film.grainAmount, other.film.grainAmount),
+            grainSize: lerp(film.grainSize, other.film.grainSize),
+            halationAmount: lerp(film.halationAmount, other.film.halationAmount),
+            vignetteIntensity: lerp(film.vignetteIntensity, other.film.vignetteIntensity),
+            lutID: resolvedLUTID,
+            lutIntensity: clampFinite(resolvedLUTIntensity, to: 0.0...1.0, fallback: 0.0)
+        )
+
+        let blendedLocal = LocalAdjustments(
+            subjectExposure: lerp(local.subjectExposure, other.local.subjectExposure),
+            subjectWarmth: lerp(local.subjectWarmth, other.local.subjectWarmth),
+            backgroundExposure: lerp(local.backgroundExposure, other.local.backgroundExposure),
+            backgroundBlurRadius: lerp(local.backgroundBlurRadius, other.local.backgroundBlurRadius),
+            skyExposure: lerp(local.skyExposure, other.local.skyExposure),
+            skySaturation: lerp(local.skySaturation, other.local.skySaturation)
+        )
+
+        let blendedGeometry = GeometryAdjustments(
+            straightenDegrees: lerp(geometry.straightenDegrees, other.geometry.straightenDegrees),
+            aspectRatio: t < 0.5 ? geometry.aspectRatio : other.geometry.aspectRatio,
+            cropCenterOffset: NormalizedPoint(
+                x: lerp(geometry.cropCenterOffset.x, other.geometry.cropCenterOffset.x),
+                y: lerp(geometry.cropCenterOffset.y, other.geometry.cropCenterOffset.y)
+            ),
+            cropScale: lerp(geometry.cropScale, other.geometry.cropScale)
+        )
+
+        return ColorRecipe(
+            styleName: t < 0.5 ? styleName : other.styleName,
+            explanation: t < 0.5 ? explanation : other.explanation,
+            global: blendedGlobal,
+            splitTone: blendedSplitTone,
+            film: blendedFilm,
+            local: blendedLocal,
+            geometry: blendedGeometry
+        )
+    }
 }

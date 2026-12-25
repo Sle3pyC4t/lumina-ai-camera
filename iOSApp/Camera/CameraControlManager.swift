@@ -297,6 +297,9 @@ public final class CameraControlManager: NSObject, @unchecked Sendable {
         picker.setActionQueue(actionQueue) { [weak self] selectedIndex in
             guard capturedStops.indices.contains(selectedIndex) else { return }
             let stop = capturedStops[selectedIndex]
+            Task { @MainActor in
+                LuminaHapticsEngine.shared.playApertureBladeClick()
+            }
             self?.onApertureStopSelected?(stop)
         }
         return picker
@@ -331,6 +334,9 @@ public final class CameraControlManager: NSObject, @unchecked Sendable {
         let capturedPresets = presets
         picker.setActionQueue(actionQueue) { [weak self] selectedIndex in
             guard capturedPresets.indices.contains(selectedIndex) else { return }
+            Task { @MainActor in
+                LuminaHapticsEngine.shared.playZoomGearTick()
+            }
             self?.onPresetSelected?(capturedPresets[selectedIndex])
         }
         return picker

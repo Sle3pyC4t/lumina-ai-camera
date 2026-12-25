@@ -270,8 +270,83 @@ public enum ExposureSolver: Sendable {
             return clamped
         }
 
-        // 4. Target linear exposure factor K_target = K_cur * 2^(evBias - exposureTargetOffset)
-        let rawBias = command.evBias ?? 0.0
+        // 4. OpticalIntent resolution (explicit targetAperture / targetShutterSeconds still win!)
+        var effectiveCommand = command
+        var effectiveMode = command.mode
+        var rawBias = command.evBias ?? 0.0
+        var isFreezeMotionCeiling = false
+
+        if let intent = command.opticalIntent {
+            switch intent {
+            case .starburst:
+                if capabilities.supportsVariableAperture {
+                    if effectiveCommand.targetAperture == nil {
+                        effectiveCommand.targetAperture = capabilities.narrowestAperture
+                        notes.append("OpticalIntent(.starburst): closed physical aperture to f/\(capabilities.narrowestAperture)")
+                    }
+                    // Gentle highlight protection for crisp point-light rays
+                    if rawBias > -0.30 {
+                        rawBias = -0.30
+                        notes.append("OpticalIntent(.starburst): applied -0.30EV highlight protection")
+                    }
+                    if effectiveMode == .autoWithBias {
+                        effectiveMode = .aperturePriority
+                    }
+                } else {
+                    // Fixed-aperture device: gentle highlight-protecting EV bias <= -0.35
+                    if rawBias > -0.35 {
+                        rawBias = -0.35
+                        notes.append("OpticalIntent(.starburst): fixed-aperture lens biased to -0.35EV")
+                    }
+                }
+
+            case .edgeToEdgeSharp:
+                if capabilities.supportsVariableAperture {
+                    if effectiveCommand.targetAperture == nil {
+                        let sceneEV100 = estimatedSceneEV100(telemetry: telemetry)
+                        let preferredStop: Float = sceneEV100 >= 11.0 ? 4.0 : 2.8
+                        let snapped = capabilities.nearestSupportedAperture(to: preferredStop) ?? capabilities.narrowestAperture
+                        effectiveCommand.targetAperture = snapped
+                        notes.append("OpticalIntent(.edgeToEdgeSharp): EV100 \(String(format: "%.1f", sceneEV100)) -> f/\(snapped)")
+                    }
+                    if effectiveMode == .autoWithBias {
+                        effectiveMode = .aperturePriority
+                    }
+                }
+
+            case .bokeh:
+                if capabilities.supportsVariableAperture {
+                    if effectiveCommand.targetAperture == nil {
+                        effectiveCommand.targetAperture = capabilities.widestAperture
+                        notes.append("OpticalIntent(.bokeh): opened physical aperture to f/\(capabilities.widestAperture)")
+                    }
+                    if effectiveMode == .autoWithBias {
+                        effectiveMode = .aperturePriority
+                    }
+                } else {
+                    // Fixed-aperture device: route to virtual depth bokeh (`virtualBlurRadius > 0`)
+                    if effectiveCommand.targetAperture == nil {
+                        effectiveCommand.targetAperture = 1.4
+                        notes.append("OpticalIntent(.bokeh): routed fixed-aperture lens to f/1.4 virtual bokeh")
+                    }
+                }
+
+            case .freezeMotion:
+                if effectiveMode != .manual {
+                    let freezeCeiling = 1.0 / 500.0
+                    let requestedShutter = effectiveCommand.targetShutterSeconds ?? freezeCeiling
+                    effectiveCommand.targetShutterSeconds = min(requestedShutter, freezeCeiling)
+                    if effectiveCommand.targetAperture == nil && capabilities.supportsVariableAperture {
+                        effectiveCommand.targetAperture = capabilities.widestAperture
+                    }
+                    effectiveMode = .shutterPriority
+                    isFreezeMotionCeiling = true
+                    notes.append("OpticalIntent(.freezeMotion): enforced <= 1/500s shutter ceiling")
+                }
+            }
+        }
+
+        // 5. Target linear exposure factor K_target = K_cur * 2^(evBias - exposureTargetOffset)
         let clampedBias = clampFinite(
             rawBias,
             to: capabilities.minExposureTargetBias...capabilities.maxExposureTargetBias,
@@ -287,11 +362,11 @@ public enum ExposureSolver: Sendable {
             evBias: clampedBias
         )
 
-        // 5. Mode-specific closed-loop exposure & aperture solving
-        switch command.mode {
+        // 6. Mode-specific closed-loop exposure & aperture solving
+        switch effectiveMode {
         case .autoWithBias:
             let routing = resolveApertureRouting(
-                requestedAperture: command.targetAperture,
+                requestedAperture: effectiveCommand.targetAperture,
                 capabilities: capabilities,
                 allowPhysicalSelection: false,
                 notes: &notes
@@ -311,7 +386,7 @@ public enum ExposureSolver: Sendable {
 
         case .aperturePriority:
             return solveAperturePriority(
-                command: command,
+                command: effectiveCommand,
                 kTarget: kTarget,
                 effectiveFocalLengthMM: effectiveFocalLengthMM,
                 capabilities: capabilities,
@@ -325,7 +400,7 @@ public enum ExposureSolver: Sendable {
 
         case .shutterPriority:
             return solveShutterPriority(
-                command: command,
+                command: effectiveCommand,
                 telemetry: telemetry,
                 kTarget: kTarget,
                 capabilities: capabilities,
@@ -333,13 +408,14 @@ public enum ExposureSolver: Sendable {
                 resolvedWB: resolvedWB,
                 resolvedFocusPoint: resolvedFocusPoint,
                 resolvedFocusLensPosition: resolvedFocusLensPosition,
+                allowFasterShutterToPreventOverexposure: isFreezeMotionCeiling,
                 wasClamped: wasClamped,
                 notes: notes
             )
 
         case .manual:
             return solveManual(
-                command: command,
+                command: effectiveCommand,
                 telemetry: telemetry,
                 kTarget: kTarget,
                 capabilities: capabilities,
@@ -369,6 +445,14 @@ public enum ExposureSolver: Sendable {
         let safeBias = evBias.isFinite ? Double(evBias) : 0.0
         let safeOffset = telemetry.exposureTargetOffset.isFinite ? Double(telemetry.exposureTargetOffset) : 0.0
         return kCur * pow(2.0, safeBias - safeOffset)
+    }
+
+    /// Estimates ambient scene brightness in standard EV100 (`log2(N^2 / t) - log2(ISO / 100)`).
+    public static func estimatedSceneEV100(telemetry: CameraTelemetry) -> Double {
+        let safeT = max(telemetry.shutterSeconds.isFinite ? telemetry.shutterSeconds : (1.0 / 120.0), 1e-6)
+        let safeISO = max(Double(telemetry.iso.isFinite ? telemetry.iso : 100.0), 1.0)
+        let safeN = max(Double(telemetry.aperture.isFinite ? telemetry.aperture : 1.8), 0.5)
+        return log2((safeN * safeN) / safeT) - log2(safeISO / 100.0)
     }
 
     /// Computes the handheld safe slowest shutter speed (in seconds) for a given 35mm-equivalent focal length.
@@ -557,6 +641,7 @@ public enum ExposureSolver: Sendable {
         resolvedWB: ResolvedWhiteBalance?,
         resolvedFocusPoint: NormalizedPoint?,
         resolvedFocusLensPosition: Float?,
+        allowFasterShutterToPreventOverexposure: Bool = false,
         wasClamped initialClamped: Bool,
         notes initialNotes: [String]
     ) -> SolvedHardwarePlan {
@@ -564,7 +649,7 @@ public enum ExposureSolver: Sendable {
         var notes = initialNotes
 
         let rawShutter = command.targetShutterSeconds ?? telemetry.shutterSeconds
-        let finalShutter = clampFinite(
+        var finalShutter = clampFinite(
             rawShutter,
             to: capabilities.minShutterSeconds...capabilities.maxShutterSeconds,
             fallback: clampFinite(telemetry.shutterSeconds, to: capabilities.minShutterSeconds...capabilities.maxShutterSeconds, fallback: 1.0 / 60.0)
@@ -586,17 +671,28 @@ public enum ExposureSolver: Sendable {
 
             let initialISO = Float((kTarget * Double(chosenAperture * chosenAperture)) / finalShutter)
             if initialISO < capabilities.minISO {
-                // Slow shutter causes overexposure at minISO: automatically stop down physical aperture up to f/4.0!
-                let stopsAscending = capabilities.supportedApertureStops.sorted()
-                if let safeStop = stopsAscending.first(where: { stop in
-                    let candidateISO = Float((kTarget * Double(stop * stop)) / finalShutter)
-                    return candidateISO >= capabilities.minISO
-                }) {
-                    chosenAperture = safeStop
-                    notes.append("Auto-closed variable aperture to f/\(chosenAperture) to prevent slow-shutter overexposure")
+                if allowFasterShutterToPreventOverexposure {
+                    // For `.freezeMotion` ceiling: prefer faster shutter (keeping wide aperture!) before stopping down.
+                    let fasterShutter = (kTarget * Double(chosenAperture * chosenAperture)) / Double(capabilities.minISO)
+                    if fasterShutter >= capabilities.minShutterSeconds {
+                        finalShutter = fasterShutter
+                        notes.append("Sped up shutter to \(String(format: "%.5f", finalShutter))s to keep freeze-motion crisp at minISO")
+                    } else {
+                        finalShutter = capabilities.minShutterSeconds
+                    }
                 } else {
-                    chosenAperture = capabilities.narrowestAperture
-                    notes.append("Closed variable aperture to narrowest stop f/\(chosenAperture) for slow shutter")
+                    // Slow shutter causes overexposure at minISO: automatically stop down physical aperture up to f/4.0!
+                    let stopsAscending = capabilities.supportedApertureStops.sorted()
+                    if let safeStop = stopsAscending.first(where: { stop in
+                        let candidateISO = Float((kTarget * Double(stop * stop)) / finalShutter)
+                        return candidateISO >= capabilities.minISO
+                    }) {
+                        chosenAperture = safeStop
+                        notes.append("Auto-closed variable aperture to f/\(chosenAperture) to prevent slow-shutter overexposure")
+                    } else {
+                        chosenAperture = capabilities.narrowestAperture
+                        notes.append("Closed variable aperture to narrowest stop f/\(chosenAperture) for slow shutter")
+                    }
                 }
             } else if initialISO > capabilities.maxISO {
                 // Fast shutter causes underexposure at maxISO: automatically open physical aperture wider!
@@ -621,6 +717,18 @@ public enum ExposureSolver: Sendable {
                 notes: &notes
             )
             chosenAperture = routing.physicalAperture
+
+            if allowFasterShutterToPreventOverexposure {
+                let candidateISO = Float((kTarget * Double(chosenAperture * chosenAperture)) / finalShutter)
+                if candidateISO < capabilities.minISO {
+                    let fasterShutter = (kTarget * Double(chosenAperture * chosenAperture)) / Double(capabilities.minISO)
+                    finalShutter = clampFinite(
+                        fasterShutter,
+                        to: capabilities.minShutterSeconds...finalShutter,
+                        fallback: capabilities.minShutterSeconds
+                    )
+                }
+            }
         }
 
         let rawISO = Float((kTarget * Double(chosenAperture * chosenAperture)) / finalShutter)

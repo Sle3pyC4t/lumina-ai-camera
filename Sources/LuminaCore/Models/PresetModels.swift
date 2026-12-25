@@ -49,6 +49,8 @@ public struct UserPresetDTO: Codable, Identifiable, Equatable, Hashable, Sendabl
     public var isPinnedToViewfinder: Bool
     public let createdAt: Date
     public var updatedAt: Date
+    /// Optional Look DNA recipe backing custom synthesized 33³ Display P3 3D LUT film rolls (`偷光偷色`).
+    public var filmDNA: FilmDNARecipe?
 
     public init(
         id: UUID = UUID(),
@@ -57,7 +59,8 @@ public struct UserPresetDTO: Codable, Identifiable, Equatable, Hashable, Sendabl
         thumbnailData: Data? = nil,
         isPinnedToViewfinder: Bool = false,
         createdAt: Date = Date(),
-        updatedAt: Date = Date()
+        updatedAt: Date = Date(),
+        filmDNA: FilmDNARecipe? = nil
     ) {
         self.id = id
         self.name = name
@@ -66,6 +69,7 @@ public struct UserPresetDTO: Codable, Identifiable, Equatable, Hashable, Sendabl
         self.isPinnedToViewfinder = isPinnedToViewfinder
         self.createdAt = createdAt
         self.updatedAt = updatedAt
+        self.filmDNA = filmDNA
     }
 
     /// Deterministic UUID for the built-in pinned "原图" (Original) passthrough preset.

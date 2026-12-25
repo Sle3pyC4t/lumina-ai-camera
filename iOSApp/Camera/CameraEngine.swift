@@ -103,6 +103,19 @@ public enum CaptureAspectRatio: String, CaseIterable, Identifiable, Equatable, S
             return (orientation == .portrait) ? .ratio9x16 : .ratio16x9
         }
     }
+
+    /// Maps a `LuminaCore.AspectRatioPreset` (e.g. from `HiddenFrameSuggestion`) to the closest live
+    /// viewfinder capture aspect ratio.
+    public static func from(preset: AspectRatioPreset) -> CaptureAspectRatio {
+        switch preset {
+        case .ratio16x9, .ratio9x16, .ratio239x100:
+            return .ratio16x9
+        case .ratio1x1:
+            return .ratio1x1
+        case .original, .ratio4x3, .ratio3x4, .ratio3x2, .ratio4x5:
+            return .ratio4x3
+        }
+    }
 }
 
 /// Individual Autopilot telemetry fields that pulse briefly in warm Leica amber when AI updates them.
@@ -1070,6 +1083,35 @@ public final class CameraEngine: NSObject, ObservableObject {
         }
     }
 
+    /// Smoothly morphs the 60fps Metal preview into `recipe` over `duration` seconds (`0.45s` optical develop)
+    /// entirely off `@MainActor`, while updating `activeRecipe` and capture `cachedRecipe` for WYSIWYG output.
+    public func animateLivePreviewRecipe(
+        to recipe: ColorRecipe,
+        presetID: UUID? = nil,
+        intensity: Double = 1.0,
+        duration: TimeInterval = 0.45
+    ) {
+        let sanitized = recipe.clamped()
+        let clampedIntensity = intensity.isFinite ? min(max(intensity, 0.0), 1.0) : 1.0
+        let effective = sanitized.interpolated(strength: clampedIntensity)
+
+        activeRecipe = sanitized
+        filterIntensity = clampedIntensity
+        activePresetID = presetID
+        previewRenderer.animateRecipe(to: effective, duration: duration)
+        updateLiveMaskDemand()
+
+        sessionQueue.async { [weak self] in
+            guard let self = self else { return }
+            self.cachedRecipe = effective
+            self.cachedSelectedPresetID = presetID
+            guard self.isSessionConfigured else { return }
+            if let presetID = presetID {
+                self.cameraControlManager.syncSelectedPreset(id: presetID)
+            }
+        }
+    }
+
     /// Smoothly scales the active filter look between `0.0` (Original) and `1.0` (Full Recipe) at 60fps.
     public func setFilterIntensity(_ intensity: Double) {
         let clamped = intensity.isFinite ? min(max(intensity, 0.0), 1.0) : 1.0
@@ -1094,9 +1136,76 @@ public final class CameraEngine: NSObject, ObservableObject {
     /// (e.g., `0.5`, `1.0`, `2.0`, `4.0`, `8.0`).
     public func setDisplayZoomFactor(_ displayZoom: Double, animated: Bool = true) {
         guard displayZoom.isFinite, displayZoom > 0 else { return }
+        if animated {
+            LuminaHapticsEngine.shared.playZoomGearTick()
+        }
         sessionQueue.async { [weak self] in
             guard let self = self, let device = self.activeDevice else { return }
             self.applyDisplayZoomLocked(displayZoom, on: device, animated: animated)
+        }
+    }
+
+    /// Smoothly pushes into a Director's Hidden Frame (`寻景魔镜`): ramps optical zoom at a cinematic
+    /// `4.5` rate, optionally switches live capture aspect ratio, focuses/exposes at `portraitFocusPoint`,
+    /// and plays tactile Leica focus-ring cadence ticks (`LuminaHapticsEngine.playZoomRampCadence`).
+    public func applyHiddenFrame(
+        zoomFactor: Double,
+        aspectRatio: CaptureAspectRatio? = nil,
+        portraitFocusPoint: NormalizedPoint
+    ) {
+        if let aspectRatio = aspectRatio {
+            setCaptureAspectRatio(aspectRatio)
+        }
+
+        let clampedX = min(max(portraitFocusPoint.x, 0.0), 1.0)
+        let clampedY = min(max(portraitFocusPoint.y, 0.0), 1.0)
+        let focusCGPoint = CGPoint(x: clampedX, y: clampedY)
+        isAEAFUserLocked = false
+
+        LuminaHapticsEngine.shared.playZoomRampCadence(steps: 4)
+
+        sessionQueue.async { [weak self] in
+            guard let self = self, let device = self.activeDevice else { return }
+            self.cachedAEAFUserLocked = false
+
+            let targetDisplayZoom = self.getCachedCapabilities().clampedZoomFactor(zoomFactor)
+            let rawZoom = self.clampRawZoom(targetDisplayZoom * self.getMainCameraRawZoomFactor(), for: device)
+            let devicePoint = self.convertViewPointToDevicePoint(focusCGPoint)
+
+            do {
+                try device.lockForConfiguration()
+                defer { device.unlockForConfiguration() }
+
+                if device.isRampingVideoZoom {
+                    device.cancelVideoZoomRamp()
+                }
+                if abs(Double(device.videoZoomFactor) - Double(rawZoom)) > 0.05 {
+                    device.ramp(toVideoZoomFactor: rawZoom, withRate: 4.5)
+                } else {
+                    device.videoZoomFactor = rawZoom
+                }
+
+                if device.isFocusPointOfInterestSupported {
+                    device.focusPointOfInterest = devicePoint
+                    if device.isFocusModeSupported(.autoFocus) {
+                        device.focusMode = .autoFocus
+                    } else if device.isFocusModeSupported(.continuousAutoFocus) {
+                        device.focusMode = .continuousAutoFocus
+                    }
+                }
+                if device.isExposurePointOfInterestSupported {
+                    device.exposurePointOfInterest = devicePoint
+                    if device.isExposureModeSupported(.continuousAutoExposure) {
+                        device.exposureMode = .continuousAutoExposure
+                    }
+                }
+                device.isSubjectAreaChangeMonitoringEnabled = true
+            } catch {
+                self.publishErrorOnMain("切换隐藏构图失败：\(error.localizedDescription)")
+            }
+
+            self.refreshCapabilitiesIfNeededOnSessionQueue(for: device)
+            self.refreshEffectiveCaptureFormatOnSessionQueue()
         }
     }
 
@@ -1368,6 +1477,13 @@ public final class CameraEngine: NSObject, ObservableObject {
 
         if plan.usesPhysicalVariableAperture {
             cameraControlManager.syncSelectedAperture(plan.resolvedPhysicalAperture)
+            if abs(plan.resolvedPhysicalAperture - previousTelemetry.aperture) > 0.05 {
+                LuminaHapticsEngine.shared.playApertureBladeClick()
+            }
+        }
+        if let targetZoom = plan.zoomFactor,
+           abs(targetZoom - previousTelemetry.zoomFactor) > 0.25 {
+            LuminaHapticsEngine.shared.playZoomRampCadence(steps: 4)
         }
 
         // Pulse changed pro parameters in warm Leica amber for 1.2s on the Cinema Autopilot Dashboard!
@@ -1440,7 +1556,11 @@ public final class CameraEngine: NSObject, ObservableObject {
             hardwareCommand: hardware,
             allowZoomOverride: effectiveAllowZoom
         )
-        if let liveRecipe = sanitized.livePreviewRecipe {
+        // V3.0 Respect-Manual-Film-Roll guard (#220): only apply legacy `livePreviewRecipe` when no
+        // V3.0 `cinemaLook` is present AND the user is still on Neutral (`原图` / AI cinema look).
+        if sanitized.cinemaLook == nil,
+           (activePresetID == nil || activePresetID == UserPresetDTO.originalPresetID),
+           let liveRecipe = sanitized.livePreviewRecipe {
             setLiveRecipe(liveRecipe, presetID: nil, intensity: 1.0)
         }
         return plan
@@ -1523,6 +1643,8 @@ public final class CameraEngine: NSObject, ObservableObject {
 
         isCapturingPhoto = true
         defer { isCapturingPhoto = false }
+
+        LuminaHapticsEngine.shared.playShutterMechanicalRelease()
 
         let captured = try await performSinglePhotoCapture()
         if captureSeq >= latestCommittedCaptureSequence {

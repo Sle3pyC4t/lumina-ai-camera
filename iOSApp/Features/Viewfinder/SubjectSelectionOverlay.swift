@@ -26,15 +26,19 @@ public struct SubjectSelectionOverlay: View {
     public let confirmedSubjectBox: NormalizedRect?
     public let confirmedSubjectName: String?
     public let confirmedFlashToken: UUID
+    public let hiddenFrame: HiddenFrameSuggestion?
     public let onSelectCandidate: (SubjectCandidate) -> Void
     public let onCompleteUserSelection: (UserSubjectSelection) -> Void
     public let onCancelSelectionMode: () -> Void
+    public let onAcceptHiddenFrame: ((HiddenFrameSuggestion) -> Void)?
+    public let onDismissHiddenFrame: (() -> Void)?
 
     @GestureState private var isDraggingLasso: Bool = false
     @State private var lassoPoints: [CGPoint] = []
     @State private var handledNormalDragEnd: Bool = false
     @State private var showConfirmedBrackets: Bool = false
     @State private var confirmFadeTask: Task<Void, Never>?
+    @State private var hiddenFramePulse: Bool = false
 
     public init(
         previewRenderer: MetalPreviewRenderer,
@@ -44,9 +48,12 @@ public struct SubjectSelectionOverlay: View {
         confirmedSubjectBox: NormalizedRect?,
         confirmedSubjectName: String?,
         confirmedFlashToken: UUID,
+        hiddenFrame: HiddenFrameSuggestion? = nil,
         onSelectCandidate: @escaping (SubjectCandidate) -> Void,
         onCompleteUserSelection: @escaping (UserSubjectSelection) -> Void,
-        onCancelSelectionMode: @escaping () -> Void
+        onCancelSelectionMode: @escaping () -> Void,
+        onAcceptHiddenFrame: ((HiddenFrameSuggestion) -> Void)? = nil,
+        onDismissHiddenFrame: (() -> Void)? = nil
     ) {
         self.previewRenderer = previewRenderer
         self.orientationModel = orientationModel
@@ -55,9 +62,12 @@ public struct SubjectSelectionOverlay: View {
         self.confirmedSubjectBox = confirmedSubjectBox
         self.confirmedSubjectName = confirmedSubjectName
         self.confirmedFlashToken = confirmedFlashToken
+        self.hiddenFrame = hiddenFrame
         self.onSelectCandidate = onSelectCandidate
         self.onCompleteUserSelection = onCompleteUserSelection
         self.onCancelSelectionMode = onCancelSelectionMode
+        self.onAcceptHiddenFrame = onAcceptHiddenFrame
+        self.onDismissHiddenFrame = onDismissHiddenFrame
     }
 
     public var body: some View {
@@ -71,6 +81,14 @@ public struct SubjectSelectionOverlay: View {
                     confirmedSubjectBoxView(uprightBox: box, name: confirmedSubjectName, in: geo.size)
                         .allowsHitTesting(false)
                         .transition(.opacity)
+                }
+
+                // 1b. V3.0 Leica-M Bright-Line Director's Hidden Frame (`寻景魔镜`)
+                if !isSelectionMode,
+                   candidates.isEmpty,
+                   let frame = hiddenFrame {
+                    hiddenFrameBrightLineView(frame, in: geo.size)
+                        .transition(.opacity.combined(with: .scale(scale: 0.96)))
                 }
 
                 // 2. Clickable Candidate Pins & Corner Brackets (when scene is ambiguous!)
@@ -149,6 +167,149 @@ public struct SubjectSelectionOverlay: View {
                     .rotationEffect(.degrees(orientationModel.rotationAngleDegrees))
                     .position(badgePos)
             }
+        }
+    }
+
+    // MARK: - 1b. V3.0 Leica-M Bright-Line Director's Hidden Frame (`寻景魔镜`)
+
+    private func hiddenFrameBrightLineView(_ frame: HiddenFrameSuggestion, in viewSize: CGSize) -> some View {
+        let rect = clampedViewRect(forUprightBox: frame.box, in: viewSize)
+        let cornerLen = min(22, min(rect.width, rect.height) * 0.26)
+        let pillLabel: String = {
+            let tag = frame.tag.trimmingCharacters(in: .whitespacesAndNewlines)
+            let reason = frame.reasonShort.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !tag.isEmpty && !reason.isEmpty {
+                return "\(tag) · \(reason)"
+            }
+            if !tag.isEmpty { return tag }
+            if !reason.isEmpty { return reason }
+            let zoomText = abs(frame.recommendedZoom.rounded() - frame.recommendedZoom) < 0.05
+                ? "\(Int(frame.recommendedZoom.rounded()))×"
+                : String(format: "%.1f×", frame.recommendedZoom)
+            return "\(zoomText) 电影取景"
+        }()
+
+        let pillPos: CGPoint = {
+            switch orientationModel.physicalOrientation {
+            case .portrait:
+                let preferAbove = rect.minY > 82
+                let y = preferAbove
+                    ? max(66, rect.minY - 22)
+                    : min(max(66, viewSize.height - 96), rect.maxY + 22)
+                return CGPoint(
+                    x: min(max(rect.midX, 92), max(92, viewSize.width - 92)),
+                    y: y
+                )
+            case .landscapeRight:
+                let minX = min(110, max(64, viewSize.width - 64))
+                let preferUp = rect.maxX < viewSize.width - 82
+                let x = preferUp
+                    ? min(viewSize.width - 56, rect.maxX + 22)
+                    : max(minX, rect.minX - 22)
+                return CGPoint(
+                    x: x,
+                    y: min(max(rect.midY, 92), max(92, viewSize.height - 92))
+                )
+            case .landscapeLeft:
+                let maxX = max(56, viewSize.width - 110)
+                let preferUp = rect.minX > 82
+                let x = preferUp
+                    ? max(56, rect.minX - 22)
+                    : min(maxX, rect.maxX + 22)
+                return CGPoint(
+                    x: x,
+                    y: min(max(rect.midY, 92), max(92, viewSize.height - 92))
+                )
+            }
+        }()
+
+        return ZStack {
+            // Non-interactive Leica-M bright-line frame border, corner brackets & micro crosshair
+            // (allowsHitTesting(false) ensures tap-to-focus & DirectorHUDOverlay buttons are NEVER swallowed!)
+            ZStack {
+                Rectangle()
+                    .strokeBorder(
+                        Color("AccentColor").opacity(hiddenFramePulse ? 0.42 : 0.22),
+                        style: StrokeStyle(lineWidth: 1.0, dash: [6, 5])
+                    )
+                    .frame(width: rect.width, height: rect.height)
+
+                CornerBracketShape(cornerLength: cornerLen)
+                    .stroke(Color.black.opacity(0.65), style: StrokeStyle(lineWidth: 4.2, lineCap: .round, lineJoin: .round))
+                    .frame(width: rect.width, height: rect.height)
+
+                CornerBracketShape(cornerLength: cornerLen)
+                    .stroke(
+                        Color("AccentColor").opacity(hiddenFramePulse ? 1.0 : 0.78),
+                        style: StrokeStyle(lineWidth: 2.2, lineCap: .round, lineJoin: .round)
+                    )
+                    .shadow(color: Color("AccentColor").opacity(0.65), radius: 5)
+                    .frame(width: rect.width, height: rect.height)
+
+                // Subtle Leica-style micro center crosshair
+                Path { p in
+                    let c = CGPoint(x: rect.width * 0.5, y: rect.height * 0.5)
+                    p.move(to: CGPoint(x: c.x - 6, y: c.y))
+                    p.addLine(to: CGPoint(x: c.x + 6, y: c.y))
+                    p.move(to: CGPoint(x: c.x, y: c.y - 6))
+                    p.addLine(to: CGPoint(x: c.x, y: c.y + 6))
+                }
+                .stroke(Color("AccentColor").opacity(0.75), lineWidth: 1.1)
+                .frame(width: rect.width, height: rect.height)
+            }
+            .position(x: rect.midX, y: rect.midY)
+            .allowsHitTesting(false)
+
+            // Gravity-rotated interactive action pill + 44×44 dismiss button
+            HStack(spacing: 4) {
+                Button {
+                    onAcceptHiddenFrame?(frame)
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "viewfinder")
+                            .font(.system(size: 11, weight: .bold))
+                            .foregroundStyle(.black)
+                        Text(pillLabel)
+                            .font(.system(size: 11.5, weight: .bold))
+                            .foregroundStyle(.black)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.85)
+                    }
+                    .padding(.leading, 10)
+                    .padding(.trailing, onDismissHiddenFrame != nil ? 6 : 10)
+                    .frame(minHeight: 34)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+
+                if let onDismissHiddenFrame {
+                    Button(action: onDismissHiddenFrame) {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundStyle(.black.opacity(0.75))
+                            .frame(width: 22, height: 22)
+                            .background(Color.black.opacity(0.14), in: Circle())
+                            .frame(width: 44, height: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("忽略隐藏取景框")
+                }
+            }
+            .background(Color("AccentColor"), in: Capsule())
+            .shadow(color: .black.opacity(0.60), radius: 7, y: 2)
+            .rotationEffect(.degrees(orientationModel.rotationAngleDegrees))
+            .animation(.easeInOut(duration: 0.22), value: orientationModel.physicalOrientation)
+            .position(pillPos)
+        }
+        .onAppear {
+            hiddenFramePulse = false
+            withAnimation(.easeInOut(duration: 1.1).repeatForever(autoreverses: true)) {
+                hiddenFramePulse = true
+            }
+        }
+        .onDisappear {
+            hiddenFramePulse = false
         }
     }
 

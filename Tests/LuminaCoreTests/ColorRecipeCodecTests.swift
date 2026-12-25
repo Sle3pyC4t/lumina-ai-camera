@@ -685,4 +685,356 @@ final class ColorRecipeCodecTests: XCTestCase {
         let decodedSelection = try decoder.decode(UserSubjectSelection.self, from: encodedSelection)
         XCTAssertEqual(decodedSelection, selection)
     }
+
+    // MARK: - V3.0 Cinema Look, Hidden Frame, Master Print, Film DNA & Recipe-to-Recipe Morph
+
+    func testOpticalIntentResilientDecodingAndLabels() throws {
+        struct Wrapper: Codable {
+            var intent: OpticalIntent?
+            init(from decoder: Decoder) throws {
+                let c = try decoder.container(keyedBy: CodingKeys.self)
+                self.intent = try? c.decodeIfPresent(OpticalIntent.self, forKey: .intent)
+            }
+            enum CodingKeys: String, CodingKey { case intent }
+        }
+
+        XCTAssertEqual(OpticalIntent.bokeh.displayLabel, "奶油虚化")
+        XCTAssertEqual(OpticalIntent.starburst.displayLabel, "光学星芒")
+        XCTAssertEqual(OpticalIntent.edgeToEdgeSharp.displayLabel, "全景清晰")
+        XCTAssertEqual(OpticalIntent.freezeMotion.displayLabel, "凝结瞬间")
+
+        let cases: [(String, OpticalIntent?)] = [
+            (#"{"intent":"bokeh"}"#, .bokeh),
+            (#"{"intent":"STARBURST"}"#, .starburst),
+            (#"{"intent":"edge_to_edge_sharp"}"#, .edgeToEdgeSharp),
+            (#"{"intent":"freeze-motion"}"#, .freezeMotion),
+            (#"{"intent":"unknown_optical_mode"}"#, nil),
+            (#"{"intent":null}"#, nil)
+        ]
+        for (json, expected) in cases {
+            let decoded = try decoder.decode(Wrapper.self, from: Data(json.utf8))
+            XCTAssertEqual(decoded.intent, expected)
+        }
+
+        let cmd = try decoder.decode(
+            HardwareControlCommand.self,
+            from: Data(#"{"mode":"autoWithBias","opticalIntent":"edge_to_edge_sharp"}"#.utf8)
+        )
+        XCTAssertEqual(cmd.opticalIntent, .edgeToEdgeSharp)
+
+        let unknownCmd = try decoder.decode(
+            HardwareControlCommand.self,
+            from: Data(#"{"mode":"autoWithBias","opticalIntent":"laser_beam"}"#.utf8)
+        )
+        XCTAssertNil(unknownCmd.opticalIntent)
+    }
+
+    func testCinemaLookDirectiveCodecClampingAndToColorRecipe() throws {
+        let json = """
+        {
+          "lutID": "cinestill_800t",
+          "lutIntensity": 1.4,
+          "halation": 0.9,
+          "grain": 0.8,
+          "exposureDelta": -2.5,
+          "contrast": 1.9,
+          "highlightsDelta": -0.95,
+          "shadowsDelta": 0.8,
+          "temperatureDelta": 3000,
+          "tintDelta": -90,
+          "vibrance": 0.9,
+          "vignette": 0.8,
+          "moodCaption": "这是一个超过十六个字的超长电影感氛围描述文案测试"
+        }
+        """
+        let clamped = try decoder.decode(CinemaLookDirective.self, from: Data(json.utf8)).clamped()
+        XCTAssertEqual(clamped.lutID, "cinestill_800t")
+        XCTAssertEqual(clamped.lutIntensity, 1.0, accuracy: 1e-6)
+        XCTAssertEqual(clamped.halation, 0.65, accuracy: 1e-6)
+        XCTAssertEqual(clamped.grain, 0.35, accuracy: 1e-6)
+        XCTAssertEqual(clamped.exposureDelta, -1.2, accuracy: 1e-6)
+        XCTAssertEqual(clamped.contrast, 1.30, accuracy: 1e-6)
+        XCTAssertEqual(clamped.highlightsDelta, -0.65, accuracy: 1e-6)
+        XCTAssertEqual(clamped.shadowsDelta, 0.45, accuracy: 1e-6)
+        XCTAssertEqual(clamped.temperatureDelta, 1200.0, accuracy: 1e-6)
+        XCTAssertEqual(clamped.tintDelta, -35.0, accuracy: 1e-6)
+        XCTAssertEqual(clamped.vibrance, 0.35, accuracy: 1e-6)
+        XCTAssertEqual(clamped.vignette, 0.45, accuracy: 1e-6)
+        XCTAssertEqual(clamped.moodCaption.count, 16)
+
+        let recipe = clamped.toColorRecipe()
+        XCTAssertEqual(recipe.styleName, clamped.moodCaption)
+        XCTAssertEqual(recipe.film.lutID, "cinestill_800t")
+        XCTAssertEqual(recipe.film.lutIntensity, 1.0, accuracy: 1e-6)
+        XCTAssertEqual(recipe.film.halationAmount, 0.65, accuracy: 1e-6)
+        XCTAssertEqual(recipe.film.grainAmount, 0.35, accuracy: 1e-6)
+        XCTAssertEqual(recipe.film.vignetteIntensity, 0.45, accuracy: 1e-6)
+        XCTAssertEqual(recipe.global.exposure, -1.2, accuracy: 1e-6)
+        XCTAssertEqual(recipe.global.contrast, 1.30, accuracy: 1e-6)
+
+        // Empty lutID maps to nil in ColorRecipe
+        let noLUT = CinemaLookDirective(lutID: "  ", lutIntensity: 0.7, moodCaption: "素净日光").toColorRecipe()
+        XCTAssertNil(noLUT.film.lutID)
+        XCTAssertEqual(noLUT.styleName, "素净日光")
+    }
+
+    func testHiddenFrameSuggestionZoomSnapAndRejection() throws {
+        let zooms = [0.5, 1.0, 2.0, 4.0, 8.0]
+
+        // Valid cinema sub-frame snaps recommendedZoom in log2 space (3.2x -> 4.0x) and caps strings
+        let validJSON = """
+        {
+          "box": { "x": 0.20, "y": 0.30, "w": 0.55, "h": 0.25 },
+          "recommendedZoom": 3.2,
+          "recommendedAspect": "2.39:1",
+          "tag": "四倍超长电影画幅标签超限",
+          "reasonShort": "夕阳斜照在窗框上形成超长电影构图说明"
+        }
+        """
+        let decoded = try decoder.decode(HiddenFrameSuggestion.self, from: Data(validJSON.utf8))
+        let snapped = try XCTUnwrap(decoded.clamped(availableZoomFactors: zooms))
+        XCTAssertEqual(snapped.recommendedZoom, 4.0, accuracy: 1e-6)
+        XCTAssertEqual(snapped.recommendedAspect, .ratio239x100)
+        XCTAssertEqual(snapped.tag.count, 12)
+        XCTAssertEqual(snapped.reasonShort.count, 14)
+
+        // Wide 2.39:1 ribbon (w = 0.95, h = 0.40) is NOT full-frame -> accepted!
+        let wideCinema = HiddenFrameSuggestion(
+            box: NormalizedRect(x: 0.02, y: 0.30, w: 0.95, h: 0.40),
+            recommendedZoom: 1.0,
+            recommendedAspect: .ratio239x100,
+            tag: "2.39电影宽银幕",
+            reasonShort: "裁掉杂乱天与地"
+        )
+        XCTAssertNotNil(wideCinema.clamped(availableZoomFactors: zooms))
+
+        // Reject degenerate narrow/short box (< 0.14)
+        let tinyBox = HiddenFrameSuggestion(
+            box: NormalizedRect(x: 0.4, y: 0.4, w: 0.12, h: 0.30),
+            recommendedZoom: 4.0
+        )
+        XCTAssertNil(tinyBox.clamped(availableZoomFactors: zooms))
+
+        let flatBox = HiddenFrameSuggestion(
+            box: NormalizedRect(x: 0.2, y: 0.4, w: 0.50, h: 0.10),
+            recommendedZoom: 2.0
+        )
+        XCTAssertNil(flatBox.clamped(availableZoomFactors: zooms))
+
+        // Reject essentially full-frame box (w > 0.92 && h > 0.92)
+        let fullBox = HiddenFrameSuggestion(
+            box: NormalizedRect(x: 0.02, y: 0.02, w: 0.95, h: 0.95),
+            recommendedZoom: 1.0
+        )
+        XCTAssertNil(fullBox.clamped(availableZoomFactors: zooms))
+
+        // Reject empty availableZoomFactors
+        XCTAssertNil(decoded.clamped(availableZoomFactors: []))
+
+        // DirectorDecision decodes & clamps cinemaLook + hiddenFrame while staying backward-compatible
+        let v3DecisionJSON = """
+        {
+          "sceneType": "night_street",
+          "compositionScore": 84,
+          "hardware": { "mode": "autoWithBias", "opticalIntent": "starburst" },
+          "cinemaLook": { "lutID": "cinestill_800t", "lutIntensity": 0.85, "halation": 0.32, "moodCaption": "雨夜青橙 · 压光留霓虹" },
+          "hiddenFrame": { "box": { "x": 0.3, "y": 0.25, "w": 0.4, "h": 0.35 }, "recommendedZoom": 2.0, "recommendedAspect": "16:9", "tag": "2× 霓虹切片", "reasonShort": "避开地面积水杂光" }
+        }
+        """
+        let v3Decision = try decoder.decode(DirectorDecision.self, from: Data(v3DecisionJSON.utf8)).clamped()
+        XCTAssertEqual(v3Decision.hardware.opticalIntent, .starburst)
+        XCTAssertEqual(v3Decision.cinemaLook?.lutID, "cinestill_800t")
+        XCTAssertEqual(v3Decision.cinemaLook?.moodCaption, "雨夜青橙 · 压光留霓虹")
+        XCTAssertEqual(v3Decision.hiddenFrame?.recommendedAspect, .ratio16x9)
+        XCTAssertEqual(v3Decision.hiddenFrame?.recommendedZoom, 2.0)
+    }
+
+    func testMasterContactSheetFilmDNAAndPresetDNARoundTrip() throws {
+        // 1. MasterPrintVariant & MasterContactSheetResult
+        let sheetJSON = """
+        {
+          "curatorNote": "三版分别呈现日光纪实、电影宽银幕与银盐黑白",
+          "variants": [
+            {
+              "id": "v1",
+              "title": "境一 · 午后胶片",
+              "subtitle": "柔和暖光留白",
+              "aspectBadge": "",
+              "recipe": {
+                "styleName": "午后胶片",
+                "film": { "lutID": "kodak_portra_400", "lutIntensity": 0.9 },
+                "geometry": { "aspectRatio": "3:2" }
+              }
+            },
+            {
+              "title": "",
+              "subtitle": "雨夜霓虹",
+              "aspectBadge": "2.39:1",
+              "recipe": {
+                "styleName": "夜色青橙",
+                "global": { "exposure": 99.0 },
+                "geometry": { "aspectRatio": "2.39:1" }
+              }
+            }
+          ]
+        }
+        """
+        let sheet = try decoder.decode(MasterContactSheetResult.self, from: Data(sheetJSON.utf8)).clamped()
+        XCTAssertEqual(sheet.variants.count, 2)
+        XCTAssertEqual(sheet.variants[0].id, "v1")
+        XCTAssertEqual(sheet.variants[0].aspectBadge, "3:2")
+        XCTAssertEqual(sheet.variants[1].title, "夜色青橙")
+        XCTAssertEqual(sheet.variants[1].recipe.global.exposure, 3.0, accuracy: 1e-6)
+        XCTAssertFalse(sheet.variants[1].id.isEmpty)
+
+        // 2. FilmDNARecipe clamping, default lutID, 3-swatch normalization, monochrome weights & toColorRecipe()
+        let dnaJSON = """
+        {
+          "id": "conv800",
+          "name": "深宵便利店800T超过十四个字会被截断",
+          "usageNote": "适合夜晚霓虹街景与雨后反光路面超过二十四个字截断测试",
+          "swatches": [{ "r": 1.5, "g": -0.2, "b": 0.4 }],
+          "redBand": { "hueShiftDegrees": 80, "saturationDelta": 2.0, "luminanceDelta": -1.0 },
+          "skinProtection": 1.8,
+          "contrast": 2.5,
+          "pivot": 0.1,
+          "toeLift": 0.5,
+          "shoulderRoll": 0.9,
+          "isMonochrome": true,
+          "monochromeWeights": { "r": 0.6, "g": 0.6, "b": 0.0 },
+          "shadowTintHue": 420,
+          "shadowTintSat": 0.9,
+          "highlightTintHue": -30,
+          "highlightTintSat": 0.8,
+          "halation": 0.95,
+          "grain": 0.7,
+          "vignette": 0.9,
+          "preferredEVBias": -2.5,
+          "preferredOpticalIntent": "starburst"
+        }
+        """
+        let dna = try decoder.decode(FilmDNARecipe.self, from: Data(dnaJSON.utf8)).clamped()
+        XCTAssertEqual(dna.id, "conv800")
+        XCTAssertEqual(dna.lutID, "dna_conv800")
+        XCTAssertEqual(dna.name.count, 14)
+        XCTAssertEqual(dna.usageNote.count, 24)
+        XCTAssertEqual(dna.swatches.count, 3)
+        XCTAssertEqual(dna.swatches[0], FilmDNASwatch(r: 1.0, g: 0.0, b: 0.4))
+        XCTAssertEqual(dna.redBand.hueShiftDegrees, 35.0, accuracy: 1e-6)
+        XCTAssertEqual(dna.redBand.saturationDelta, 0.65, accuracy: 1e-6)
+        XCTAssertEqual(dna.redBand.luminanceDelta, -0.35, accuracy: 1e-6)
+        XCTAssertEqual(dna.skinProtection, 1.0, accuracy: 1e-6)
+        XCTAssertEqual(dna.contrast, 1.45, accuracy: 1e-6)
+        XCTAssertEqual(dna.pivot, 0.25, accuracy: 1e-6)
+        XCTAssertEqual(dna.toeLift, 0.10, accuracy: 1e-6)
+        XCTAssertEqual(dna.shoulderRoll, 0.35, accuracy: 1e-6)
+        XCTAssertTrue(dna.isMonochrome)
+        let weightSum = dna.monochromeWeights.r + dna.monochromeWeights.g + dna.monochromeWeights.b
+        XCTAssertEqual(weightSum, 1.0, accuracy: 1e-6)
+        XCTAssertEqual(dna.monochromeWeights.r, 0.5, accuracy: 1e-6)
+        XCTAssertEqual(dna.monochromeWeights.g, 0.5, accuracy: 1e-6)
+        XCTAssertEqual(dna.shadowTintHue, 360.0, accuracy: 1e-6)
+        XCTAssertEqual(dna.shadowTintSat, 0.45, accuracy: 1e-6)
+        XCTAssertEqual(dna.highlightTintHue, 0.0, accuracy: 1e-6)
+        XCTAssertEqual(dna.highlightTintSat, 0.45, accuracy: 1e-6)
+        XCTAssertEqual(dna.halation, 0.60, accuracy: 1e-6)
+        XCTAssertEqual(dna.grain, 0.35, accuracy: 1e-6)
+        XCTAssertEqual(dna.vignette, 0.40, accuracy: 1e-6)
+        XCTAssertEqual(dna.preferredEVBias, -1.2, accuracy: 1e-6)
+        XCTAssertEqual(dna.preferredOpticalIntent, .starburst)
+
+        // Zero monochrome weights fallback to defaultMonochromeWeights
+        XCTAssertEqual(FilmDNASwatch(r: 0, g: 0, b: 0).normalizedWeights(), .defaultMonochromeWeights)
+
+        // Monochrome DNA MUST enforce lutIntensity == 1.0 and halationAmount == 0.0 (zero color/red-halation leak)
+        let monoRecipe = dna.toColorRecipe()
+        XCTAssertEqual(monoRecipe.film.lutID, "dna_conv800")
+        XCTAssertEqual(monoRecipe.film.lutIntensity, 1.0, accuracy: 1e-6)
+        XCTAssertEqual(monoRecipe.film.halationAmount, 0.0, accuracy: 1e-6)
+        XCTAssertEqual(monoRecipe.film.grainAmount, 0.35, accuracy: 1e-6)
+        XCTAssertEqual(monoRecipe.film.vignetteIntensity, 0.40, accuracy: 1e-6)
+        XCTAssertEqual(monoRecipe.global, .identity)
+
+        // Color DNA preserves lutIntensity == 0.92 and clamped halationAmount
+        var colorDNA = dna
+        colorDNA.isMonochrome = false
+        let colorRecipe = colorDNA.toColorRecipe()
+        XCTAssertEqual(colorRecipe.film.lutID, "dna_conv800")
+        XCTAssertEqual(colorRecipe.film.lutIntensity, 0.92, accuracy: 1e-6)
+        XCTAssertEqual(colorRecipe.film.halationAmount, 0.60, accuracy: 1e-6)
+        XCTAssertEqual(colorRecipe.film.grainAmount, 0.35, accuracy: 1e-6)
+        XCTAssertEqual(colorRecipe.film.vignetteIntensity, 0.40, accuracy: 1e-6)
+        XCTAssertEqual(colorRecipe.global, .identity)
+
+        // 3. UserPresetDTO.filmDNA round-trip + backward compatibility when filmDNA is absent
+        let dnaPreset = UserPresetDTO(name: dna.name, recipe: monoRecipe, isPinnedToViewfinder: true, filmDNA: dna)
+        let encodedPreset = try encoder.encode(dnaPreset)
+        let decodedPreset = try decoder.decode(UserPresetDTO.self, from: encodedPreset)
+        XCTAssertEqual(decodedPreset.filmDNA, dna)
+        XCTAssertEqual(decodedPreset.recipe.film.lutID, "dna_conv800")
+    }
+
+    func testColorRecipeInterpolatedToOtherSmoothLUTTransitions() {
+        let recipeA = ColorRecipe(
+            styleName: "日落暖金",
+            global: GlobalAdjustments(exposure: 0.4, contrast: 1.20, temperatureDelta: 400),
+            splitTone: SplitToneAdjustments(shadowHue: 350, shadowSaturation: 0.20, highlightHue: 30, highlightSaturation: 0.10, balance: -0.2),
+            film: FilmAdjustments(grainAmount: 0.20, grainSize: 1.20, halationAmount: 0.40, vignetteIntensity: 0.30, lutID: "kodak_portra_400", lutIntensity: 0.80)
+        )
+        let recipeB = ColorRecipe(
+            styleName: "夜色青橙",
+            global: GlobalAdjustments(exposure: -0.4, contrast: 1.00, temperatureDelta: -400),
+            splitTone: SplitToneAdjustments(shadowHue: 10, shadowSaturation: 0.40, highlightHue: 210, highlightSaturation: 0.20, balance: 0.4),
+            film: FilmAdjustments(grainAmount: 0.10, grainSize: 1.00, halationAmount: 0.10, vignetteIntensity: 0.10, lutID: "cinestill_800t", lutIntensity: 1.00)
+        )
+
+        // 1. Neutral -> LUT: continuous ramp across full 0...1 retaining target lutID
+        let n0 = ColorRecipe.identity.interpolated(to: recipeA, t: 0.0)
+        let n25 = ColorRecipe.identity.interpolated(to: recipeA, t: 0.25)
+        let n50 = ColorRecipe.identity.interpolated(to: recipeA, t: 0.50)
+        let n75 = ColorRecipe.identity.interpolated(to: recipeA, t: 0.75)
+        let n100 = ColorRecipe.identity.interpolated(to: recipeA, t: 1.0)
+
+        XCTAssertEqual(n0, .identity)
+        XCTAssertEqual(n25.film.lutID, "kodak_portra_400")
+        XCTAssertEqual(n25.film.lutIntensity, 0.20, accuracy: 1e-6)
+        XCTAssertEqual(n50.film.lutID, "kodak_portra_400")
+        XCTAssertEqual(n50.film.lutIntensity, 0.40, accuracy: 1e-6)
+        XCTAssertEqual(n75.film.lutID, "kodak_portra_400")
+        XCTAssertEqual(n75.film.lutIntensity, 0.60, accuracy: 1e-6)
+        XCTAssertEqual(n100, recipeA)
+        XCTAssertEqual(n50.global.exposure, 0.20, accuracy: 1e-6)
+        XCTAssertEqual(n50.global.contrast, 1.10, accuracy: 1e-6)
+        XCTAssertEqual(n50.splitTone.shadowHue, 350.0, accuracy: 1e-6) // zero-sat start adopts target hue cleanly
+
+        // 2. LUT -> Neutral: continuous fade down across 0...1
+        let back25 = recipeA.interpolated(to: .identity, t: 0.25)
+        let back75 = recipeA.interpolated(to: .identity, t: 0.75)
+        XCTAssertEqual(back25.film.lutID, "kodak_portra_400")
+        XCTAssertEqual(back25.film.lutIntensity, 0.60, accuracy: 1e-6)
+        XCTAssertEqual(back75.film.lutID, "kodak_portra_400")
+        XCTAssertEqual(back75.film.lutIntensity, 0.20, accuracy: 1e-6)
+
+        // 3. Distinct LUT A -> LUT B: fades A to 0 at t=0.5, develops B over 0.5...1.0
+        let ab25 = recipeA.interpolated(to: recipeB, t: 0.25)
+        let ab50 = recipeA.interpolated(to: recipeB, t: 0.50)
+        let ab75 = recipeA.interpolated(to: recipeB, t: 0.75)
+        XCTAssertEqual(ab25.film.lutID, "kodak_portra_400")
+        XCTAssertEqual(ab25.film.lutIntensity, 0.40, accuracy: 1e-6)
+        XCTAssertEqual(ab50.film.lutID, "cinestill_800t")
+        XCTAssertEqual(ab50.film.lutIntensity, 0.0, accuracy: 1e-6)
+        XCTAssertEqual(ab75.film.lutID, "cinestill_800t")
+        XCTAssertEqual(ab75.film.lutIntensity, 0.50, accuracy: 1e-6)
+        // Shortest-arc hue lerp: 350° -> 10° at t=0.5 passes through 0° (NOT 180°!)
+        XCTAssertEqual(ab50.splitTone.shadowHue, 0.0, accuracy: 1e-6)
+        XCTAssertEqual(ab50.global.exposure, 0.0, accuracy: 1e-6)
+        XCTAssertEqual(ab50.global.temperatureDelta, 0.0, accuracy: 1e-6)
+
+        // 4. Same LUT: linear lutIntensity ramp
+        var recipeAStrong = recipeA
+        recipeAStrong.film.lutIntensity = 1.0
+        let sameMid = recipeA.interpolated(to: recipeAStrong, t: 0.5)
+        XCTAssertEqual(sameMid.film.lutID, "kodak_portra_400")
+        XCTAssertEqual(sameMid.film.lutIntensity, 0.90, accuracy: 1e-6)
+    }
 }

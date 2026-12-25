@@ -227,7 +227,7 @@ public enum AITestSuite {
             let bodyData = try assertNotNil(capturedBody.get())
             let jsonObj = try assertNotNil(JSONSerialization.jsonObject(with: bodyData) as? [String: Any])
             try assertEqual(jsonObj["model"] as? String, "deepseek-flash")
-            try assertEqual(jsonObj["max_tokens"] as? Int, 450)
+            try assertEqual(jsonObj["max_tokens"] as? Int, 650)
             try assertEqual(try assertNotNil(jsonObj["temperature"] as? Double), 0.1, accuracy: 0.0001)
 
             let thinking = try assertNotNil(jsonObj["thinking"] as? [String: Any])
@@ -2411,6 +2411,533 @@ public enum AITestSuite {
             try assertEqual(v2.subjectStatus, .clear)
             try assertEqual(v2.detectedSubjectName, "红色巴士")
             try assertTrue(GuidanceStateMachine.shouldAcceptVerificationPass(decision: v2))
+        }
+
+        await runner.runAsync("DeepSeekClientTests.v30ProtocolACinemaLookHiddenFrameAndOpticalIntent") {
+            let img = try makeSyntheticPNGData(width: 480, height: 360)
+
+            let richJSON = """
+            {
+              "defects": [],
+              "subjectStatus": "clear",
+              "detectedSubjectName": "霓虹招牌",
+              "detectedSubjectBox": { "x": 0.30, "y": 0.25, "w": 0.40, "h": 0.45 },
+              "subjectCandidates": [],
+              "compositionScore": 91,
+              "reasonShort": "夜色氛围正好",
+              "sceneType": "night_neon",
+              "tip": "完美",
+              "guidance": {
+                "direction": "holdStill",
+                "amount": "none",
+                "shortLabel": "完美",
+                "isAligned": true
+              },
+              "cinemaLook": {
+                "lutID": "cinestill_800t",
+                "lutIntensity": 0.92,
+                "halation": 0.34,
+                "grain": 0.16,
+                "exposureDelta": -0.35,
+                "contrast": 1.08,
+                "highlightsDelta": -0.30,
+                "shadowsDelta": 0.12,
+                "temperatureDelta": -240,
+                "tintDelta": 6,
+                "vibrance": 0.10,
+                "vignette": 0.20,
+                "moodCaption": "雨夜青橙 · 压光留霓虹"
+              },
+              "hiddenFrame": {
+                "box": { "x": 0.32, "y": 0.24, "w": 0.36, "h": 0.42 },
+                "recommendedZoom": 3.8,
+                "recommendedAspect": "2.39:1",
+                "tag": "4× 电影感",
+                "reasonShort": "切掉路人更有电影味"
+              },
+              "hardware": {
+                "mode": "aperturePriority",
+                "evBias": -0.4,
+                "opticalIntent": "starburst"
+              },
+              "suggestedPresetName": "港风青橙"
+            }
+            """
+            let (richClient, richHost, _) = makeMockClient { request, _ in
+                return try makeChatCompletionResponse(content: richJSON, url: request.url!)
+            }
+            defer { AIMockURLProtocol.unregisterHandler(for: richHost) }
+
+            let proDecision = try await richClient.analyzeViewfinder(
+                imageData: img,
+                telemetry: .neutral,
+                capabilities: .iPhone18ProMain,
+                userIntent: nil
+            )
+            let look = try assertNotNil(proDecision.cinemaLook)
+            try assertEqual(look.lutID, "cinestill_800t")
+            try assertEqual(look.halation, 0.34, accuracy: 0.0001)
+            try assertEqual(look.moodCaption, "雨夜青橙 · 压光留霓虹")
+            let lookRecipe = look.toColorRecipe()
+            try assertEqual(lookRecipe.film.lutID, "cinestill_800t")
+            try assertEqual(lookRecipe.film.halationAmount, 0.34, accuracy: 0.0001)
+            try assertEqual(proDecision.hardware.opticalIntent, .starburst)
+
+            let proHidden = try assertNotNil(proDecision.hiddenFrame)
+            try assertEqual(proHidden.recommendedZoom, 4.0, accuracy: 0.0001)
+            try assertEqual(proHidden.recommendedAspect, .ratio239x100)
+            try assertEqual(proHidden.tag, "4× 电影感")
+            try assertEqual(proHidden.reasonShort, "切掉路人更有电影味")
+
+            let baseDecision = try await richClient.analyzeViewfinder(
+                imageData: img,
+                telemetry: .neutral,
+                capabilities: .iPhone16Main,
+                userIntent: nil
+            )
+            let baseHidden = try assertNotNil(baseDecision.hiddenFrame)
+            try assertEqual(baseHidden.recommendedZoom, 2.0, accuracy: 0.0001)
+
+            let verifyDecision = try await richClient.analyzeViewfinder(
+                imageData: img,
+                telemetry: .neutral,
+                capabilities: .iPhone18ProMain,
+                userIntent: nil,
+                sessionContext: nil,
+                isVerificationPass: true,
+                selectedSubject: nil
+            )
+            try assertNil(verifyDecision.hiddenFrame)
+            try assertNotNil(verifyDecision.cinemaLook)
+
+            let noisyJSON = """
+            {
+              "defects": [],
+              "subjectStatus": "clear",
+              "detectedSubjectName": "白咖啡杯",
+              "compositionScore": 90,
+              "reasonShort": "正好拍",
+              "sceneType": "cafe",
+              "tip": "完美",
+              "guidance": { "direction": "holdStill", "amount": "none", "shortLabel": "完美", "isAligned": true },
+              "cinemaLook": {
+                "lutID": "hallucinated_vintage_lut",
+                "lutIntensity": 2.5,
+                "halation": 3.0,
+                "grain": 1.8,
+                "exposureDelta": -4.0,
+                "contrast": 3.5,
+                "highlightsDelta": -2.0,
+                "shadowsDelta": 2.0,
+                "temperatureDelta": 5000,
+                "tintDelta": -99,
+                "vibrance": 2.0,
+                "vignette": 1.5,
+                "moodCaption": "高光过曝三分法构图"
+              },
+              "hiddenFrame": {
+                "box": { "x": 0.45, "y": 0.45, "w": 0.08, "h": 0.08 },
+                "recommendedZoom": 2.0,
+                "recommendedAspect": "16:9",
+                "tag": "焦段景深",
+                "reasonShort": "三分法构图"
+              },
+              "hardware": { "mode": "autoWithBias", "opticalIntent": "bokeh" }
+            }
+            """
+            let (noisyClient, noisyHost, _) = makeMockClient { request, _ in
+                return try makeChatCompletionResponse(content: noisyJSON, url: request.url!)
+            }
+            defer { AIMockURLProtocol.unregisterHandler(for: noisyHost) }
+
+            let noisy = try await noisyClient.analyzeViewfinder(
+                imageData: img,
+                telemetry: .neutral,
+                capabilities: .iPhone18ProMain,
+                userIntent: nil
+            )
+            let clampedLook = try assertNotNil(noisy.cinemaLook)
+            try assertEqual(clampedLook.lutID, "")
+            try assertEqual(clampedLook.lutIntensity, 1.0, accuracy: 0.0001)
+            try assertEqual(clampedLook.halation, 0.65, accuracy: 0.0001)
+            try assertEqual(clampedLook.grain, 0.35, accuracy: 0.0001)
+            try assertEqual(clampedLook.exposureDelta, -1.2, accuracy: 0.0001)
+            try assertEqual(clampedLook.contrast, 1.30, accuracy: 0.0001)
+            try assertFalse(PromptBuilder.containsBannedJargon(clampedLook.moodCaption))
+            try assertNil(noisy.hiddenFrame)
+            try assertEqual(noisy.hardware.opticalIntent, .bokeh)
+
+            let noopHiddenJSON = """
+            {
+              "defects": [],
+              "subjectStatus": "clear",
+              "detectedSubjectName": "人物",
+              "compositionScore": 89,
+              "sceneType": "selfie",
+              "tip": "完美",
+              "guidance": { "direction": "holdStill", "amount": "none", "shortLabel": "完美", "isAligned": true },
+              "cinemaLook": { "lutID": "dna_custom_film_01", "lutIntensity": 0.85, "moodCaption": "私人暖胶片" },
+              "hiddenFrame": {
+                "box": { "x": 0.20, "y": 0.20, "w": 0.60, "h": 0.60 },
+                "recommendedZoom": 1.0,
+                "recommendedAspect": "original",
+                "tag": "1× 原画",
+                "reasonShort": "维持原样"
+              },
+              "hardware": { "mode": "autoWithBias", "opticalIntent": "edgeToEdgeSharp" }
+            }
+            """
+            let frontCaps = CameraCapabilityProfile(
+                deviceClass: "FrontCamera",
+                availableZoomFactors: [1.0],
+                minISO: 50,
+                maxISO: 3200,
+                minShutterSeconds: 1.0 / 4000.0,
+                maxShutterSeconds: 1.0 / 15.0,
+                supportsVariableAperture: false,
+                supportedApertureStops: [],
+                fixedAperture: 1.9,
+                supportsProRAW: false
+            )
+            let (noopClient, noopHost, _) = makeMockClient { request, _ in
+                return try makeChatCompletionResponse(content: noopHiddenJSON, url: request.url!)
+            }
+            defer { AIMockURLProtocol.unregisterHandler(for: noopHost) }
+
+            let frontDecision = try await noopClient.analyzeViewfinder(
+                imageData: img,
+                telemetry: .neutral,
+                capabilities: frontCaps,
+                userIntent: nil
+            )
+            try assertEqual(frontDecision.cinemaLook?.lutID, "dna_custom_film_01")
+            try assertNil(frontDecision.hiddenFrame)
+            try assertEqual(frontDecision.hardware.opticalIntent, .edgeToEdgeSharp)
+
+            let ambiguousWithHiddenJSON = """
+            {
+              "defects": ["画面主角不明确"],
+              "subjectStatus": "ambiguous",
+              "subjectCandidates": [
+                { "id": "a", "name": "红色巴士", "box": { "x": 0.2, "y": 0.2, "w": 0.3, "h": 0.3 }, "hint": "切2倍突出" }
+              ],
+              "compositionScore": 55,
+              "sceneType": "street",
+              "tip": "",
+              "guidance": null,
+              "hiddenFrame": {
+                "box": { "x": 0.20, "y": 0.20, "w": 0.50, "h": 0.50 },
+                "recommendedZoom": 2.0,
+                "recommendedAspect": "16:9",
+                "tag": "2× 电影感",
+                "reasonShort": "更紧凑"
+              },
+              "hardware": { "mode": "autoWithBias" }
+            }
+            """
+            let (ambigClient, ambigHost, _) = makeMockClient { request, _ in
+                return try makeChatCompletionResponse(content: ambiguousWithHiddenJSON, url: request.url!)
+            }
+            defer { AIMockURLProtocol.unregisterHandler(for: ambigHost) }
+
+            let ambigDecision = try await ambigClient.analyzeViewfinder(
+                imageData: img,
+                telemetry: .neutral,
+                capabilities: .iPhone18ProMain,
+                userIntent: nil
+            )
+            try assertEqual(ambigDecision.subjectStatus, .ambiguous)
+            try assertNil(ambigDecision.hiddenFrame)
+
+            let directorMarker = try assertNotNil(PromptBuilder.directorSystemPrompt.range(of: "EXAMPLE OUTPUT:"))
+            let directorEx = try JSONSanitizer.decode(
+                DirectorDecision.self,
+                from: String(PromptBuilder.directorSystemPrompt[directorMarker.upperBound...])
+            )
+            let exLook = try assertNotNil(directorEx.cinemaLook)
+            try assertFalse(PromptBuilder.containsBannedJargon(exLook.moodCaption))
+            let exHidden = try assertNotNil(directorEx.hiddenFrame)
+            try assertFalse(PromptBuilder.containsBannedJargon(exHidden.tag))
+            try assertFalse(PromptBuilder.containsBannedJargon(exHidden.reasonShort))
+            try assertEqual(directorEx.hardware.opticalIntent, .freezeMotion)
+
+            let contactMarker = try assertNotNil(PromptBuilder.contactSheetSystemPrompt.range(of: "EXAMPLE OUTPUT:"))
+            let contactEx = try JSONSanitizer.decode(
+                MasterContactSheetResult.self,
+                from: String(PromptBuilder.contactSheetSystemPrompt[contactMarker.upperBound...])
+            )
+            try assertEqual(contactEx.variants.count, 3)
+            try assertFalse(PromptBuilder.containsBannedJargon(contactEx.curatorNote))
+            for variant in contactEx.variants {
+                try assertFalse(PromptBuilder.containsBannedJargon(variant.title))
+                try assertFalse(PromptBuilder.containsBannedJargon(variant.subtitle))
+                try assertFalse(PromptBuilder.containsBannedJargon(variant.recipe.styleName))
+                try assertFalse(PromptBuilder.containsBannedJargon(variant.recipe.explanation))
+            }
+
+            let dnaMarker = try assertNotNil(PromptBuilder.filmDNASystemPrompt.range(of: "EXAMPLE OUTPUT:"))
+            let dnaEx = try JSONSanitizer.decode(
+                FilmDNARecipe.self,
+                from: String(PromptBuilder.filmDNASystemPrompt[dnaMarker.upperBound...])
+            )
+            try assertEqual(dnaEx.swatches.count, 3)
+            try assertFalse(PromptBuilder.containsBannedJargon(dnaEx.name))
+            try assertFalse(PromptBuilder.containsBannedJargon(dnaEx.usageNote))
+            try assertEqual(dnaEx.preferredOpticalIntent, .starburst)
+        }
+
+        await runner.runAsync("DeepSeekClientTests.v30ProtocolBContactSheetWirePayloadAndFallbackGuarantee") {
+            let capturedBody = AILockedBox<Data?>(nil)
+            let contactSheetJSON = """
+            {
+              "curatorNote": "同一瞬间洗出三种胶片味道",
+              "variants": [
+                {
+                  "id": "v1_narrative",
+                  "title": "境一 · 午后胶片",
+                  "subtitle": "温暖通透，留住轻松呼吸感",
+                  "aspectBadge": "3:2",
+                  "recipe": {
+                    "styleName": "午后胶片",
+                    "explanation": "暖润柔和自然",
+                    "global": { "exposure": 0.1, "contrast": 1.04, "highlights": -0.15, "shadows": 0.15 },
+                    "film": { "grainAmount": 0.12, "halationAmount": 0.10, "lutID": "kodak_portra_400", "lutIntensity": 0.9 },
+                    "local": { "subjectExposure": 0.25, "backgroundExposure": -0.15, "skyExposure": -0.20 },
+                    "geometry": { "straightenDegrees": -1.5, "aspectRatio": "3:2", "cropScale": 0.94 }
+                  }
+                },
+                {
+                  "id": "v2_cinema",
+                  "title": "境二 · 银幕宽画",
+                  "subtitle": "宽银幕青橙光影",
+                  "aspectBadge": "2.39:1",
+                  "recipe": {
+                    "styleName": "银幕宽画",
+                    "explanation": "压暗四周更有故事感",
+                    "global": { "exposure": -0.15, "contrast": 1.08, "temperatureDelta": -180 },
+                    "film": { "grainAmount": 0.16, "halationAmount": 0.26, "lutID": "cinestill_800t", "lutIntensity": 0.92 },
+                    "geometry": { "straightenDegrees": 0.0, "aspectRatio": "2.39:1", "cropScale": 0.86 }
+                  }
+                },
+                {
+                  "id": "v3_gallery",
+                  "title": "三分法构图高光",
+                  "subtitle": "调低ISO曝光和色温",
+                  "aspectBadge": "构图",
+                  "recipe": {
+                    "styleName": "黑白胶片",
+                    "explanation": "明暗纯粹",
+                    "global": { "exposure": 9.9, "contrast": 1.12 },
+                    "film": { "grainAmount": 0.20, "lutID": "fake_hallucinated_lut", "lutIntensity": 1.5 },
+                    "geometry": { "straightenDegrees": 0.0, "aspectRatio": "4:5", "cropScale": 0.88 }
+                  }
+                }
+              ]
+            }
+            """
+
+            let (client, host, _) = makeMockClient { request, body in
+                capturedBody.set(body)
+                return try makeChatCompletionResponse(
+                    content: contactSheetJSON,
+                    reasoningContent: "Composing 3 radically distinct darkroom interpretations.",
+                    url: request.url!
+                )
+            }
+            defer { AIMockURLProtocol.unregisterHandler(for: host) }
+
+            let protoClient: any DeepSeekClientProtocol = client
+            let inputImage = try makeSyntheticPNGData(width: 2400, height: 1600)
+            let baseRecipe = ColorRecipe(
+                styleName: "基础调色",
+                geometry: GeometryAdjustments(straightenDegrees: -1.8)
+            )
+            let result = try await protoClient.generateMasterContactSheet(
+                imageData: inputImage,
+                telemetry: .neutral,
+                masks: ["subject", "sky", "background"],
+                baseRecipe: baseRecipe
+            )
+
+            let bodyData = try assertNotNil(capturedBody.get())
+            let jsonObj = try assertNotNil(JSONSerialization.jsonObject(with: bodyData) as? [String: Any])
+            try assertEqual(jsonObj["model"] as? String, "deepseek-flash")
+            try assertNil(jsonObj["temperature"])
+            try assertEqual(jsonObj["max_tokens"] as? Int, 2800)
+            let thinking = try assertNotNil(jsonObj["thinking"] as? [String: Any])
+            try assertEqual(thinking["type"] as? String, "enabled")
+            try assertEqual(thinking["reasoning_effort"] as? String, "low")
+            let responseFormat = try assertNotNil(jsonObj["response_format"] as? [String: Any])
+            try assertEqual(responseFormat["type"] as? String, "json_object")
+
+            let decodedReq = try JSONDecoder().decode(DeepSeekChatRequest.self, from: bodyData)
+            guard case .parts(let parts) = decodedReq.messages[1].content,
+                  case .text(let userText) = parts[0],
+                  case .imageURL(let imageURL) = parts[1] else {
+                try fail("Expected multimodal parts for Contact Sheet")
+            }
+            try assertEqual(imageURL.detail, .auto)
+            let dims = try assertNotNil(imageDimensions(fromJPEGDataURI: imageURL.url))
+            try assertEqual(max(dims.0, dims.1), 1024)
+            try assertTrue(userText.contains("subject"))
+            try assertTrue(userText.contains("sky"))
+            try assertTrue(userText.contains("Current base ColorRecipe"))
+            try assertTrue(userText.contains("基础调色"))
+
+            try assertEqual(result.variants.count, 3)
+            try assertEqual(result.variants[0].recipe.film.lutID, "kodak_portra_400")
+            try assertEqual(result.variants[1].recipe.geometry.aspectRatio, .ratio239x100)
+            try assertEqual(result.variants[2].recipe.global.exposure, 3.0, accuracy: 0.0001)
+            try assertNil(result.variants[2].recipe.film.lutID)
+            try assertEqual(result.variants[2].aspectBadge, "4:5")
+            try assertFalse(PromptBuilder.containsBannedJargon(result.variants[2].title))
+            try assertFalse(PromptBuilder.containsBannedJargon(result.variants[2].subtitle))
+
+            let partialJSON = """
+            {
+              "curatorNote": "曝光和三分法构图不错",
+              "variants": [
+                {
+                  "id": "v1_narrative",
+                  "title": "境一 · 街头纪实",
+                  "subtitle": "克制真实",
+                  "aspectBadge": "3:2",
+                  "recipe": {
+                    "styleName": "街头纪实",
+                    "film": { "lutID": "fuji_classic_chrome", "lutIntensity": 0.9 },
+                    "geometry": { "aspectRatio": "3:2", "cropScale": 0.95 }
+                  }
+                }
+              ]
+            }
+            """
+            let (partialClient, partialHost, _) = makeMockClient { request, _ in
+                return try makeChatCompletionResponse(content: partialJSON, url: request.url!)
+            }
+            defer { AIMockURLProtocol.unregisterHandler(for: partialHost) }
+
+            let filled = try await partialClient.generateMasterContactSheet(
+                imageData: inputImage,
+                telemetry: .neutral,
+                masks: [],
+                baseRecipe: baseRecipe
+            )
+            try assertEqual(filled.variants.count, 3)
+            try assertEqual(Set(filled.variants.map(\.id)).count, 3)
+            try assertEqual(Set(filled.variants.compactMap(\.recipe.film.lutID)).count, 3)
+            try assertEqual(filled.variants[1].recipe.geometry.straightenDegrees, -1.8, accuracy: 0.0001)
+            try assertFalse(PromptBuilder.containsBannedJargon(filled.curatorNote))
+        }
+
+        await runner.runAsync("DeepSeekClientTests.v30ProtocolDFilmDNAWirePayloadNormalizationAndConversion") {
+            let capturedBody = AILockedBox<Data?>(nil)
+            let rawDNAJSON = """
+            {
+              "id": "hongkong_midnight",
+              "lutID": "bad_prefix_800t",
+              "name": "三分法高光ISO胶片卷超级无敌长名字",
+              "usageNote": "调高快门和色温适合雨夜",
+              "swatches": [
+                { "r": 0.08, "g": 0.24, "b": 0.28 }
+              ],
+              "redBand":    { "hueShiftDegrees": 120, "saturationDelta": 2.0, "luminanceDelta": -1.5 },
+              "orangeBand": { "hueShiftDegrees": -4, "saturationDelta": 0.14, "luminanceDelta": 0.05 },
+              "yellowBand": { "hueShiftDegrees": -12, "saturationDelta": -0.10, "luminanceDelta": 0.02 },
+              "greenBand":  { "hueShiftDegrees": 20, "saturationDelta": -0.20, "luminanceDelta": -0.05 },
+              "cyanBand":   { "hueShiftDegrees": -8, "saturationDelta": 0.24, "luminanceDelta": 0.04 },
+              "blueBand":   { "hueShiftDegrees": -14, "saturationDelta": 0.12, "luminanceDelta": -0.06 },
+              "skinProtection": 1.8,
+              "contrast": 4.5,
+              "pivot": 0.44,
+              "toeLift": 0.50,
+              "shoulderRoll": 0.80,
+              "isMonochrome": false,
+              "monochromeWeights": { "r": 0.4, "g": 0.6, "b": 0.0 },
+              "shadowTintHue": 195,
+              "shadowTintSat": 0.90,
+              "highlightTintHue": 36,
+              "highlightTintSat": 0.18,
+              "halation": 3.0,
+              "grain": 1.2,
+              "vignette": 0.9,
+              "preferredEVBias": -4.0,
+              "preferredOpticalIntent": "starburst"
+            }
+            """
+
+            let (client, host, _) = makeMockClient { request, body in
+                capturedBody.set(body)
+                return try makeChatCompletionResponse(
+                    content: rawDNAJSON,
+                    reasoningContent: "Deconstructing cyan shadow split-tone and amber tungsten highlights.",
+                    url: request.url!
+                )
+            }
+            defer { AIMockURLProtocol.unregisterHandler(for: host) }
+
+            let inputImage = try makeSyntheticPNGData(width: 2048, height: 1536)
+            let dna = try await client.extractFilmDNA(referenceImageData: inputImage)
+
+            let bodyData = try assertNotNil(capturedBody.get())
+            let jsonObj = try assertNotNil(JSONSerialization.jsonObject(with: bodyData) as? [String: Any])
+            try assertEqual(jsonObj["model"] as? String, "deepseek-flash")
+            try assertNil(jsonObj["temperature"])
+            try assertEqual(jsonObj["max_tokens"] as? Int, 1600)
+            let thinking = try assertNotNil(jsonObj["thinking"] as? [String: Any])
+            try assertEqual(thinking["type"] as? String, "enabled")
+            try assertEqual(thinking["reasoning_effort"] as? String, "low")
+            let responseFormat = try assertNotNil(jsonObj["response_format"] as? [String: Any])
+            try assertEqual(responseFormat["type"] as? String, "json_object")
+
+            let decodedReq = try JSONDecoder().decode(DeepSeekChatRequest.self, from: bodyData)
+            guard case .parts(let parts) = decodedReq.messages[1].content,
+                  case .imageURL(let imageURL) = parts[1] else {
+                try fail("Expected multimodal parts for Film DNA extraction")
+            }
+            try assertEqual(imageURL.detail, .auto)
+            let dims = try assertNotNil(imageDimensions(fromJPEGDataURI: imageURL.url))
+            try assertEqual(max(dims.0, dims.1), 1024)
+
+            try assertTrue(dna.lutID.hasPrefix("dna_") && dna.lutID.count > 4)
+            try assertEqual(dna.swatches.count, 3)
+            try assertFalse(PromptBuilder.containsBannedJargon(dna.name))
+            try assertLessThanOrEqual(dna.name.count, 12)
+            try assertFalse(PromptBuilder.containsBannedJargon(dna.usageNote))
+            try assertLessThanOrEqual(dna.usageNote.count, 20)
+            try assertEqual(dna.redBand.hueShiftDegrees, 35.0, accuracy: 0.0001)
+            try assertEqual(dna.redBand.saturationDelta, 0.65, accuracy: 0.0001)
+            try assertEqual(dna.redBand.luminanceDelta, -0.35, accuracy: 0.0001)
+            try assertEqual(dna.skinProtection, 1.0, accuracy: 0.0001)
+            try assertEqual(dna.contrast, 1.45, accuracy: 0.0001)
+            try assertEqual(dna.toeLift, 0.10, accuracy: 0.0001)
+            try assertEqual(dna.shoulderRoll, 0.35, accuracy: 0.0001)
+            try assertEqual(dna.shadowTintSat, 0.45, accuracy: 0.0001)
+            try assertEqual(dna.halation, 0.60, accuracy: 0.0001)
+            try assertEqual(dna.grain, 0.35, accuracy: 0.0001)
+            try assertEqual(dna.vignette, 0.40, accuracy: 0.0001)
+            try assertEqual(dna.preferredEVBias, -1.2, accuracy: 0.0001)
+            try assertEqual(dna.preferredOpticalIntent, .starburst)
+            try assertEqual(dna.monochromeWeights.r + dna.monochromeWeights.g + dna.monochromeWeights.b, 1.0, accuracy: 0.0001)
+
+            let recipe = dna.toColorRecipe()
+            try assertEqual(recipe.film.lutID, dna.lutID)
+            let registeredID = FilmLUTEngine.compileAndRegisterFilmDNA(dna)
+            try assertEqual(registeredID, dna.lutID)
+            try assertTrue(FilmLUTEngine.isLUTRegistered(id: dna.lutID))
+
+            let collidingJSON = rawDNAJSON.replacingOccurrences(of: "bad_prefix_800t", with: "dna_neon_800t")
+            let (collidingClient, collidingHost, _) = makeMockClient { request, _ in
+                return try makeChatCompletionResponse(content: collidingJSON, url: request.url!)
+            }
+            defer { AIMockURLProtocol.unregisterHandler(for: collidingHost) }
+
+            let stockA = try await collidingClient.extractFilmDNA(referenceImageData: inputImage)
+            let stockB = try await collidingClient.extractFilmDNA(referenceImageData: inputImage)
+            try assertNotEqual(stockA.id, stockB.id)
+            try assertNotEqual(stockA.lutID, stockB.lutID)
+            try assertNotEqual(stockA.lutID, "dna_neon_800t")
+            try assertNotEqual(stockB.lutID, "dna_neon_800t")
+            try assertTrue(stockA.lutID.hasPrefix("dna_") && stockB.lutID.hasPrefix("dna_"))
         }
     }
 

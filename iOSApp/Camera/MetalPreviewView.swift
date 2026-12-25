@@ -78,6 +78,12 @@ public final class MetalPreviewRenderer: NSObject, MTKViewDelegate, @unchecked S
         var lastRenderedSequence: UInt64 = 0
         var stateDirty: Bool = false
         var recipe: ColorRecipe = .identity
+        // V3.0 off-main-thread optical develop morph state (zero Timer / CADisplayLink / SwiftUI churn).
+        var transitionFromRecipe: ColorRecipe = .identity
+        var transitionToRecipe: ColorRecipe = .identity
+        var transitionStartTime: TimeInterval = 0
+        var transitionDuration: TimeInterval = 0
+        var isTransitioningRecipe: Bool = false
         var masks: SemanticMasks?
         var virtualApertureBlurRadius: Double = 0.0
         var isGradingSuspended: Bool = false
@@ -213,15 +219,64 @@ public final class MetalPreviewRenderer: NSObject, MTKViewDelegate, @unchecked S
         }
     }
 
-    /// Updates live grading recipe applied on every rendered frame.
+    /// Updates live grading recipe immediately, cancelling any in-flight optical morph.
     public nonisolated func updateRecipe(_ recipe: ColorRecipe) {
+        let sanitized = recipe.clamped()
         stateLock.lock()
-        let changed = (state.recipe != recipe)
+        let wasTransitioning = state.isTransitioningRecipe
+        state.isTransitioningRecipe = false
+        state.transitionDuration = 0
+        let changed = wasTransitioning || (state.recipe != sanitized)
         if changed {
-            state.recipe = recipe
+            state.recipe = sanitized
             state.stateDirty = true
         }
         let allowed = changed && state.isRenderingAllowed && state.metalLayer != nil
+        stateLock.unlock()
+
+        if allowed {
+            scheduleRenderIfNeeded()
+        }
+    }
+
+    /// Smoothly morphs the live 60fps preview recipe into `target` over `duration` seconds (`easeOutCubic`)
+    /// entirely off `@MainActor` inside `metalRenderQueue` (zero `Timer`, zero `CADisplayLink`, zero SwiftUI churn!).
+    public nonisolated func animateRecipe(
+        to target: ColorRecipe,
+        duration: TimeInterval = 0.45
+    ) {
+        let sanitized = target.clamped()
+        guard duration.isFinite, duration > 0.01 else {
+            updateRecipe(sanitized)
+            return
+        }
+
+        let now = ProcessInfo.processInfo.systemUptime
+        stateLock.lock()
+        let currentVisual: ColorRecipe
+        if state.isTransitioningRecipe {
+            let elapsed = max(0.0, now - state.transitionStartTime)
+            let progress = min(max(elapsed / max(state.transitionDuration, 1e-4), 0.0), 1.0)
+            let inv = 1.0 - progress
+            let eased = 1.0 - (inv * inv * inv)
+            currentVisual = state.transitionFromRecipe.interpolated(to: state.transitionToRecipe, t: eased)
+        } else {
+            currentVisual = state.recipe
+        }
+
+        if currentVisual == sanitized && !state.isTransitioningRecipe {
+            stateLock.unlock()
+            return
+        }
+
+        state.transitionFromRecipe = currentVisual
+        state.transitionToRecipe = sanitized
+        state.transitionStartTime = now
+        state.transitionDuration = min(duration, 2.0)
+        state.isTransitioningRecipe = true
+        state.recipe = currentVisual
+        state.stateDirty = true
+        let allowed = state.isRenderingAllowed && state.metalLayer != nil
         stateLock.unlock()
 
         if allowed {
@@ -320,7 +375,9 @@ public final class MetalPreviewRenderer: NSObject, MTKViewDelegate, @unchecked S
         isMirrored: Bool
     ) {
         stateLock.lock()
-        state.recipe = recipe
+        state.isTransitioningRecipe = false
+        state.transitionDuration = 0
+        state.recipe = recipe.clamped()
         state.masks = masks
         state.virtualApertureBlurRadius = virtualApertureBlurRadius.isFinite
             ? max(0.0, min(virtualApertureBlurRadius, 30.0))
@@ -513,7 +570,7 @@ public final class MetalPreviewRenderer: NSObject, MTKViewDelegate, @unchecked S
         let shouldRender = state.isRenderingAllowed
             && state.metalLayer != nil
             && state.latestPixelBuffer != nil
-            && ((state.frameSequence != state.lastRenderedSequence) || state.stateDirty)
+            && (state.isTransitioningRecipe || (state.frameSequence != state.lastRenderedSequence) || state.stateDirty)
         stateLock.unlock()
 
         if shouldRender {
@@ -531,6 +588,7 @@ public final class MetalPreviewRenderer: NSObject, MTKViewDelegate, @unchecked S
 
         guard let commandQueue = pipeline.commandQueue else { return }
 
+        let now = ProcessInfo.processInfo.systemUptime
         stateLock.lock()
         guard state.isRenderingAllowed,
               let metalLayer = state.metalLayer,
@@ -539,6 +597,20 @@ public final class MetalPreviewRenderer: NSObject, MTKViewDelegate, @unchecked S
             return
         }
         let cachedDrawableSize = state.drawableSize
+        if state.isTransitioningRecipe {
+            let elapsed = max(0.0, now - state.transitionStartTime)
+            let progress = min(max(elapsed / max(state.transitionDuration, 1e-4), 0.0), 1.0)
+            let inv = 1.0 - progress
+            let eased = 1.0 - (inv * inv * inv)
+            if progress >= 1.0 {
+                state.recipe = state.transitionToRecipe
+                state.isTransitioningRecipe = false
+                state.transitionDuration = 0
+            } else {
+                state.recipe = state.transitionFromRecipe.interpolated(to: state.transitionToRecipe, t: eased)
+            }
+            state.stateDirty = true
+        }
         let needsDraw = (state.frameSequence != state.lastRenderedSequence) || state.stateDirty
         if !needsDraw {
             stateLock.unlock()
@@ -546,7 +618,7 @@ public final class MetalPreviewRenderer: NSObject, MTKViewDelegate, @unchecked S
         }
         let currentFrameSequence = state.frameSequence
         state.lastRenderedSequence = currentFrameSequence
-        state.stateDirty = false
+        state.stateDirty = state.isTransitioningRecipe
         let recipe = state.recipe
         let masks = state.masks
         let blurRadius = state.virtualApertureBlurRadius

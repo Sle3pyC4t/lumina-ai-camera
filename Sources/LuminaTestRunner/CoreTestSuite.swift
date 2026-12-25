@@ -386,6 +386,131 @@ public enum CoreTestSuite {
             try store.deleteDeepSeekAPIKey()
             try assertNil(try store.readDeepSeekAPIKey())
         }
+
+        runner.run("Core.ExposureSolver.testOpticalIntentAllFourCasesOniPhone18ProVariableAperture") {
+            let nightTelemetry = CameraTelemetry(
+                iso: 200,
+                shutterSeconds: 1.0 / 60.0,
+                aperture: 1.48,
+                zoomFactor: 1.0,
+                equivalentFocalLengthMM: 24
+            )
+            let starburstPlan = ExposureSolver.solve(
+                command: HardwareControlCommand(mode: .autoWithBias, opticalIntent: .starburst),
+                telemetry: nightTelemetry,
+                capabilities: .iPhone18ProMain
+            )
+            try assertEqual(starburstPlan.mode, .aperturePriority)
+            try assertEqual(starburstPlan.apertureRouting, .physical(aperture: 4.0))
+            guard case .custom(_, _, let physAp) = starburstPlan.exposure else {
+                try fail("Expected custom exposure for .starburst on variable aperture lens")
+            }
+            try assertEqual(physAp, 4.0)
+            let starburstExpectedK = ExposureSolver.targetLinearExposureFactor(telemetry: nightTelemetry, evBias: -0.30)
+            let starburstAchievedK = ExposureSolver.linearExposureFactor(
+                shutterSeconds: starburstPlan.resolvedShutterSeconds ?? 0,
+                iso: starburstPlan.resolvedISO ?? 0,
+                aperture: 4.0
+            )
+            try assertEqual(starburstAchievedK, starburstExpectedK, accuracy: 1e-6)
+
+            let indoorTelemetry = CameraTelemetry(iso: 400, shutterSeconds: 1.0 / 60.0, aperture: 1.48)
+            try assertLessThan(ExposureSolver.estimatedSceneEV100(telemetry: indoorTelemetry), 11.0)
+            let indoorSharp = ExposureSolver.solve(
+                command: HardwareControlCommand(mode: .autoWithBias, opticalIntent: .edgeToEdgeSharp),
+                telemetry: indoorTelemetry,
+                capabilities: .iPhone18ProMain
+            )
+            try assertEqual(indoorSharp.apertureRouting, .physical(aperture: 2.8))
+
+            let sunnyTelemetry = CameraTelemetry(iso: 50, shutterSeconds: 1.0 / 2000.0, aperture: 1.48)
+            try assertGreaterThanOrEqual(ExposureSolver.estimatedSceneEV100(telemetry: sunnyTelemetry), 11.0)
+            let sunnySharp = ExposureSolver.solve(
+                command: HardwareControlCommand(mode: .autoWithBias, opticalIntent: .edgeToEdgeSharp),
+                telemetry: sunnyTelemetry,
+                capabilities: .iPhone18ProMain
+            )
+            try assertEqual(sunnySharp.apertureRouting, .physical(aperture: 4.0))
+
+            let bokehPlan = ExposureSolver.solve(
+                command: HardwareControlCommand(mode: .autoWithBias, opticalIntent: .bokeh),
+                telemetry: indoorTelemetry,
+                capabilities: .iPhone18ProMain
+            )
+            try assertEqual(bokehPlan.apertureRouting, .physical(aperture: 1.48))
+            try assertEqual(bokehPlan.virtualBlurRadius, 0.0, accuracy: 1e-9)
+
+            let actionIndoor = CameraTelemetry(iso: 200, shutterSeconds: 1.0 / 120.0, aperture: 2.8)
+            let freezeIndoor = ExposureSolver.solve(
+                command: HardwareControlCommand(mode: .autoWithBias, opticalIntent: .freezeMotion),
+                telemetry: actionIndoor,
+                capabilities: .iPhone18ProMain
+            )
+            try assertEqual(freezeIndoor.mode, .shutterPriority)
+            try assertEqual(freezeIndoor.apertureRouting, .physical(aperture: 1.48))
+            try assertLessThanOrEqual(freezeIndoor.resolvedShutterSeconds ?? 1.0, 1.0 / 500.0 + 1e-9)
+            try assertEqual(freezeIndoor.exposureDeltaEV, 0.0, accuracy: 1e-3)
+
+            let freezeSunny = ExposureSolver.solve(
+                command: HardwareControlCommand(mode: .autoWithBias, opticalIntent: .freezeMotion),
+                telemetry: sunnyTelemetry,
+                capabilities: .iPhone18ProMain
+            )
+            try assertEqual(freezeSunny.mode, .shutterPriority)
+            try assertLessThan(freezeSunny.resolvedShutterSeconds ?? 1.0, 1.0 / 500.0)
+            try assertEqual(freezeSunny.exposureDeltaEV, 0.0, accuracy: 1e-3)
+
+            let explicitOverride = ExposureSolver.solve(
+                command: HardwareControlCommand(mode: .aperturePriority, targetAperture: 1.8, opticalIntent: .starburst),
+                telemetry: nightTelemetry,
+                capabilities: .iPhone18ProMain
+            )
+            try assertEqual(explicitOverride.apertureRouting, .physical(aperture: 1.8))
+        }
+
+        runner.run("Core.ExposureSolver.testOpticalIntentAllFourCasesOniPhone16FixedAperture") {
+            let telemetry = CameraTelemetry(iso: 100, shutterSeconds: 1.0 / 250.0, aperture: 1.6, equivalentFocalLengthMM: 26)
+
+            let starburst = ExposureSolver.solve(
+                command: HardwareControlCommand(mode: .autoWithBias, opticalIntent: .starburst),
+                telemetry: telemetry,
+                capabilities: .iPhone16Main
+            )
+            try assertEqual(starburst.mode, .autoWithBias)
+            try assertFalse(starburst.usesPhysicalVariableAperture)
+            try assertLessThanOrEqual(starburst.resolvedEVBias ?? 0.0, -0.35)
+
+            let bokeh = ExposureSolver.solve(
+                command: HardwareControlCommand(mode: .autoWithBias, opticalIntent: .bokeh),
+                telemetry: telemetry,
+                capabilities: .iPhone16Main
+            )
+            try assertFalse(bokeh.usesPhysicalVariableAperture)
+            try assertEqual(bokeh.resolvedPhysicalAperture, 1.6)
+            try assertGreaterThan(bokeh.virtualBlurRadius, 0.0)
+
+            let sharp = ExposureSolver.solve(
+                command: HardwareControlCommand(mode: .autoWithBias, opticalIntent: .edgeToEdgeSharp),
+                telemetry: telemetry,
+                capabilities: .iPhone16Main
+            )
+            try assertEqual(sharp.apertureRouting, .fixed(aperture: 1.6))
+            try assertEqual(sharp.virtualBlurRadius, 0.0, accuracy: 1e-9)
+
+            let freeze = ExposureSolver.solve(
+                command: HardwareControlCommand(mode: .autoWithBias, opticalIntent: .freezeMotion),
+                telemetry: telemetry,
+                capabilities: .iPhone16Main
+            )
+            try assertEqual(freeze.mode, .shutterPriority)
+            guard case .custom(let shutter, let iso, let physAp) = freeze.exposure else {
+                try fail("Expected custom exposure for .freezeMotion")
+            }
+            try assertNil(physAp)
+            try assertLessThanOrEqual(shutter, 1.0 / 500.0 + 1e-9)
+            try assertGreaterThanOrEqual(iso, CameraCapabilityProfile.iPhone16Main.minISO)
+            try assertEqual(freeze.exposureDeltaEV, 0.0, accuracy: 1e-3)
+        }
     }
 
     // MARK: - ColorRecipeCodec Tests (8)
@@ -996,6 +1121,325 @@ public enum CoreTestSuite {
             let encodedSelection = try encoder.encode(selection)
             let decodedSelection = try decoder.decode(UserSubjectSelection.self, from: encodedSelection)
             try assertEqual(decodedSelection, selection)
+        }
+
+        runner.run("Core.V30Models.testOpticalIntentResilientDecodingAndLabels") {
+            struct Wrapper: Codable {
+                var intent: OpticalIntent?
+                init(from decoder: Decoder) throws {
+                    let c = try decoder.container(keyedBy: CodingKeys.self)
+                    self.intent = try? c.decodeIfPresent(OpticalIntent.self, forKey: .intent)
+                }
+                enum CodingKeys: String, CodingKey { case intent }
+            }
+
+            try assertEqual(OpticalIntent.bokeh.displayLabel, "奶油虚化")
+            try assertEqual(OpticalIntent.starburst.displayLabel, "光学星芒")
+            try assertEqual(OpticalIntent.edgeToEdgeSharp.displayLabel, "全景清晰")
+            try assertEqual(OpticalIntent.freezeMotion.displayLabel, "凝结瞬间")
+
+            let cases: [(String, OpticalIntent?)] = [
+                (#"{"intent":"bokeh"}"#, .bokeh),
+                (#"{"intent":"STARBURST"}"#, .starburst),
+                (#"{"intent":"edge_to_edge_sharp"}"#, .edgeToEdgeSharp),
+                (#"{"intent":"freeze-motion"}"#, .freezeMotion),
+                (#"{"intent":"unknown_optical_mode"}"#, nil),
+                (#"{"intent":null}"#, nil)
+            ]
+            for (json, expected) in cases {
+                let decoded = try decoder.decode(Wrapper.self, from: Data(json.utf8))
+                try assertEqual(decoded.intent, expected)
+            }
+
+            let cmd = try decoder.decode(
+                HardwareControlCommand.self,
+                from: Data(#"{"mode":"autoWithBias","opticalIntent":"edge_to_edge_sharp"}"#.utf8)
+            )
+            try assertEqual(cmd.opticalIntent, .edgeToEdgeSharp)
+
+            let unknownCmd = try decoder.decode(
+                HardwareControlCommand.self,
+                from: Data(#"{"mode":"autoWithBias","opticalIntent":"laser_beam"}"#.utf8)
+            )
+            try assertNil(unknownCmd.opticalIntent)
+        }
+
+        runner.run("Core.V30Models.testCinemaLookDirectiveCodecClampingAndToColorRecipe") {
+            let json = """
+            {
+              "lutID": "cinestill_800t",
+              "lutIntensity": 1.4,
+              "halation": 0.9,
+              "grain": 0.8,
+              "exposureDelta": -2.5,
+              "contrast": 1.9,
+              "highlightsDelta": -0.95,
+              "shadowsDelta": 0.8,
+              "temperatureDelta": 3000,
+              "tintDelta": -90,
+              "vibrance": 0.9,
+              "vignette": 0.8,
+              "moodCaption": "这是一个超过十六个字的超长电影感氛围描述文案测试"
+            }
+            """
+            let clamped = try decoder.decode(CinemaLookDirective.self, from: Data(json.utf8)).clamped()
+            try assertEqual(clamped.lutID, "cinestill_800t")
+            try assertEqual(clamped.lutIntensity, 1.0, accuracy: 1e-6)
+            try assertEqual(clamped.halation, 0.65, accuracy: 1e-6)
+            try assertEqual(clamped.grain, 0.35, accuracy: 1e-6)
+            try assertEqual(clamped.exposureDelta, -1.2, accuracy: 1e-6)
+            try assertEqual(clamped.contrast, 1.30, accuracy: 1e-6)
+            try assertEqual(clamped.highlightsDelta, -0.65, accuracy: 1e-6)
+            try assertEqual(clamped.shadowsDelta, 0.45, accuracy: 1e-6)
+            try assertEqual(clamped.temperatureDelta, 1200.0, accuracy: 1e-6)
+            try assertEqual(clamped.tintDelta, -35.0, accuracy: 1e-6)
+            try assertEqual(clamped.vibrance, 0.35, accuracy: 1e-6)
+            try assertEqual(clamped.vignette, 0.45, accuracy: 1e-6)
+            try assertEqual(clamped.moodCaption.count, 16)
+
+            let recipe = clamped.toColorRecipe()
+            try assertEqual(recipe.styleName, clamped.moodCaption)
+            try assertEqual(recipe.film.lutID, "cinestill_800t")
+            try assertEqual(recipe.film.lutIntensity, 1.0, accuracy: 1e-6)
+            try assertEqual(recipe.film.halationAmount, 0.65, accuracy: 1e-6)
+            try assertEqual(recipe.film.grainAmount, 0.35, accuracy: 1e-6)
+            try assertEqual(recipe.film.vignetteIntensity, 0.45, accuracy: 1e-6)
+            try assertEqual(recipe.global.exposure, -1.2, accuracy: 1e-6)
+            try assertEqual(recipe.global.contrast, 1.30, accuracy: 1e-6)
+
+            let noLUT = CinemaLookDirective(lutID: "  ", lutIntensity: 0.7, moodCaption: "素净日光").toColorRecipe()
+            try assertNil(noLUT.film.lutID)
+            try assertEqual(noLUT.styleName, "素净日光")
+        }
+
+        runner.run("Core.V30Models.testHiddenFrameSuggestionZoomSnapAndRejection") {
+            let zooms = [0.5, 1.0, 2.0, 4.0, 8.0]
+            let validJSON = """
+            {
+              "box": { "x": 0.20, "y": 0.30, "w": 0.55, "h": 0.25 },
+              "recommendedZoom": 3.2,
+              "recommendedAspect": "2.39:1",
+              "tag": "四倍超长电影画幅标签超限",
+              "reasonShort": "夕阳斜照在窗框上形成超长电影构图说明"
+            }
+            """
+            let decoded = try decoder.decode(HiddenFrameSuggestion.self, from: Data(validJSON.utf8))
+            let snapped = try assertNotNil(decoded.clamped(availableZoomFactors: zooms))
+            try assertEqual(snapped.recommendedZoom, 4.0, accuracy: 1e-6)
+            try assertEqual(snapped.recommendedAspect, .ratio239x100)
+            try assertEqual(snapped.tag.count, 12)
+            try assertEqual(snapped.reasonShort.count, 14)
+
+            let wideCinema = HiddenFrameSuggestion(
+                box: NormalizedRect(x: 0.02, y: 0.30, w: 0.95, h: 0.40),
+                recommendedZoom: 1.0,
+                recommendedAspect: .ratio239x100,
+                tag: "2.39电影宽银幕",
+                reasonShort: "裁掉杂乱天与地"
+            )
+            _ = try assertNotNil(wideCinema.clamped(availableZoomFactors: zooms))
+
+            let tinyBox = HiddenFrameSuggestion(box: NormalizedRect(x: 0.4, y: 0.4, w: 0.12, h: 0.30), recommendedZoom: 4.0)
+            try assertNil(tinyBox.clamped(availableZoomFactors: zooms))
+
+            let flatBox = HiddenFrameSuggestion(box: NormalizedRect(x: 0.2, y: 0.4, w: 0.50, h: 0.10), recommendedZoom: 2.0)
+            try assertNil(flatBox.clamped(availableZoomFactors: zooms))
+
+            let fullBox = HiddenFrameSuggestion(box: NormalizedRect(x: 0.02, y: 0.02, w: 0.95, h: 0.95), recommendedZoom: 1.0)
+            try assertNil(fullBox.clamped(availableZoomFactors: zooms))
+            try assertNil(decoded.clamped(availableZoomFactors: []))
+
+            let v3DecisionJSON = """
+            {
+              "sceneType": "night_street",
+              "compositionScore": 84,
+              "hardware": { "mode": "autoWithBias", "opticalIntent": "starburst" },
+              "cinemaLook": { "lutID": "cinestill_800t", "lutIntensity": 0.85, "halation": 0.32, "moodCaption": "雨夜青橙 · 压光留霓虹" },
+              "hiddenFrame": { "box": { "x": 0.3, "y": 0.25, "w": 0.4, "h": 0.35 }, "recommendedZoom": 2.0, "recommendedAspect": "16:9", "tag": "2× 霓虹切片", "reasonShort": "避开地面积水杂光" }
+            }
+            """
+            let v3Decision = try decoder.decode(DirectorDecision.self, from: Data(v3DecisionJSON.utf8)).clamped()
+            try assertEqual(v3Decision.hardware.opticalIntent, .starburst)
+            try assertEqual(v3Decision.cinemaLook?.lutID, "cinestill_800t")
+            try assertEqual(v3Decision.cinemaLook?.moodCaption, "雨夜青橙 · 压光留霓虹")
+            try assertEqual(v3Decision.hiddenFrame?.recommendedAspect, .ratio16x9)
+            try assertEqual(v3Decision.hiddenFrame?.recommendedZoom, 2.0)
+        }
+
+        runner.run("Core.V30Models.testMasterContactSheetFilmDNAAndPresetDNARoundTrip") {
+            let sheetJSON = """
+            {
+              "curatorNote": "三版分别呈现日光纪实、电影宽银幕与银盐黑白",
+              "variants": [
+                {
+                  "id": "v1",
+                  "title": "境一 · 午后胶片",
+                  "subtitle": "柔和暖光留白",
+                  "aspectBadge": "",
+                  "recipe": {
+                    "styleName": "午后胶片",
+                    "film": { "lutID": "kodak_portra_400", "lutIntensity": 0.9 },
+                    "geometry": { "aspectRatio": "3:2" }
+                  }
+                },
+                {
+                  "title": "",
+                  "subtitle": "雨夜霓虹",
+                  "aspectBadge": "2.39:1",
+                  "recipe": {
+                    "styleName": "夜色青橙",
+                    "global": { "exposure": 99.0 },
+                    "geometry": { "aspectRatio": "2.39:1" }
+                  }
+                }
+              ]
+            }
+            """
+            let sheet = try decoder.decode(MasterContactSheetResult.self, from: Data(sheetJSON.utf8)).clamped()
+            try assertEqual(sheet.variants.count, 2)
+            try assertEqual(sheet.variants[0].id, "v1")
+            try assertEqual(sheet.variants[0].aspectBadge, "3:2")
+            try assertEqual(sheet.variants[1].title, "夜色青橙")
+            try assertEqual(sheet.variants[1].recipe.global.exposure, 3.0, accuracy: 1e-6)
+            try assertFalse(sheet.variants[1].id.isEmpty)
+
+            let dnaJSON = """
+            {
+              "id": "conv800",
+              "name": "深宵便利店800T超过十四个字会被截断",
+              "usageNote": "适合夜晚霓虹街景与雨后反光路面超过二十四个字截断测试",
+              "swatches": [{ "r": 1.5, "g": -0.2, "b": 0.4 }],
+              "redBand": { "hueShiftDegrees": 80, "saturationDelta": 2.0, "luminanceDelta": -1.0 },
+              "skinProtection": 1.8,
+              "contrast": 2.5,
+              "pivot": 0.1,
+              "toeLift": 0.5,
+              "shoulderRoll": 0.9,
+              "isMonochrome": true,
+              "monochromeWeights": { "r": 0.6, "g": 0.6, "b": 0.0 },
+              "shadowTintHue": 420,
+              "shadowTintSat": 0.9,
+              "highlightTintHue": -30,
+              "highlightTintSat": 0.8,
+              "halation": 0.95,
+              "grain": 0.7,
+              "vignette": 0.9,
+              "preferredEVBias": -2.5,
+              "preferredOpticalIntent": "starburst"
+            }
+            """
+            let dna = try decoder.decode(FilmDNARecipe.self, from: Data(dnaJSON.utf8)).clamped()
+            try assertEqual(dna.id, "conv800")
+            try assertEqual(dna.lutID, "dna_conv800")
+            try assertEqual(dna.name.count, 14)
+            try assertEqual(dna.usageNote.count, 24)
+            try assertEqual(dna.swatches.count, 3)
+            try assertEqual(dna.swatches[0], FilmDNASwatch(r: 1.0, g: 0.0, b: 0.4))
+            try assertEqual(dna.redBand.hueShiftDegrees, 35.0, accuracy: 1e-6)
+            try assertEqual(dna.redBand.saturationDelta, 0.65, accuracy: 1e-6)
+            try assertEqual(dna.redBand.luminanceDelta, -0.35, accuracy: 1e-6)
+            try assertEqual(dna.skinProtection, 1.0, accuracy: 1e-6)
+            try assertEqual(dna.contrast, 1.45, accuracy: 1e-6)
+            try assertEqual(dna.pivot, 0.25, accuracy: 1e-6)
+            try assertEqual(dna.toeLift, 0.10, accuracy: 1e-6)
+            try assertEqual(dna.shoulderRoll, 0.35, accuracy: 1e-6)
+            try assertTrue(dna.isMonochrome)
+            let weightSum = dna.monochromeWeights.r + dna.monochromeWeights.g + dna.monochromeWeights.b
+            try assertEqual(weightSum, 1.0, accuracy: 1e-6)
+            try assertEqual(dna.monochromeWeights.r, 0.5, accuracy: 1e-6)
+            try assertEqual(dna.monochromeWeights.g, 0.5, accuracy: 1e-6)
+            try assertEqual(dna.shadowTintHue, 360.0, accuracy: 1e-6)
+            try assertEqual(dna.shadowTintSat, 0.45, accuracy: 1e-6)
+            try assertEqual(dna.highlightTintHue, 0.0, accuracy: 1e-6)
+            try assertEqual(dna.highlightTintSat, 0.45, accuracy: 1e-6)
+            try assertEqual(dna.halation, 0.60, accuracy: 1e-6)
+            try assertEqual(dna.grain, 0.35, accuracy: 1e-6)
+            try assertEqual(dna.vignette, 0.40, accuracy: 1e-6)
+            try assertEqual(dna.preferredEVBias, -1.2, accuracy: 1e-6)
+            try assertEqual(dna.preferredOpticalIntent, .starburst)
+            try assertEqual(FilmDNASwatch(r: 0, g: 0, b: 0).normalizedWeights(), .defaultMonochromeWeights)
+
+            let monoRecipe = dna.toColorRecipe()
+            try assertEqual(monoRecipe.film.lutID, "dna_conv800")
+            try assertEqual(monoRecipe.film.lutIntensity, 1.0, accuracy: 1e-6)
+            try assertEqual(monoRecipe.film.halationAmount, 0.0, accuracy: 1e-6)
+            try assertEqual(monoRecipe.film.grainAmount, 0.35, accuracy: 1e-6)
+            try assertEqual(monoRecipe.film.vignetteIntensity, 0.40, accuracy: 1e-6)
+            try assertEqual(monoRecipe.global, .identity)
+
+            var colorDNA = dna
+            colorDNA.isMonochrome = false
+            let colorRecipe = colorDNA.toColorRecipe()
+            try assertEqual(colorRecipe.film.lutID, "dna_conv800")
+            try assertEqual(colorRecipe.film.lutIntensity, 0.92, accuracy: 1e-6)
+            try assertEqual(colorRecipe.film.halationAmount, 0.60, accuracy: 1e-6)
+            try assertEqual(colorRecipe.film.grainAmount, 0.35, accuracy: 1e-6)
+            try assertEqual(colorRecipe.film.vignetteIntensity, 0.40, accuracy: 1e-6)
+            try assertEqual(colorRecipe.global, .identity)
+
+            let dnaPreset = UserPresetDTO(name: dna.name, recipe: monoRecipe, isPinnedToViewfinder: true, filmDNA: dna)
+            let encodedPreset = try encoder.encode(dnaPreset)
+            let decodedPreset = try decoder.decode(UserPresetDTO.self, from: encodedPreset)
+            try assertEqual(decodedPreset.filmDNA, dna)
+            try assertEqual(decodedPreset.recipe.film.lutID, "dna_conv800")
+        }
+
+        runner.run("Core.ColorRecipe.testInterpolatedToOtherSmoothLUTTransitions") {
+            let recipeA = ColorRecipe(
+                styleName: "日落暖金",
+                global: GlobalAdjustments(exposure: 0.4, contrast: 1.20, temperatureDelta: 400),
+                splitTone: SplitToneAdjustments(shadowHue: 350, shadowSaturation: 0.20, highlightHue: 30, highlightSaturation: 0.10, balance: -0.2),
+                film: FilmAdjustments(grainAmount: 0.20, grainSize: 1.20, halationAmount: 0.40, vignetteIntensity: 0.30, lutID: "kodak_portra_400", lutIntensity: 0.80)
+            )
+            let recipeB = ColorRecipe(
+                styleName: "夜色青橙",
+                global: GlobalAdjustments(exposure: -0.4, contrast: 1.00, temperatureDelta: -400),
+                splitTone: SplitToneAdjustments(shadowHue: 10, shadowSaturation: 0.40, highlightHue: 210, highlightSaturation: 0.20, balance: 0.4),
+                film: FilmAdjustments(grainAmount: 0.10, grainSize: 1.00, halationAmount: 0.10, vignetteIntensity: 0.10, lutID: "cinestill_800t", lutIntensity: 1.00)
+            )
+
+            let n0 = ColorRecipe.identity.interpolated(to: recipeA, t: 0.0)
+            let n25 = ColorRecipe.identity.interpolated(to: recipeA, t: 0.25)
+            let n50 = ColorRecipe.identity.interpolated(to: recipeA, t: 0.50)
+            let n75 = ColorRecipe.identity.interpolated(to: recipeA, t: 0.75)
+            let n100 = ColorRecipe.identity.interpolated(to: recipeA, t: 1.0)
+            try assertEqual(n0, .identity)
+            try assertEqual(n25.film.lutID, "kodak_portra_400")
+            try assertEqual(n25.film.lutIntensity, 0.20, accuracy: 1e-6)
+            try assertEqual(n50.film.lutID, "kodak_portra_400")
+            try assertEqual(n50.film.lutIntensity, 0.40, accuracy: 1e-6)
+            try assertEqual(n75.film.lutID, "kodak_portra_400")
+            try assertEqual(n75.film.lutIntensity, 0.60, accuracy: 1e-6)
+            try assertEqual(n100, recipeA)
+            try assertEqual(n50.global.exposure, 0.20, accuracy: 1e-6)
+            try assertEqual(n50.global.contrast, 1.10, accuracy: 1e-6)
+            try assertEqual(n50.splitTone.shadowHue, 350.0, accuracy: 1e-6)
+
+            let back25 = recipeA.interpolated(to: .identity, t: 0.25)
+            let back75 = recipeA.interpolated(to: .identity, t: 0.75)
+            try assertEqual(back25.film.lutID, "kodak_portra_400")
+            try assertEqual(back25.film.lutIntensity, 0.60, accuracy: 1e-6)
+            try assertEqual(back75.film.lutID, "kodak_portra_400")
+            try assertEqual(back75.film.lutIntensity, 0.20, accuracy: 1e-6)
+
+            let ab25 = recipeA.interpolated(to: recipeB, t: 0.25)
+            let ab50 = recipeA.interpolated(to: recipeB, t: 0.50)
+            let ab75 = recipeA.interpolated(to: recipeB, t: 0.75)
+            try assertEqual(ab25.film.lutID, "kodak_portra_400")
+            try assertEqual(ab25.film.lutIntensity, 0.40, accuracy: 1e-6)
+            try assertEqual(ab50.film.lutID, "cinestill_800t")
+            try assertEqual(ab50.film.lutIntensity, 0.0, accuracy: 1e-6)
+            try assertEqual(ab75.film.lutID, "cinestill_800t")
+            try assertEqual(ab75.film.lutIntensity, 0.50, accuracy: 1e-6)
+            try assertEqual(ab50.splitTone.shadowHue, 0.0, accuracy: 1e-6)
+            try assertEqual(ab50.global.exposure, 0.0, accuracy: 1e-6)
+            try assertEqual(ab50.global.temperatureDelta, 0.0, accuracy: 1e-6)
+
+            var recipeAStrong = recipeA
+            recipeAStrong.film.lutIntensity = 1.0
+            let sameMid = recipeA.interpolated(to: recipeAStrong, t: 0.5)
+            try assertEqual(sameMid.film.lutID, "kodak_portra_400")
+            try assertEqual(sameMid.film.lutIntensity, 0.90, accuracy: 1e-6)
         }
     }
 

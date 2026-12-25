@@ -50,6 +50,13 @@ public enum FilmLUTEngine {
             tables[id] = (dimension, data)
             lock.unlock()
         }
+
+        func contains(id: String) -> Bool {
+            lock.lock()
+            let exists = tables[id] != nil
+            lock.unlock()
+            return exists
+        }
     }
 
     private static let cache = LUTCache()
@@ -61,6 +68,211 @@ public enum FilmLUTEngine {
     /// Returns all supported built-in 3D LUT identifiers.
     public static var builtInIDs: [String] {
         BuiltInFilmLUT.allCases.map(\.rawValue)
+    }
+
+    /// Returns `true` if `id` is a built-in film LUT or a currently registered custom / Film DNA LUT.
+    public static func isLUTRegistered(id: String) -> Bool {
+        let trimmed = id.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        if BuiltInFilmLUT(rawValue: trimmed) != nil {
+            return true
+        }
+        return cache.contains(id: trimmed)
+    }
+
+    /// Compiles any `FilmDNARecipe` into a deterministic 33×33×33 Display P3 3D Color Cube (`RGBAf`).
+    ///
+    /// Applies smooth cosine-squared 6-band HSL sculpting with skin-tone protection, perceptual
+    /// film S-curve (`contrast`, `pivot`, `toeLift`, `shoulderRoll`), balanced shadow/highlight
+    /// split-toning, or silver-halide optical channel mixing when `isMonochrome == true`.
+    public static func compileFilmDNA(_ dna: FilmDNARecipe) -> (dimension: Int, data: Data) {
+        let clamped = dna.clamped()
+        let n = cubeDimension
+        var buffer = [Float](repeating: 0, count: n * n * n * 4)
+        let denom = Double(n - 1)
+
+        // Precompute split-tone zero-luma chroma vectors and monochrome weights outside the 33³ loop.
+        let monoWeights = clamped.monochromeWeights.normalizedWeights()
+        let shadowRGB = hueToRGB(degrees: clamped.shadowTintHue)
+        let shadowLuma = displayP3Luma(r: shadowRGB.r, g: shadowRGB.g, b: shadowRGB.b)
+        let sDR = shadowRGB.r - shadowLuma
+        let sDG = shadowRGB.g - shadowLuma
+        let sDB = shadowRGB.b - shadowLuma
+
+        let highlightRGB = hueToRGB(degrees: clamped.highlightTintHue)
+        let highlightLuma = displayP3Luma(r: highlightRGB.r, g: highlightRGB.g, b: highlightRGB.b)
+        let hDR = highlightRGB.r - highlightLuma
+        let hDG = highlightRGB.g - highlightLuma
+        let hDB = highlightRGB.b - highlightLuma
+
+        let effectiveShoulder = clamped.shoulderRoll * 0.22
+        let highlightWarmth = smoothHueMask(hue: clamped.highlightTintHue, center: 34.0, halfWidth: 36.0)
+        // Strongly suppress non-warm (green/cyan/blue/magenta) highlight tint over lit human faces while
+        // still allowing tasteful golden sunlight warmth on portrait highlights.
+        let highlightSkinAttenFactor = 0.82 - 0.35 * highlightWarmth
+        let maxNegativeShadowChroma = max(max(-sDR, max(-sDG, -sDB)), 0.01)
+
+        let red = clamped.redBand
+        let orange = clamped.orangeBand
+        let yellow = clamped.yellowBand
+        let green = clamped.greenBand
+        let cyan = clamped.cyanBand
+        let blue = clamped.blueBand
+
+        var offset = 0
+        // Core Image CIColorCubeWithColorSpace ordering: R fastest, G middle, B slowest.
+        for bIdx in 0..<n {
+            let b = Double(bIdx) / denom
+            for gIdx in 0..<n {
+                let g = Double(gIdx) / denom
+                for rIdx in 0..<n {
+                    let r = Double(rIdx) / denom
+
+                    let out: (r: Double, g: Double, b: Double)
+                    if clamped.isMonochrome {
+                        let hsl = rgbToHSL(r: r, g: g, b: b)
+                        let wRed = smoothHueMask(hue: hsl.h, center: 0.0, halfWidth: 38.0)
+                        let wOrange = smoothHueMask(hue: hsl.h, center: 30.0, halfWidth: 28.0)
+                        let wYellow = smoothHueMask(hue: hsl.h, center: 60.0, halfWidth: 32.0)
+                        let wGreen = smoothHueMask(hue: hsl.h, center: 120.0, halfWidth: 52.0)
+                        let wCyan = smoothHueMask(hue: hsl.h, center: 180.0, halfWidth: 40.0)
+                        let wBlue = smoothHueMask(hue: hsl.h, center: 240.0, halfWidth: 64.0)
+                        let wSum = max(1.0, wRed + wOrange + wYellow + wGreen + wCyan + wBlue)
+
+                        let bandLum = (
+                            wRed * red.luminanceDelta
+                            + wOrange * orange.luminanceDelta
+                            + wYellow * yellow.luminanceDelta
+                            + wGreen * green.luminanceDelta
+                            + wCyan * cyan.luminanceDelta
+                            + wBlue * blue.luminanceDelta
+                        ) / wSum
+
+                        let baseMono = monoWeights.r * r + monoWeights.g * g + monoWeights.b * b
+                        let filteredMono = clamp(baseMono + bandLum * hsl.s * 0.35, 0.0, 1.0)
+                        let finalLuma = filmToneCurve(
+                            filteredMono,
+                            contrast: clamped.contrast,
+                            pivot: clamped.pivot,
+                            toeLift: clamped.toeLift,
+                            shoulderRoll: effectiveShoulder
+                        )
+                        out = (finalLuma, finalLuma, finalLuma)
+                    } else {
+                        let hsl = rgbToHSL(r: r, g: g, b: b)
+                        let skinW = skinMask(h: hsl.h, r: r, g: g, b: b, l: hsl.l)
+                        let skinProtect = skinW * clamped.skinProtection
+                        let hueSatAtten = 1.0 - 0.85 * skinProtect
+
+                        let wRed = smoothHueMask(hue: hsl.h, center: 0.0, halfWidth: 38.0)
+                        let wOrange = smoothHueMask(hue: hsl.h, center: 30.0, halfWidth: 28.0)
+                        let wYellow = smoothHueMask(hue: hsl.h, center: 60.0, halfWidth: 32.0)
+                        let wGreen = smoothHueMask(hue: hsl.h, center: 120.0, halfWidth: 52.0)
+                        let wCyan = smoothHueMask(hue: hsl.h, center: 180.0, halfWidth: 40.0)
+                        let wBlue = smoothHueMask(hue: hsl.h, center: 240.0, halfWidth: 64.0)
+                        let wSum = max(1.0, wRed + wOrange + wYellow + wGreen + wCyan + wBlue)
+
+                        let hueShift = (
+                            wRed * red.hueShiftDegrees
+                            + wOrange * orange.hueShiftDegrees
+                            + wYellow * yellow.hueShiftDegrees
+                            + wGreen * green.hueShiftDegrees
+                            + wCyan * cyan.hueShiftDegrees
+                            + wBlue * blue.hueShiftDegrees
+                        ) / wSum
+
+                        let satDelta = (
+                            wRed * red.saturationDelta
+                            + wOrange * orange.saturationDelta
+                            + wYellow * yellow.saturationDelta
+                            + wGreen * green.saturationDelta
+                            + wCyan * cyan.saturationDelta
+                            + wBlue * blue.saturationDelta
+                        ) / wSum
+
+                        let lumDelta = (
+                            wRed * red.luminanceDelta
+                            + wOrange * orange.luminanceDelta
+                            + wYellow * yellow.luminanceDelta
+                            + wGreen * green.luminanceDelta
+                            + wCyan * cyan.luminanceDelta
+                            + wBlue * blue.luminanceDelta
+                        ) / wSum
+
+                        let sculptedH = hsl.h + hueShift * hueSatAtten
+                        let sculptedS = clamp(hsl.s * (1.0 + satDelta * hueSatAtten), 0.0, 1.0)
+                        let sculptedL = clamp(hsl.l + lumDelta * hsl.s * 0.45 * (1.0 - 0.50 * skinProtect), 0.0, 1.0)
+                        let sculpted = hslToRGB(h: sculptedH, s: sculptedS, l: sculptedL)
+
+                        var outR = filmToneCurve(
+                            sculpted.r,
+                            contrast: clamped.contrast,
+                            pivot: clamped.pivot,
+                            toeLift: clamped.toeLift,
+                            shoulderRoll: effectiveShoulder
+                        )
+                        var outG = filmToneCurve(
+                            sculpted.g,
+                            contrast: clamped.contrast,
+                            pivot: clamped.pivot,
+                            toeLift: clamped.toeLift,
+                            shoulderRoll: effectiveShoulder
+                        )
+                        var outB = filmToneCurve(
+                            sculpted.b,
+                            contrast: clamped.contrast,
+                            pivot: clamped.pivot,
+                            toeLift: clamped.toeLift,
+                            shoulderRoll: effectiveShoulder
+                        )
+
+                        if clamped.shadowTintSat > 0.0005 || clamped.highlightTintSat > 0.0005 {
+                            let luma = displayP3Luma(r: outR, g: outG, b: outB)
+                            // Continuous smoothstep gate on deep blacks (eliminates binary toeLift discontinuity)
+                            // + safe floor bound so shadow split-toning can never zero-clip a channel into neon cyan.
+                            let blackAnchor = smoothstep(edge0: 0.015, edge1: 0.11, x: luma)
+                            let whiteAnchor = smoothstep(edge0: 0.96, edge1: 0.87, x: luma)
+
+                            let shadowW = smoothstep(edge0: 0.52, edge1: 0.05, x: luma)
+                                * blackAnchor
+                                * (1.0 - 0.72 * skinProtect)
+                            let highlightW = smoothstep(edge0: 0.46, edge1: 0.88, x: luma)
+                                * whiteAnchor
+                                * (1.0 - highlightSkinAttenFactor * skinProtect)
+
+                            let rawShadowScale = shadowW * clamped.shadowTintSat * 0.30
+                            let maxSafeShadowScale = (luma * 0.65) / maxNegativeShadowChroma
+                            let shadowScale = min(rawShadowScale, maxSafeShadowScale)
+                            let highlightScale = highlightW * clamped.highlightTintSat * 0.30
+
+                            outR = clamp(outR + sDR * shadowScale + hDR * highlightScale, 0.0, 1.0)
+                            outG = clamp(outG + sDG * shadowScale + hDG * highlightScale, 0.0, 1.0)
+                            outB = clamp(outB + sDB * shadowScale + hDB * highlightScale, 0.0, 1.0)
+                        }
+                        out = (outR, outG, outB)
+                    }
+
+                    buffer[offset] = Float(clamp(out.r, 0.0, 1.0))
+                    buffer[offset + 1] = Float(clamp(out.g, 0.0, 1.0))
+                    buffer[offset + 2] = Float(clamp(out.b, 0.0, 1.0))
+                    buffer[offset + 3] = 1.0
+                    offset += 4
+                }
+            }
+        }
+
+        let data = buffer.withUnsafeBufferPointer { Data(buffer: $0) }
+        return (dimension: n, data: data)
+    }
+
+    /// Compiles a `FilmDNARecipe` into a 33×33×33 Display P3 3D LUT, registers it thread-safely
+    /// under `dna.lutID` for immediate 60fps preview & export, and returns the registered `lutID`.
+    @discardableResult
+    public static func compileAndRegisterFilmDNA(_ dna: FilmDNARecipe) -> String {
+        let clamped = dna.clamped()
+        let compiled = compileFilmDNA(clamped)
+        registerCustomLUT(id: clamped.lutID, dimension: compiled.dimension, data: compiled.data)
+        return clamped.lutID
     }
 
     /// Registers a parsed custom 3D LUT under `id` so `applyLUT(id:...)` can render it at 60fps.
@@ -405,7 +617,7 @@ public enum FilmLUTEngine {
 
     private static func evaluateFujiClassicChrome(r: Double, g: Double, b: Double) -> (r: Double, g: Double, b: Double) {
         let hsl = rgbToHSL(r: r, g: g, b: b)
-        let skinW = skinMask(h: hsl.h, s: hsl.s, l: hsl.l)
+        let skinW = skinMask(h: hsl.h, r: r, g: g, b: b, l: hsl.l)
         let greenW = smoothHueMask(hue: hsl.h, center: 120.0, halfWidth: 50.0)
         let blueSkyW = smoothHueMask(hue: hsl.h, center: 218.0, halfWidth: 42.0)
         let redW = smoothHueMask(hue: hsl.h, center: 0.0, halfWidth: 24.0) * (1.0 - 0.85 * skinW)
@@ -461,7 +673,7 @@ public enum FilmLUTEngine {
 
     private static func evaluateKodakPortra400(r: Double, g: Double, b: Double) -> (r: Double, g: Double, b: Double) {
         let hsl = rgbToHSL(r: r, g: g, b: b)
-        let skinW = skinMask(h: hsl.h, s: hsl.s, l: hsl.l)
+        let skinW = skinMask(h: hsl.h, r: r, g: g, b: b, l: hsl.l)
         let blueW = smoothHueMask(hue: hsl.h, center: 218.0, halfWidth: 44.0)
         let greenW = smoothHueMask(hue: hsl.h, center: 120.0, halfWidth: 42.0)
         let redW = smoothHueMask(hue: hsl.h, center: 2.0, halfWidth: 20.0) * (1.0 - 0.75 * skinW)
@@ -513,7 +725,7 @@ public enum FilmLUTEngine {
 
     private static func evaluateRicohPositive(r: Double, g: Double, b: Double) -> (r: Double, g: Double, b: Double) {
         let hsl = rgbToHSL(r: r, g: g, b: b)
-        let skinW = skinMask(h: hsl.h, s: hsl.s, l: hsl.l)
+        let skinW = skinMask(h: hsl.h, r: r, g: g, b: b, l: hsl.l)
         let redW = smoothHueMask(hue: hsl.h, center: 0.0, halfWidth: 24.0) * (1.0 - 0.75 * skinW)
         let yellowMudW = smoothHueMask(hue: hsl.h, center: 68.0, halfWidth: 24.0) * (1.0 - 0.60 * skinW)
         let greenW = smoothHueMask(hue: hsl.h, center: 132.0, halfWidth: 36.0)
@@ -563,7 +775,7 @@ public enum FilmLUTEngine {
 
     private static func evaluateCineStill800T(r: Double, g: Double, b: Double) -> (r: Double, g: Double, b: Double) {
         let hsl = rgbToHSL(r: r, g: g, b: b)
-        let skinW = skinMask(h: hsl.h, s: hsl.s, l: hsl.l)
+        let skinW = skinMask(h: hsl.h, r: r, g: g, b: b, l: hsl.l)
         let greenW = smoothHueMask(hue: hsl.h, center: 122.0, halfWidth: 48.0)
         let blueW = smoothHueMask(hue: hsl.h, center: 215.0, halfWidth: 44.0)
         let warmW = smoothHueMask(hue: hsl.h, center: 35.0, halfWidth: 30.0)
@@ -619,7 +831,7 @@ public enum FilmLUTEngine {
 
     private static func evaluateLeicaMonochrom(r: Double, g: Double, b: Double) -> (r: Double, g: Double, b: Double) {
         let hsl = rgbToHSL(r: r, g: g, b: b)
-        let skinW = skinMask(h: hsl.h, s: hsl.s, l: hsl.l)
+        let skinW = skinMask(h: hsl.h, r: r, g: g, b: b, l: hsl.l)
         let blueSkyW = smoothHueMask(hue: hsl.h, center: 220.0, halfWidth: 42.0)
 
         // True red-orange optical filter channel mixer (0.42 R + 0.50 G + 0.08 B):
@@ -673,6 +885,21 @@ public enum FilmLUTEngine {
         0.22897456 * r + 0.69173852 * g + 0.07928691 * b
     }
 
+    private static func hueToRGB(degrees: Double) -> (r: Double, g: Double, b: Double) {
+        var h = degrees.truncatingRemainder(dividingBy: 360.0)
+        if h < 0 { h += 360.0 }
+        let sector = h / 60.0
+        let x = 1.0 - abs(sector.truncatingRemainder(dividingBy: 2.0) - 1.0)
+        switch sector {
+        case 0..<1: return (1, x, 0)
+        case 1..<2: return (x, 1, 0)
+        case 2..<3: return (0, 1, x)
+        case 3..<4: return (0, x, 1)
+        case 4..<5: return (x, 0, 1)
+        default:    return (1, 0, x)
+        }
+    }
+
     private static func smoothstep(edge0: Double, edge1: Double, x: Double) -> Double {
         if abs(edge1 - edge0) < 1e-9 {
             return x >= edge1 ? 1.0 : 0.0
@@ -691,11 +918,16 @@ public enum FilmLUTEngine {
         return 0.5 * (1.0 + cos(.pi * dist / halfWidth))
     }
 
-    /// Smooth skin-tone protection mask covering realistic human skin hues (`~8°–42°`), moderate saturation, and mid-upper luma.
-    private static func skinMask(h: Double, s: Double, l: Double) -> Double {
-        let hueW = smoothHueMask(hue: h, center: 24.0, halfWidth: 22.0)
-        let satW = smoothstep(edge0: 0.08, edge1: 0.22, x: s) * smoothstep(edge0: 0.80, edge1: 0.52, x: s)
-        let lumW = smoothstep(edge0: 0.18, edge1: 0.34, x: l) * smoothstep(edge0: 0.90, edge1: 0.72, x: l)
+    /// Smooth skin-tone protection mask covering realistic dark-to-sunlit human skin hues (`~8°–44°`),
+    /// using HSV chroma-over-max saturation (`sHSV`) so sunlit fair faces remain fully protected while
+    /// vivid neon oranges (`sHSV > 0.78`) stay unaffected.
+    private static func skinMask(h: Double, r: Double, g: Double, b: Double, l: Double) -> Double {
+        let maxC = max(r, max(g, b))
+        let minC = min(r, min(g, b))
+        let sHSV = maxC > 1e-6 ? (maxC - minC) / maxC : 0.0
+        let hueW = smoothHueMask(hue: h, center: 24.0, halfWidth: 24.0)
+        let satW = smoothstep(edge0: 0.08, edge1: 0.18, x: sHSV) * smoothstep(edge0: 0.78, edge1: 0.56, x: sHSV)
+        let lumW = smoothstep(edge0: 0.16, edge1: 0.30, x: l) * smoothstep(edge0: 0.95, edge1: 0.84, x: l)
         return hueW * satW * lumW
     }
 

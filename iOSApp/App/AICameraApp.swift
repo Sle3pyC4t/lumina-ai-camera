@@ -26,6 +26,7 @@ public struct AICameraApp: App {
 
     public init() {
         let appSettings = AppSettings()
+        LuminaHapticsEngine.shared.isEnabled = appSettings.enableHaptics
         let engine = CameraEngine(gradingEngine: .shared)
         let motion = MotionGuidanceTracker(hapticsEnabled: appSettings.enableHaptics)
         let store = LuminaPersistenceStore()
@@ -78,6 +79,7 @@ public struct AICameraApp: App {
     @MainActor
     private func hydratePersistence() async {
         await persistenceStore.initializeAsync()
+        persistenceStore.rehydrateFilmDNALUTs()
         cameraEngine.setPinnedPresets(
             persistenceStore.pinnedPresets,
             selectedPresetID: cameraEngine.activePresetID

@@ -216,6 +216,9 @@ public final class SpeechCommandRecognizer: ObservableObject {
             throw err
         }
 
+        // Suppress mechanical camera micro-sounds before taking `.playAndRecord` so clicks never bleed into the mic.
+        LuminaSoundEngine.shared.setSuppressedForSpeech(true)
+
         // Configure audio session cooperatively so AVCaptureSession video streaming stays uninterrupted.
         let audioSession = AVAudioSession.sharedInstance()
         do {
@@ -226,6 +229,7 @@ public final class SpeechCommandRecognizer: ObservableObject {
             )
             try audioSession.setActive(true, options: .notifyOthersOnDeactivation)
         } catch {
+            LuminaSoundEngine.shared.setSuppressedForSpeech(false)
             let wrapped = SpeechRecognizerError.audioEngineStartFailed(error.localizedDescription)
             errorMessage = wrapped.localizedDescription
             throw wrapped
@@ -257,6 +261,7 @@ public final class SpeechCommandRecognizer: ObservableObject {
 
         guard activeFormat.sampleRate > 0, activeFormat.channelCount > 0 else {
             try? audioSession.setActive(false, options: .notifyOthersOnDeactivation)
+            LuminaSoundEngine.shared.setSuppressedForSpeech(false)
             let err = SpeechRecognizerError.invalidAudioInputFormat
             errorMessage = err.localizedDescription
             throw err
@@ -419,6 +424,7 @@ public final class SpeechCommandRecognizer: ObservableObject {
                 false,
                 options: .notifyOthersOnDeactivation
             )
+            LuminaSoundEngine.shared.setSuppressedForSpeech(false)
         }
     }
 

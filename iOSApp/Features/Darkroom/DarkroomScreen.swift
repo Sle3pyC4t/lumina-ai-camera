@@ -149,6 +149,12 @@ public struct DarkroomScreen: View {
     @State private var selectedTab: BottomTab = .filters
     @State private var promptInput: String = ""
     @State private var isGeneratingAI: Bool = false
+    @State private var isGeneratingContactSheet: Bool = false
+    @State private var contactSheetGeneration: UInt64 = 0
+    @State private var contactSheetResult: MasterContactSheetResult?
+    @State private var contactSheetImages: [String: UIImage] = [:]
+    @State private var showMasterContactSheet: Bool = false
+    @State private var showAIChatComposer: Bool = false
     @State private var isRenderingPreview: Bool = false
     @State private var isExporting: Bool = false
     @State private var showVoiceOverlay: Bool = false
@@ -166,6 +172,7 @@ public struct DarkroomScreen: View {
 
     @State private var renderTask: Task<Void, Never>?
     @State private var thumbnailTask: Task<Void, Never>?
+    @State private var contactSheetTask: Task<Void, Never>?
     private let visionMaskEngine = VisionMaskEngine()
 
     public init(
@@ -339,6 +346,33 @@ public struct DarkroomScreen: View {
                     deepSeekClient: deepSeekClient
                 )
             }
+            .sheet(isPresented: $showMasterContactSheet) {
+                MasterContactSheetView(
+                    variants: contactSheetResult?.variants ?? [],
+                    curatorNote: contactSheetResult?.curatorNote ?? "",
+                    renderedImages: contactSheetImages,
+                    isRendering: isGeneratingContactSheet,
+                    isExporting: isExporting,
+                    feedbackToast: statusToast,
+                    errorMessage: errorBanner,
+                    onDismissError: {
+                        errorBanner = nil
+                    },
+                    onSelectVariant: { variant in
+                        applyMasterPrintVariant(variant)
+                    },
+                    onExportVariant: { variant in
+                        Task { await exportMasterPrintVariantLossless(variant) }
+                    },
+                    onRegenerate: {
+                        Task { await generateAndPresentMasterContactSheet() }
+                    },
+                    onDismiss: {
+                        showMasterContactSheet = false
+                    }
+                )
+                .presentationDetents([.large])
+            }
             .alert("存为我的滤镜", isPresented: $showSavePresetAlert) {
                 TextField("给滤镜起个名字", text: $presetNameDraft)
                 Button("取消", role: .cancel) {}
@@ -390,6 +424,10 @@ public struct DarkroomScreen: View {
                     renderTask = nil
                     thumbnailTask?.cancel()
                     thumbnailTask = nil
+                    contactSheetGeneration &+= 1
+                    contactSheetTask?.cancel()
+                    contactSheetTask = nil
+                    isGeneratingContactSheet = false
                 } else {
                     schedulePreviewRender()
                     if let working = workingBaseCIImage, presetThumbnails.count < persistenceStore.presets.count {
@@ -405,6 +443,7 @@ public struct DarkroomScreen: View {
             .onDisappear {
                 renderTask?.cancel()
                 thumbnailTask?.cancel()
+                contactSheetTask?.cancel()
                 if speechRecognizer.isListening {
                     speechRecognizer.cancelListening()
                 }
@@ -549,18 +588,18 @@ public struct DarkroomScreen: View {
 
                         Spacer()
 
-                        if isRenderingPreview || isGeneratingAI {
+                        if isRenderingPreview || isGeneratingAI || isGeneratingContactSheet {
                             HStack(spacing: 6) {
                                 ProgressView()
                                     .scaleEffect(0.75)
-                                    .tint(.white)
-                                Text(isGeneratingAI ? "AI 修图中…" : "更新中…")
+                                    .tint(Color("AccentColor"))
+                                Text(isGeneratingContactSheet ? "正在洗出三张大师样片…" : (isGeneratingAI ? "AI 修图中…" : "更新中…"))
                                     .font(.caption2.weight(.medium))
                                     .foregroundStyle(.white)
                             }
                             .padding(.horizontal, 10)
                             .padding(.vertical, 5)
-                            .background(.black.opacity(0.68), in: Capsule())
+                            .background(.black.opacity(0.72), in: Capsule())
                         }
                     }
                     .padding(10)
@@ -751,31 +790,73 @@ public struct DarkroomScreen: View {
         .background(Color(white: 0.08))
     }
 
-    // MARK: - Tab 1: 滤镜 (Default — 1-Tap Looks + Intensity + AI One-Tap Enhance)
+    // MARK: - Tab 1: 滤镜 (V3.0 Hero `✦ 一拍三境` + 1-Tap Film Rolls + Intensity)
 
     private var filtersTabPanel: some View {
         ScrollView(.vertical, showsIndicators: false) {
             VStack(spacing: 12) {
-                // Top bar: AI 1-Tap Auto Enhance + Reset
-                HStack(spacing: 10) {
+                // V3.0 Hero Row: Glowing `✦ 一拍三境` ("洗出 3 张大师成片") + quick `对话微调` / `还原原图`
+                HStack(spacing: 8) {
                     Button {
-                        Task {
-                            await submitNaturalLanguageInstruction("智能分析这张照片的光线和主题，自动美化成高级自然的质感，画面更通透好看")
+                        if let cached = contactSheetResult, !cached.variants.isEmpty, contactSheetImages.count == cached.variants.count {
+                            showMasterContactSheet = true
+                        } else {
+                            Task { await generateAndPresentMasterContactSheet() }
                         }
                     } label: {
-                        HStack(spacing: 6) {
-                            Image(systemName: "sparkles")
-                                .font(.caption.weight(.bold))
-                            Text("AI 一键美化")
-                                .font(.subheadline.weight(.bold))
+                        HStack(spacing: 7) {
+                            if isGeneratingContactSheet {
+                                ProgressView()
+                                    .scaleEffect(0.8)
+                                    .tint(.black)
+                            } else {
+                                Image(systemName: "sparkles.rectangle.stack.fill")
+                                    .font(.subheadline.weight(.bold))
+                            }
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text("✦ 一拍三境")
+                                    .font(.subheadline.weight(.heavy))
+                                Text(contactSheetResult != nil ? "查看 3 张大师印相灯箱" : "洗出 3 张大师成片")
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .opacity(0.78)
+                            }
                         }
                         .foregroundStyle(.black)
                         .frame(maxWidth: .infinity)
-                        .padding(.vertical, 10)
-                        .background(Color("AccentColor"), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .padding(.vertical, 9)
+                        .padding(.horizontal, 12)
+                        .background(
+                            LinearGradient(
+                                colors: [Color("AccentColor"), Color(red: 0.99, green: 0.80, blue: 0.36)],
+                                startPoint: .leading,
+                                endPoint: .trailing
+                            ),
+                            in: RoundedRectangle(cornerRadius: 13, style: .continuous)
+                        )
+                        .shadow(color: Color("AccentColor").opacity(0.32), radius: 7, y: 2)
                     }
                     .buttonStyle(.plain)
-                    .disabled(isGeneratingAI)
+                    .disabled(isGeneratingContactSheet || isGeneratingAI)
+
+                    Button {
+                        withAnimation(.snappy) {
+                            showAIChatComposer = true
+                            selectedTab = .aiEdit
+                        }
+                    } label: {
+                        VStack(spacing: 2) {
+                            Image(systemName: "wand.and.stars")
+                                .font(.caption.weight(.bold))
+                            Text("微调")
+                                .font(.system(size: 10.5, weight: .semibold))
+                        }
+                        .foregroundStyle(.white.opacity(0.90))
+                        .frame(width: 52, height: 46)
+                        .background(Color.white.opacity(0.11), in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("打开对话与语音微调")
 
                     if !activeRecipe.isIdentity {
                         Button {
@@ -787,13 +868,12 @@ public struct DarkroomScreen: View {
                             filterStrength = 1.0
                             persistProjectSnapshot()
                         } label: {
-                            Text("还原原图")
+                            Text("原图")
                                 .font(.caption.weight(.semibold))
                                 .foregroundStyle(.white.opacity(0.88))
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 10)
-                                .background(Color.white.opacity(0.10), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                                .frame(minHeight: 40)
+                                .frame(minWidth: 44, minHeight: 46)
+                                .padding(.horizontal, 8)
+                                .background(Color.white.opacity(0.10), in: RoundedRectangle(cornerRadius: 13, style: .continuous))
                         }
                         .buttonStyle(.plain)
                     }
@@ -850,11 +930,21 @@ public struct DarkroomScreen: View {
                                                 .resizable()
                                                 .scaledToFill()
                                         } else {
-                                            PresetColorSignatureSwatch(recipe: preset.recipe)
+                                            PresetColorSignatureSwatch(recipe: preset.recipe, filmDNA: preset.filmDNA)
                                             if preset.recipe.isIdentity {
                                                 Image(systemName: "circle.slash")
                                                     .font(.callout.weight(.semibold))
                                                     .foregroundStyle(.white.opacity(0.8))
+                                            }
+                                        }
+                                        if let dna = preset.filmDNA {
+                                            VStack {
+                                                Spacer()
+                                                FilmDNASwatchDotsView(swatches: dna.swatches, dotSize: 5.5)
+                                                    .padding(.horizontal, 5)
+                                                    .padding(.vertical, 2.5)
+                                                    .background(.black.opacity(0.68), in: Capsule())
+                                                    .padding(.bottom, 4)
                                             }
                                         }
                                     }
@@ -885,119 +975,232 @@ public struct DarkroomScreen: View {
         .background(Color(white: 0.08))
     }
 
-    // MARK: - Tab 2: AI 修图 (Plain-Chinese Conversational Refinement)
+    // MARK: - Tab 2: AI 修图 (V3.0 Master Contact Sheet Hero + Optional Compact Chat/Voice Refinement)
 
     private var aiDarkroomPanel: some View {
-        VStack(spacing: 0) {
-            // 3 plain-Chinese quick edit capsules
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
-                    ForEach(contextAwareCapsules, id: \.title) { capsule in
+        let shouldShowComposer = showAIChatComposer || !chatHistory.isEmpty
+        return VStack(spacing: 0) {
+            if !shouldShowComposer {
+                ScrollView(.vertical, showsIndicators: false) {
+                    VStack(spacing: 12) {
                         Button {
-                            Task { await submitNaturalLanguageInstruction(capsule.prompt) }
-                        } label: {
-                            HStack(spacing: 5) {
-                                Image(systemName: capsule.icon)
-                                    .font(.caption2)
-                                Text(capsule.title)
-                                    .font(.caption.weight(.medium))
+                            if let cached = contactSheetResult, !cached.variants.isEmpty, contactSheetImages.count == cached.variants.count {
+                                showMasterContactSheet = true
+                            } else {
+                                Task { await generateAndPresentMasterContactSheet() }
                             }
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 11)
-                            .padding(.vertical, 7)
-                            .background(Color.white.opacity(0.10), in: Capsule())
-                            .overlay(
-                                Capsule().strokeBorder(Color("AccentColor").opacity(0.38), lineWidth: 0.7)
-                            )
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(isGeneratingAI)
-                    }
-                }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 8)
-            }
-
-            ScrollViewReader { proxy in
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 8) {
-                        if chatHistory.isEmpty {
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text("说句话就能修图")
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(.white.opacity(0.9))
-                                Text("点一下上方快捷效果，或直接打字/语音说「亮一点、更有氛围感、裁成 16:9」。")
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
+                        } label: {
+                            HStack(spacing: 12) {
+                                ZStack {
+                                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                        .fill(Color.black.opacity(0.18))
+                                        .frame(width: 44, height: 44)
+                                    if isGeneratingContactSheet {
+                                        ProgressView().tint(.black)
+                                    } else {
+                                        Image(systemName: "sparkles.rectangle.stack.fill")
+                                            .font(.title3.weight(.bold))
+                                            .foregroundStyle(.black)
+                                    }
+                                }
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("✦ 一拍三境 · 洗出 3 张大师成片")
+                                        .font(.subheadline.weight(.heavy))
+                                        .foregroundStyle(.black)
+                                    Text("自动给出 3 种截然不同的电影构图与胶片味道，一眼挑中绝片")
+                                        .font(.caption2.weight(.medium))
+                                        .foregroundStyle(.black.opacity(0.75))
+                                        .lineLimit(2)
+                                }
+                                Spacer(minLength: 0)
                             }
                             .padding(12)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 12))
-                        } else {
-                            ForEach(chatHistory) { turn in
-                                chatBubble(turn)
-                                    .id(turn.id)
+                            .background(Color("AccentColor"), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                            .shadow(color: Color("AccentColor").opacity(0.30), radius: 8, y: 2)
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(isGeneratingContactSheet || isGeneratingAI)
+
+                        // Quick edit capsules + compact `微调` composer toggle
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 8) {
+                                ForEach(contextAwareCapsules, id: \.title) { capsule in
+                                    Button {
+                                        showAIChatComposer = true
+                                        Task { await submitNaturalLanguageInstruction(capsule.prompt) }
+                                    } label: {
+                                        HStack(spacing: 5) {
+                                            Image(systemName: capsule.icon)
+                                                .font(.caption2)
+                                            Text(capsule.title)
+                                                .font(.caption.weight(.medium))
+                                        }
+                                        .foregroundStyle(.white)
+                                        .padding(.horizontal, 11)
+                                        .padding(.vertical, 8)
+                                        .background(Color.white.opacity(0.10), in: Capsule())
+                                        .overlay(
+                                            Capsule().strokeBorder(Color("AccentColor").opacity(0.38), lineWidth: 0.7)
+                                        )
+                                    }
+                                    .buttonStyle(.plain)
+                                    .disabled(isGeneratingAI || isGeneratingContactSheet)
+                                }
+
+                                Button {
+                                    withAnimation(.snappy) {
+                                        showAIChatComposer = true
+                                    }
+                                } label: {
+                                    HStack(spacing: 4) {
+                                        Image(systemName: "text.bubble")
+                                            .font(.caption2)
+                                        Text("自定义微调")
+                                            .font(.caption.weight(.semibold))
+                                    }
+                                    .foregroundStyle(Color("AccentColor"))
+                                    .padding(.horizontal, 11)
+                                    .padding(.vertical, 8)
+                                    .background(Color("AccentColor").opacity(0.16), in: Capsule())
+                                    .overlay(
+                                        Capsule().strokeBorder(Color("AccentColor").opacity(0.50), lineWidth: 0.7)
+                                    )
+                                }
+                                .buttonStyle(.plain)
                             }
                         }
                     }
                     .padding(.horizontal, 14)
-                    .padding(.vertical, 6)
+                    .padding(.vertical, 10)
                 }
-                .onChange(of: chatHistory.count) { _, _ in
-                    if let lastID = chatHistory.last?.id {
-                        withAnimation {
-                            proxy.scrollTo(lastID, anchor: .bottom)
+            } else {
+                // Header bar with quick `✦ 一拍三境` + 3 plain-Chinese quick edit capsules
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        Button {
+                            Task { await generateAndPresentMasterContactSheet() }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "sparkles.rectangle.stack.fill")
+                                    .font(.caption2.weight(.bold))
+                                Text("一拍三境")
+                                    .font(.caption.weight(.bold))
+                            }
+                            .foregroundStyle(.black)
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 7)
+                            .background(Color("AccentColor"), in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(isGeneratingContactSheet || isGeneratingAI)
+
+                        ForEach(contextAwareCapsules, id: \.title) { capsule in
+                            Button {
+                                Task { await submitNaturalLanguageInstruction(capsule.prompt) }
+                            } label: {
+                                HStack(spacing: 5) {
+                                    Image(systemName: capsule.icon)
+                                        .font(.caption2)
+                                    Text(capsule.title)
+                                        .font(.caption.weight(.medium))
+                                }
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 11)
+                                .padding(.vertical, 7)
+                                .background(Color.white.opacity(0.10), in: Capsule())
+                                .overlay(
+                                    Capsule().strokeBorder(Color("AccentColor").opacity(0.38), lineWidth: 0.7)
+                                )
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(isGeneratingAI || isGeneratingContactSheet)
+                        }
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                }
+
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 8) {
+                            if chatHistory.isEmpty {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text("自由微调这张成片")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(.white.opacity(0.9))
+                                    Text("点一下「一拍三境」直接出 3 张大师样片，或语音/文字说「再亮一点、裁成 16:9」。")
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                }
+                                .padding(12)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 12))
+                            } else {
+                                ForEach(chatHistory) { turn in
+                                    chatBubble(turn)
+                                        .id(turn.id)
+                                }
+                            }
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 6)
+                    }
+                    .onChange(of: chatHistory.count) { _, _ in
+                        if let lastID = chatHistory.last?.id {
+                            withAnimation {
+                                proxy.scrollTo(lastID, anchor: .bottom)
+                            }
                         }
                     }
                 }
-            }
 
-            HStack(spacing: 6) {
-                Button {
-                    toggleVoiceRefinement()
-                } label: {
-                    Image(systemName: speechRecognizer.isListening ? "waveform.circle.fill" : "mic.circle.fill")
-                        .font(.title2)
-                        .foregroundStyle(speechRecognizer.isListening ? Color("AccentColor") : .white.opacity(0.85))
-                        .frame(width: 44, height: 44)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .disabled(isGeneratingAI)
-                .accessibilityLabel("语音修图")
+                HStack(spacing: 6) {
+                    Button {
+                        toggleVoiceRefinement()
+                    } label: {
+                        Image(systemName: speechRecognizer.isListening ? "waveform.circle.fill" : "mic.circle.fill")
+                            .font(.title2)
+                            .foregroundStyle(speechRecognizer.isListening ? Color("AccentColor") : .white.opacity(0.85))
+                            .frame(width: 44, height: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(isGeneratingAI || isGeneratingContactSheet)
+                    .accessibilityLabel("语音修图")
 
-                TextField("比如：再亮一点、温柔日落感", text: $promptInput)
-                    .font(.subheadline)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 9)
-                    .background(Color.white.opacity(0.10), in: Capsule())
-                    .submitLabel(.send)
-                    .onSubmit {
+                    TextField("比如：再亮一点、温柔日落感", text: $promptInput)
+                        .font(.subheadline)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 9)
+                        .background(Color.white.opacity(0.10), in: Capsule())
+                        .submitLabel(.send)
+                        .onSubmit {
+                            let text = promptInput.trimmingCharacters(in: .whitespacesAndNewlines)
+                            guard !text.isEmpty else { return }
+                            promptInput = ""
+                            Task { await submitNaturalLanguageInstruction(text) }
+                        }
+
+                    Button {
                         let text = promptInput.trimmingCharacters(in: .whitespacesAndNewlines)
                         guard !text.isEmpty else { return }
                         promptInput = ""
                         Task { await submitNaturalLanguageInstruction(text) }
+                    } label: {
+                        Image(systemName: "arrow.up.circle.fill")
+                            .font(.title2)
+                            .foregroundStyle(promptInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? .gray : Color("AccentColor"))
+                            .frame(width: 44, height: 44)
+                            .contentShape(Rectangle())
                     }
-
-                Button {
-                    let text = promptInput.trimmingCharacters(in: .whitespacesAndNewlines)
-                    guard !text.isEmpty else { return }
-                    promptInput = ""
-                    Task { await submitNaturalLanguageInstruction(text) }
-                } label: {
-                    Image(systemName: "arrow.up.circle.fill")
-                        .font(.title2)
-                        .foregroundStyle(promptInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? .gray : Color("AccentColor"))
-                        .frame(width: 44, height: 44)
-                        .contentShape(Rectangle())
+                    .buttonStyle(.plain)
+                    .disabled(isGeneratingAI || isGeneratingContactSheet || promptInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .accessibilityLabel("发送修图指令")
                 }
-                .buttonStyle(.plain)
-                .disabled(isGeneratingAI || promptInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                .accessibilityLabel("发送修图指令")
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(Color(white: 0.06))
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 6)
-            .background(Color(white: 0.06))
         }
         .background(Color(white: 0.08))
     }
@@ -1263,6 +1466,188 @@ public struct DarkroomScreen: View {
         }
     }
 
+    // MARK: - V3.0 Master Contact Sheet (`一拍三境 · 大师印相灯箱`)
+
+    private func generateAndPresentMasterContactSheet() async {
+        guard scenePhase == .active else { return }
+
+        if !settings.hasAPIKey {
+            withAnimation(.snappy) {
+                showMissingKeyPrompt = true
+            }
+            return
+        }
+
+        contactSheetTask?.cancel()
+        contactSheetGeneration &+= 1
+        let myGen = contactSheetGeneration
+        isGeneratingContactSheet = true
+        if showMasterContactSheet {
+            contactSheetImages = [:]
+        }
+        errorBanner = nil
+        showMissingKeyPrompt = false
+
+        let client = deepSeekClient
+        let exporter = photoExporter
+        let baseCI = workingBaseCIImage
+        let rawImageData = input.imageData
+        let isRAW = input.isRAW
+        let telemetry = input.telemetry ?? CameraTelemetry()
+        let currentRecipe = activeRecipe.clamped()
+        let masks = resolvedMasks
+        let depthData = input.depthDataImage
+        let blur = input.virtualApertureBlurRadius
+
+        let maskNames: [String] = {
+            guard let masks else { return [] }
+            var names: [String] = []
+            if masks.subjectMask != nil { names.append("subject") }
+            if masks.backgroundMask != nil { names.append("background") }
+            if masks.skyMask != nil { names.append("sky") }
+            if masks.skinMask != nil { names.append("skin") }
+            return names
+        }()
+
+        let task = Task { @MainActor in
+            defer {
+                if contactSheetGeneration == myGen {
+                    isGeneratingContactSheet = false
+                }
+            }
+
+            await settings.syncClient(client)
+            guard !Task.isCancelled, contactSheetGeneration == myGen, scenePhase == .active else { return }
+
+            let uploadBytes: Data
+            if let baseCI,
+               let encoded = try? await exporter.makeAIUploadJPEG(from: baseCI, preset: .darkroom) {
+                uploadBytes = encoded.jpegData
+            } else {
+                uploadBytes = rawImageData
+            }
+
+            guard !Task.isCancelled, contactSheetGeneration == myGen, scenePhase == .active else { return }
+
+            do {
+                let sheet = try await client.generateMasterContactSheet(
+                    imageData: uploadBytes,
+                    telemetry: telemetry,
+                    masks: maskNames,
+                    baseRecipe: currentRecipe
+                )
+                guard !Task.isCancelled, contactSheetGeneration == myGen, scenePhase == .active else { return }
+
+                contactSheetResult = sheet
+                contactSheetImages = [:]
+                showMasterContactSheet = true
+
+                // Render all 3 variants in parallel on GPU directly from already-materialized `workingBaseCIImage` (zero 48MP re-demosaic!)
+                let variants = sheet.variants
+                let renderSource: CIImage? = baseCI.map { ci in
+                    let longest = max(ci.extent.width, ci.extent.height, 1.0)
+                    let scale = min(1200.0 / longest, 1.0)
+                    return scale < 1.0 ? ci.transformed(by: CGAffineTransform(scaleX: scale, y: scale)) : ci
+                }
+
+                await withTaskGroup(of: (String, UIImage?).self) { group in
+                    for variant in variants {
+                        let variantID = variant.id
+                        let variantRecipe = variant.recipe.clamped()
+                        group.addTask {
+                            guard !Task.isCancelled else { return (variantID, nil) }
+                            do {
+                                let cg: CGImage
+                                if let renderSource {
+                                    cg = try await exporter.renderWorkingPreview(
+                                        baseImage: renderSource,
+                                        recipe: variantRecipe,
+                                        masks: masks,
+                                        depthData: depthData,
+                                        virtualApertureBlurRadius: blur
+                                    )
+                                } else {
+                                    cg = try await exporter.renderPreviewCGImage(
+                                        imageData: rawImageData,
+                                        isRAW: isRAW,
+                                        recipe: variantRecipe,
+                                        masks: masks,
+                                        depthData: depthData,
+                                        virtualApertureBlurRadius: blur,
+                                        maxDisplayDimension: 1200.0
+                                    )
+                                }
+                                return (variantID, UIImage(cgImage: cg))
+                            } catch {
+                                return (variantID, nil)
+                            }
+                        }
+                    }
+
+                    for await (variantID, rendered) in group {
+                        guard !Task.isCancelled, contactSheetGeneration == myGen, scenePhase == .active else { return }
+                        if let rendered {
+                            contactSheetImages[variantID] = rendered
+                        }
+                    }
+                }
+            } catch let dsError as DeepSeekError where dsError == .cancelled {
+                // Cancelled cleanly
+            } catch {
+                if contactSheetGeneration == myGen {
+                    errorBanner = error.localizedDescription
+                }
+            }
+        }
+        contactSheetTask = task
+        await task.value
+    }
+
+    private func applyMasterPrintVariant(_ variant: MasterPrintVariant) {
+        recipeHistory.append(activeRecipe)
+        redoHistory.removeAll()
+        selectedPresetID = nil
+        selectedPresetBaseRecipe = nil
+        activeRecipe = variant.recipe.clamped()
+        persistProjectSnapshot()
+        showMasterContactSheet = false
+        showToast("✓ 已选用「\(variant.title)」")
+    }
+
+    private func exportMasterPrintVariantLossless(_ variant: MasterPrintVariant) async {
+        isExporting = true
+        errorBanner = nil
+        defer { isExporting = false }
+
+        do {
+            _ = try await photoExporter.saveAsNewCopy(
+                imageData: input.imageData,
+                isRAW: input.isRAW,
+                recipe: variant.recipe.clamped(),
+                masks: resolvedMasks,
+                depthData: input.depthDataImage,
+                virtualApertureBlurRadius: input.virtualApertureBlurRadius,
+                format: .heic
+            )
+            showToast("✓ 已无损保存「\(variant.title)」")
+        } catch let exportError as PhotoExportError {
+            if case .photoLibraryUnauthorized = exportError {
+                if showMasterContactSheet {
+                    showMasterContactSheet = false
+                    Task { @MainActor in
+                        try? await Task.sleep(nanoseconds: 250_000_000)
+                        showPhotosPermissionAlert = true
+                    }
+                } else {
+                    showPhotosPermissionAlert = true
+                }
+            }
+            errorBanner = exportError.localizedDescription
+        } catch {
+            errorBanner = error.localizedDescription
+        }
+    }
+
     private func submitNaturalLanguageInstruction(_ instruction: String) async {
         let trimmed = instruction.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
@@ -1441,7 +1826,15 @@ public struct DarkroomScreen: View {
             showToast("✓ 已保存到相册")
         } catch let exportError as PhotoExportError {
             if case .photoLibraryUnauthorized = exportError {
-                showPhotosPermissionAlert = true
+                if showMasterContactSheet {
+                    showMasterContactSheet = false
+                    Task { @MainActor in
+                        try? await Task.sleep(nanoseconds: 250_000_000)
+                        showPhotosPermissionAlert = true
+                    }
+                } else {
+                    showPhotosPermissionAlert = true
+                }
             }
             errorBanner = exportError.localizedDescription
         } catch {
@@ -1467,7 +1860,15 @@ public struct DarkroomScreen: View {
             showToast("✓ 已另存为新照片")
         } catch let exportError as PhotoExportError {
             if case .photoLibraryUnauthorized = exportError {
-                showPhotosPermissionAlert = true
+                if showMasterContactSheet {
+                    showMasterContactSheet = false
+                    Task { @MainActor in
+                        try? await Task.sleep(nanoseconds: 250_000_000)
+                        showPhotosPermissionAlert = true
+                    }
+                } else {
+                    showPhotosPermissionAlert = true
+                }
             }
             errorBanner = exportError.localizedDescription
         } catch {
@@ -1482,11 +1883,16 @@ public struct DarkroomScreen: View {
         var savedRecipe = activeRecipe.clamped()
         savedRecipe.styleName = resolvedName
 
+        let inheritedDNA: FilmDNARecipe? = savedRecipe.film.lutID.flatMap { lutID in
+            persistenceStore.presets.first { $0.filmDNA?.lutID == lutID }?.filmDNA
+        }
+
         let dto = UserPresetDTO(
             name: resolvedName,
             recipe: savedRecipe,
             thumbnailData: thumbData,
-            isPinnedToViewfinder: pinNewPresetToViewfinder
+            isPinnedToViewfinder: pinNewPresetToViewfinder,
+            filmDNA: inheritedDNA
         )
         persistenceStore.savePreset(dto)
         showToast(pinNewPresetToViewfinder ? "✓ 已存为常用滤镜" : "✓ 已存入全部滤镜")

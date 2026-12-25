@@ -33,10 +33,32 @@ public protocol DeepSeekClientProtocol: Sendable {
         userIntent: String?
     ) async throws -> BurstSelectionResult
 
+    func generateMasterContactSheet(
+        imageData: Data,
+        telemetry: CameraTelemetry,
+        masks: [String],
+        baseRecipe: ColorRecipe
+    ) async throws -> MasterContactSheetResult
+
+    func extractFilmDNA(referenceImageData: Data) async throws -> FilmDNARecipe
+
     func testConnection() async throws -> Bool
 }
 
 public extension DeepSeekClientProtocol {
+    func generateMasterContactSheet(
+        imageData: Data,
+        telemetry: CameraTelemetry = .neutral,
+        masks: [String] = [],
+        baseRecipe: ColorRecipe = .identity
+    ) async throws -> MasterContactSheetResult {
+        try await generateMasterContactSheet(
+            imageData: imageData,
+            telemetry: telemetry,
+            masks: masks,
+            baseRecipe: baseRecipe
+        )
+    }
     func analyzeViewfinder(
         imageData: Data,
         telemetry: CameraTelemetry,
@@ -182,7 +204,7 @@ public actor DeepSeekClient: DeepSeekClientProtocol {
             messages: messages,
             thinking: .disabled,
             temperature: 0.1,
-            maxTokens: 450,
+            maxTokens: 650,
             responseFormat: .jsonObject
         )
 
@@ -327,6 +349,69 @@ public actor DeepSeekClient: DeepSeekClientProtocol {
             from: rawContent
         )
         return decoded.validated(shotCount: images.count)
+    }
+
+    // MARK: - Protocol B-ContactSheet (V3.0): Master 3-Variant Contact Sheet (`一拍三境`)
+
+    public func generateMasterContactSheet(
+        imageData: Data,
+        telemetry: CameraTelemetry = .neutral,
+        masks: [String] = [],
+        baseRecipe: ColorRecipe = .identity
+    ) async throws -> MasterContactSheetResult {
+        try checkCancellation()
+
+        let encoded = try encodeImage(imageData, preset: .darkroom)
+        let messages = PromptBuilder.buildContactSheetMessages(
+            encodedImage: encoded,
+            telemetry: telemetry,
+            masks: masks,
+            baseRecipe: baseRecipe
+        )
+
+        let requestPayload = DeepSeekChatRequest(
+            model: configuration.model,
+            messages: messages,
+            thinking: .enabled(effort: configuration.darkroomReasoningEffort),
+            temperature: nil,
+            maxTokens: 2800,
+            responseFormat: .jsonObject
+        )
+
+        let rawContent = try await executeChatCompletion(
+            requestPayload,
+            timeout: configuration.darkroomTimeout
+        )
+        let decoded: MasterContactSheetResult = try decodeSanitizedJSON(
+            MasterContactSheetResult.self,
+            from: rawContent
+        )
+        return normalizeMasterContactSheet(decoded, baseRecipe: baseRecipe)
+    }
+
+    // MARK: - Protocol D (V3.0): Look DNA Compiler (`偷光偷色`)
+
+    public func extractFilmDNA(referenceImageData: Data) async throws -> FilmDNARecipe {
+        try checkCancellation()
+
+        let encoded = try encodeImage(referenceImageData, preset: .darkroom)
+        let messages = PromptBuilder.buildFilmDNAMessages(encodedImage: encoded)
+
+        let requestPayload = DeepSeekChatRequest(
+            model: configuration.model,
+            messages: messages,
+            thinking: .enabled(effort: configuration.darkroomReasoningEffort),
+            temperature: nil,
+            maxTokens: 1600,
+            responseFormat: .jsonObject
+        )
+
+        let rawContent = try await executeChatCompletion(
+            requestPayload,
+            timeout: configuration.darkroomTimeout
+        )
+        let decoded: FilmDNARecipe = try decodeSanitizedJSON(FilmDNARecipe.self, from: rawContent)
+        return normalizeFilmDNA(decoded)
     }
 
     // MARK: - Connectivity Check
@@ -523,7 +608,7 @@ public actor DeepSeekClient: DeepSeekClientProtocol {
             maxChars: 6
         )
 
-        // 1. Sanitize `detectedSubjectName` and `subjectCandidates` against banned jargon & length caps.
+        // 1. Sanitize `detectedSubjectName`, `subjectCandidates`, `cinemaLook`, and `hiddenFrame`.
         decision.detectedSubjectName = Self.sanitizeSubjectLabel(decision.detectedSubjectName, maxChars: 6)
         decision.subjectCandidates = Array(
             decision.subjectCandidates.compactMap { candidate -> SubjectCandidate? in
@@ -539,6 +624,18 @@ public actor DeepSeekClient: DeepSeekClientProtocol {
                 )
             }.prefix(3)
         )
+        if let rawLook = decision.cinemaLook {
+            decision.cinemaLook = Self.normalizeCinemaLook(rawLook)
+        }
+        if isVerificationPass {
+            decision.hiddenFrame = nil
+        } else if let rawHidden = decision.hiddenFrame {
+            decision.hiddenFrame = Self.normalizeHiddenFrame(
+                rawHidden,
+                telemetry: telemetry,
+                capabilities: capabilities
+            )
+        }
 
         // 2. Enforce V2.4 Subject Alignment invariants:
         if let selection = selectedSubject?.clamped() {
@@ -576,10 +673,11 @@ public actor DeepSeekClient: DeepSeekClientProtocol {
             }
         } else if decision.subjectStatus == .ambiguous {
             if !decision.subjectCandidates.isEmpty {
-                // Case B: Cluttered/ambiguous scene with valid candidates -> NO arrows, NO zoom jump, score <= 60.
+                // Case B: Cluttered/ambiguous scene with valid candidates -> NO arrows, NO zoom jump, NO hiddenFrame, score <= 60.
                 decision.detectedSubjectName = nil
                 decision.detectedSubjectBox = nil
                 decision.guidance = nil
+                decision.hiddenFrame = nil
                 decision.tip = ""
                 decision.compositionScore = min(decision.compositionScore, 60)
                 decision.hardware.zoomFactor = nil
@@ -600,6 +698,7 @@ public actor DeepSeekClient: DeepSeekClientProtocol {
                 decision.subjectCandidates = []
                 decision.detectedSubjectName = nil
                 decision.detectedSubjectBox = nil
+                decision.hiddenFrame = nil
                 decision.compositionScore = min(decision.compositionScore, 60)
                 decision.guidance = nil
                 decision.tip = ""
@@ -846,6 +945,241 @@ public actor DeepSeekClient: DeepSeekClientProtocol {
             return ""
         }
         return trimmed.count > maxChars ? String(trimmed.prefix(maxChars)) : trimmed
+    }
+
+    private static func sanitizeLUTID(_ raw: String?) -> String? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty else {
+            return nil
+        }
+        if PromptBuilder.builtInLUTIDs.contains(trimmed)
+            || (trimmed.hasPrefix("dna_") && trimmed.count > 4) {
+            return trimmed
+        }
+        return nil
+    }
+
+    private static func normalizeCinemaLook(_ raw: CinemaLookDirective) -> CinemaLookDirective {
+        var look = raw.clamped()
+        look.lutID = sanitizeLUTID(look.lutID) ?? ""
+        let trimmedCaption = look.moodCaption.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmedCaption.isEmpty || PromptBuilder.containsBannedJargon(trimmedCaption) {
+            look.moodCaption = Self.defaultCaption(forLUTID: look.lutID)
+        } else {
+            look.moodCaption = String(trimmedCaption.prefix(16))
+        }
+        return look.clamped()
+    }
+
+    private static func defaultCaption(forLUTID lutID: String) -> String {
+        switch lutID {
+        case "cinestill_800t": return "夜色青橙 · 霓虹微晕"
+        case "kodak_portra_400": return "柔暖日光 · 胶片质感"
+        case "fuji_classic_chrome": return "纪实胶片 · 层次干净"
+        case "ricoh_positive": return "浓郁街头 · 色彩利落"
+        case "leica_monochrom": return "银盐黑白 · 纯粹明暗"
+        default: return "电影光影 · 实时入戏"
+        }
+    }
+
+    private static func normalizeHiddenFrame(
+        _ raw: HiddenFrameSuggestion,
+        telemetry: CameraTelemetry,
+        capabilities: CameraCapabilityProfile
+    ) -> HiddenFrameSuggestion? {
+        guard var valid = raw.clamped(availableZoomFactors: capabilities.availableZoomFactors) else {
+            return nil
+        }
+
+        // Reject no-op hidden frames that neither tighten zoom nor offer a distinct cinema/print aspect ratio.
+        let changesZoom = abs(valid.recommendedZoom - telemetry.zoomFactor) > 0.15
+        let changesAspect = valid.recommendedAspect != .original
+        guard changesZoom || changesAspect else {
+            return nil
+        }
+
+        let trimmedTag = valid.tag.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmedTag.isEmpty || PromptBuilder.containsBannedJargon(trimmedTag) {
+            let zoomInt = valid.recommendedZoom.rounded()
+            let zoomText = abs(valid.recommendedZoom - zoomInt) < 0.05
+                ? "\(Int(zoomInt))"
+                : String(format: "%.1f", valid.recommendedZoom)
+            valid.tag = changesZoom ? "\(zoomText)× 电影感" : "\(valid.recommendedAspect.rawValue) 电影感"
+        } else {
+            valid.tag = String(trimmedTag.prefix(12))
+        }
+
+        let trimmedReason = valid.reasonShort.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmedReason.isEmpty || PromptBuilder.containsBannedJargon(trimmedReason) {
+            valid.reasonShort = "隐藏大片视角"
+        } else {
+            valid.reasonShort = String(trimmedReason.prefix(14))
+        }
+        return valid
+    }
+
+    private func normalizeMasterContactSheet(
+        _ raw: MasterContactSheetResult,
+        baseRecipe: ColorRecipe
+    ) -> MasterContactSheetResult {
+        let clamped = raw.clamped()
+        var cleanVariants: [MasterPrintVariant] = []
+        var usedIDs: Set<String> = []
+
+        for (index, variant) in clamped.variants.prefix(3).enumerated() {
+            var recipe = variant.recipe.clamped()
+            recipe.film.lutID = Self.sanitizeLUTID(recipe.film.lutID)
+            if PromptBuilder.containsBannedJargon(recipe.styleName) {
+                recipe.styleName = "大师成片 \(index + 1)"
+            }
+            if PromptBuilder.containsBannedJargon(recipe.explanation) {
+                recipe.explanation = ""
+            }
+
+            var resolvedID = variant.id.trimmingCharacters(in: .whitespacesAndNewlines)
+            if resolvedID.isEmpty || usedIDs.contains(resolvedID) {
+                resolvedID = "variant_\(index + 1)"
+            }
+            usedIDs.insert(resolvedID)
+
+            let cleanTitle: String
+            if variant.title.isEmpty || PromptBuilder.containsBannedJargon(variant.title) {
+                cleanTitle = ["境一 · 叙事胶片", "境二 · 银幕宽画", "境三 · 银盐黑白"][min(index, 2)]
+            } else {
+                cleanTitle = String(variant.title.prefix(14))
+            }
+
+            let cleanSubtitle: String
+            if variant.subtitle.isEmpty || PromptBuilder.containsBannedJargon(variant.subtitle) {
+                cleanSubtitle = ["自然耐看，留住此刻呼吸感", "宽画幅拉开故事光影张力", "抽离杂色，只剩纯粹明暗"][min(index, 2)]
+            } else {
+                cleanSubtitle = String(variant.subtitle.prefix(24))
+            }
+
+            let aspectBadge = (variant.aspectBadge.isEmpty || PromptBuilder.containsBannedJargon(variant.aspectBadge))
+                ? (recipe.geometry.aspectRatio == .original ? "原画幅" : recipe.geometry.aspectRatio.rawValue)
+                : String(variant.aspectBadge.prefix(10))
+
+            cleanVariants.append(
+                MasterPrintVariant(
+                    id: resolvedID,
+                    title: cleanTitle,
+                    subtitle: cleanSubtitle,
+                    aspectBadge: aspectBadge,
+                    recipe: recipe
+                ).clamped()
+            )
+        }
+
+        // Guarantee exactly 3 distinct master variants so the Darkroom Lightbox never breaks.
+        if cleanVariants.count < 3 {
+            let existingLUTs = Set(cleanVariants.compactMap(\.recipe.film.lutID))
+            let fallbacks = Self.defaultContactSheetFallbacks(baseRecipe: baseRecipe)
+            var usedFallbackIDs: Set<String> = []
+            for fallback in fallbacks where cleanVariants.count < 3 {
+                if let lut = fallback.recipe.film.lutID, existingLUTs.contains(lut) {
+                    continue
+                }
+                usedFallbackIDs.insert(fallback.id)
+                var unique = fallback
+                if usedIDs.contains(unique.id) {
+                    unique.id = "fallback_\(cleanVariants.count + 1)"
+                }
+                usedIDs.insert(unique.id)
+                cleanVariants.append(unique)
+            }
+            for fallback in fallbacks where cleanVariants.count < 3 && !usedFallbackIDs.contains(fallback.id) {
+                usedFallbackIDs.insert(fallback.id)
+                var unique = fallback
+                var candidateID = "fallback_\(cleanVariants.count + 1)"
+                while usedIDs.contains(candidateID) {
+                    candidateID += "_alt"
+                }
+                unique.id = candidateID
+                usedIDs.insert(unique.id)
+                cleanVariants.append(unique)
+            }
+        }
+
+        let cleanCuratorNote: String
+        if clamped.curatorNote.isEmpty || PromptBuilder.containsBannedJargon(clamped.curatorNote) {
+            cleanCuratorNote = "同一瞬间洗出三种大师胶片味道"
+        } else {
+            cleanCuratorNote = String(clamped.curatorNote.prefix(32))
+        }
+
+        return MasterContactSheetResult(
+            variants: Array(cleanVariants.prefix(3)),
+            curatorNote: cleanCuratorNote
+        ).clamped()
+    }
+
+    private static func defaultContactSheetFallbacks(baseRecipe: ColorRecipe) -> [MasterPrintVariant] {
+        let baseStraighten = baseRecipe.clamped().geometry.straightenDegrees
+        return [
+            MasterPrintVariant(
+                id: "v1_narrative",
+                title: "境一 · 纪实胶片",
+                subtitle: "克制干净，留住日常里的电影呼吸感",
+                aspectBadge: "3:2",
+                recipe: ColorRecipe(
+                    styleName: "纪实胶片",
+                    explanation: "绿调克制，色彩柔和耐看",
+                    global: GlobalAdjustments(exposure: 0.0, contrast: 1.03, highlights: -0.10, shadows: 0.12),
+                    film: FilmAdjustments(grainAmount: 0.11, grainSize: 1.02, halationAmount: 0.06, vignetteIntensity: 0.10, lutID: "fuji_classic_chrome", lutIntensity: 0.90),
+                    geometry: GeometryAdjustments(straightenDegrees: baseStraighten, aspectRatio: .ratio3x2, cropCenterOffset: .zero, cropScale: 0.96)
+                ).clamped()
+            ),
+            MasterPrintVariant(
+                id: "v2_cinema",
+                title: "境二 · 银幕宽画",
+                subtitle: "宽银幕裁切，青橙光影拉开故事张力",
+                aspectBadge: "2.39:1",
+                recipe: ColorRecipe(
+                    styleName: "银幕宽画",
+                    explanation: "冷暖碰撞搭配柔光晕，氛围拉满",
+                    global: GlobalAdjustments(exposure: -0.08, contrast: 1.05, highlights: -0.16, shadows: 0.08, temperatureDelta: -90),
+                    film: FilmAdjustments(grainAmount: 0.15, grainSize: 1.08, halationAmount: 0.24, vignetteIntensity: 0.16, lutID: "cinestill_800t", lutIntensity: 0.92),
+                    geometry: GeometryAdjustments(straightenDegrees: baseStraighten, aspectRatio: .ratio239x100, cropCenterOffset: .zero, cropScale: 0.90)
+                ).clamped()
+            ),
+            MasterPrintVariant(
+                id: "v3_gallery",
+                title: "境三 · 银盐黑白",
+                subtitle: "抽离杂色，只剩纯粹明暗与细腻颗粒",
+                aspectBadge: "4:5",
+                recipe: ColorRecipe(
+                    styleName: "银盐黑白",
+                    explanation: "经典黑白层次，隽永高级",
+                    global: GlobalAdjustments(exposure: 0.02, contrast: 1.08, highlights: -0.08, shadows: 0.06),
+                    film: FilmAdjustments(grainAmount: 0.18, grainSize: 1.05, halationAmount: 0.0, vignetteIntensity: 0.16, lutID: "leica_monochrom", lutIntensity: 1.0),
+                    geometry: GeometryAdjustments(straightenDegrees: baseStraighten, aspectRatio: .ratio4x5, cropCenterOffset: .zero, cropScale: 0.88)
+                ).clamped()
+            )
+        ]
+    }
+
+    private func normalizeFilmDNA(_ raw: FilmDNARecipe) -> FilmDNARecipe {
+        var dna = raw.clamped()
+        // Always mint a fresh UUID so repeated/similar AI extractions never collide on `id`
+        // or overwrite another saved Film DNA stock in `FilmLUTEngine`'s global 3D LUT cache.
+        let freshID = UUID().uuidString
+        dna.id = freshID
+        dna.lutID = "dna_\(freshID)"
+        let trimmedName = dna.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmedName.isEmpty || PromptBuilder.containsBannedJargon(trimmedName) {
+            dna.name = "私人电影卷"
+        } else {
+            dna.name = String(trimmedName.prefix(12))
+        }
+
+        let trimmedNote = dna.usageNote.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmedNote.isEmpty || PromptBuilder.containsBannedJargon(trimmedNote) {
+            dna.usageNote = "适合日常光影与人像"
+        } else {
+            dna.usageNote = String(trimmedNote.prefix(20))
+        }
+        return dna.clamped()
     }
 
     private func decodeSanitizedJSON<T: Decodable>(_ type: T.Type, from rawContent: String) throws -> T {

@@ -12,6 +12,8 @@
 		AA1000190000000000000001 /* AppUpdateChecker.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB1000190000000000000001 /* AppUpdateChecker.swift */; };
 		AA1000030000000000000001 /* CameraControlManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB1000030000000000000001 /* CameraControlManager.swift */; };
 		AA1000040000000000000001 /* CameraEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB1000040000000000000001 /* CameraEngine.swift */; };
+		AA1000210000000000000001 /* LuminaHapticsEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB1000210000000000000001 /* LuminaHapticsEngine.swift */; };
+		AA1000220000000000000001 /* LuminaSoundEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB1000220000000000000001 /* LuminaSoundEngine.swift */; };
 		AA1000050000000000000001 /* MetalPreviewView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB1000050000000000000001 /* MetalPreviewView.swift */; };
 		AA1000180000000000000001 /* MotionGuidanceTracker.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB1000180000000000000001 /* MotionGuidanceTracker.swift */; };
 		AA1000060000000000000001 /* VariableApertureBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB1000060000000000000001 /* VariableApertureBridge.swift */; };
@@ -19,6 +21,8 @@
 		AA1000080000000000000001 /* BurstPickerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB1000080000000000000001 /* BurstPickerView.swift */; };
 		AA1000090000000000000001 /* DarkroomScreen.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB1000090000000000000001 /* DarkroomScreen.swift */; };
 		AA1000100000000000000001 /* ManualSlidersSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB1000100000000000000001 /* ManualSlidersSheet.swift */; };
+		AA1000230000000000000001 /* MasterContactSheetView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB1000230000000000000001 /* MasterContactSheetView.swift */; };
+		AA1000240000000000000001 /* FilmDNAExtractorSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB1000240000000000000001 /* FilmDNAExtractorSheet.swift */; };
 		AA1000110000000000000001 /* PresetLibraryView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB1000110000000000000001 /* PresetLibraryView.swift */; };
 		AA1000120000000000000001 /* SettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB1000120000000000000001 /* SettingsView.swift */; };
 		AA1000130000000000000001 /* DirectorHUDOverlay.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB1000130000000000000001 /* DirectorHUDOverlay.swift */; };
@@ -40,6 +44,8 @@
 		BB1000190000000000000001 /* AppUpdateChecker.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppUpdateChecker.swift; sourceTree = "<group>"; };
 		BB1000030000000000000001 /* CameraControlManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CameraControlManager.swift; sourceTree = "<group>"; };
 		BB1000040000000000000001 /* CameraEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CameraEngine.swift; sourceTree = "<group>"; };
+		BB1000210000000000000001 /* LuminaHapticsEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LuminaHapticsEngine.swift; sourceTree = "<group>"; };
+		BB1000220000000000000001 /* LuminaSoundEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LuminaSoundEngine.swift; sourceTree = "<group>"; };
 		BB1000050000000000000001 /* MetalPreviewView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MetalPreviewView.swift; sourceTree = "<group>"; };
 		BB1000180000000000000001 /* MotionGuidanceTracker.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MotionGuidanceTracker.swift; sourceTree = "<group>"; };
 		BB1000060000000000000001 /* VariableApertureBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VariableApertureBridge.swift; sourceTree = "<group>"; };
@@ -47,6 +53,8 @@
 		BB1000080000000000000001 /* BurstPickerView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BurstPickerView.swift; sourceTree = "<group>"; };
 		BB1000090000000000000001 /* DarkroomScreen.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DarkroomScreen.swift; sourceTree = "<group>"; };
 		BB1000100000000000000001 /* ManualSlidersSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ManualSlidersSheet.swift; sourceTree = "<group>"; };
+		BB1000230000000000000001 /* MasterContactSheetView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MasterContactSheetView.swift; sourceTree = "<group>"; };
+		BB1000240000000000000001 /* FilmDNAExtractorSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FilmDNAExtractorSheet.swift; sourceTree = "<group>"; };
 		BB1000110000000000000001 /* PresetLibraryView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PresetLibraryView.swift; sourceTree = "<group>"; };
 		BB1000120000000000000001 /* SettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsView.swift; sourceTree = "<group>"; };
 		BB1000130000000000000001 /* DirectorHUDOverlay.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DirectorHUDOverlay.swift; sourceTree = "<group>"; };
@@ -113,6 +121,8 @@
 			children = (
 				BB1000030000000000000001 /* CameraControlManager.swift */,
 				BB1000040000000000000001 /* CameraEngine.swift */,
+				BB1000210000000000000001 /* LuminaHapticsEngine.swift */,
+				BB1000220000000000000001 /* LuminaSoundEngine.swift */,
 				BB1000050000000000000001 /* MetalPreviewView.swift */,
 				BB1000180000000000000001 /* MotionGuidanceTracker.swift */,
 				BB1000060000000000000001 /* VariableApertureBridge.swift */,
@@ -145,6 +155,7 @@
 				BB1000080000000000000001 /* BurstPickerView.swift */,
 				BB1000090000000000000001 /* DarkroomScreen.swift */,
 				BB1000100000000000000001 /* ManualSlidersSheet.swift */,
+				BB1000230000000000000001 /* MasterContactSheetView.swift */,
 			);
 			path = Darkroom;
 			sourceTree = "<group>";
@@ -152,6 +163,7 @@
 		DD1000070000000000000001 /* Presets */ = {
 			isa = PBXGroup;
 			children = (
+				BB1000240000000000000001 /* FilmDNAExtractorSheet.swift */,
 				BB1000110000000000000001 /* PresetLibraryView.swift */,
 			);
 			path = Presets;
@@ -299,6 +311,8 @@
 				AA1000190000000000000001 /* AppUpdateChecker.swift in Sources */,
 				AA1000030000000000000001 /* CameraControlManager.swift in Sources */,
 				AA1000040000000000000001 /* CameraEngine.swift in Sources */,
+				AA1000210000000000000001 /* LuminaHapticsEngine.swift in Sources */,
+				AA1000220000000000000001 /* LuminaSoundEngine.swift in Sources */,
 				AA1000050000000000000001 /* MetalPreviewView.swift in Sources */,
 				AA1000180000000000000001 /* MotionGuidanceTracker.swift in Sources */,
 				AA1000060000000000000001 /* VariableApertureBridge.swift in Sources */,
@@ -306,6 +320,8 @@
 				AA1000080000000000000001 /* BurstPickerView.swift in Sources */,
 				AA1000090000000000000001 /* DarkroomScreen.swift in Sources */,
 				AA1000100000000000000001 /* ManualSlidersSheet.swift in Sources */,
+				AA1000230000000000000001 /* MasterContactSheetView.swift in Sources */,
+				AA1000240000000000000001 /* FilmDNAExtractorSheet.swift in Sources */,
 				AA1000110000000000000001 /* PresetLibraryView.swift in Sources */,
 				AA1000120000000000000001 /* SettingsView.swift in Sources */,
 				AA1000130000000000000001 /* DirectorHUDOverlay.swift in Sources */,
@@ -447,7 +463,7 @@
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 24;
+				CURRENT_PROJECT_VERSION = 30;
 				DEVELOPMENT_ASSET_PATHS = "";
 				DEVELOPMENT_TEAM = "";
 				ENABLE_PREVIEWS = YES;
@@ -458,7 +474,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 2.4.0;
+				MARKETING_VERSION = 3.0.0;
 				PRODUCT_BUNDLE_IDENTIFIER = com.lumina.camera;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
@@ -477,7 +493,7 @@
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 24;
+				CURRENT_PROJECT_VERSION = 30;
 				DEVELOPMENT_ASSET_PATHS = "";
 				DEVELOPMENT_TEAM = "";
 				ENABLE_PREVIEWS = YES;
@@ -488,7 +504,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 2.4.0;
+				MARKETING_VERSION = 3.0.0;
 				PRODUCT_BUNDLE_IDENTIFIER = com.lumina.camera;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
