@@ -930,6 +930,73 @@ public enum CoreTestSuite {
                 try assertEqual(preset.recipe, preset.recipe.clamped())
             }
         }
+
+        runner.run("Core.SubjectModels.testCandidatesSelectionAndAmbiguousCodec") {
+            let ambiguousJSON = """
+            {
+              "sceneType": "cluttered_street",
+              "subjectStatus": "ambiguous",
+              "detectedSubjectName": null,
+              "detectedSubjectBox": null,
+              "subjectCandidates": [
+                { "id": "bridge", "name": "蓝色天桥", "box": { "x": 0.1, "y": 0.2, "w": 0.7, "h": 0.25 }, "hint": "横跨画面更大气" },
+                { "name": "红色巴士", "box": { "x": 0.6, "y": 0.55, "w": 0.6, "h": 0.5 }, "hint": "切2倍更有港味" },
+                { "id": "empty_skip", "name": "   ", "box": { "x": 0.0, "y": 0.0, "w": 0.1, "h": 0.1 }, "hint": "ignored" },
+                { "id": "sign", "name": "街角招牌", "box": { "x": 0.05, "y": 0.1, "w": 0.2, "h": 0.3 }, "hint": "拍局部细节" },
+                { "id": "fourth", "name": "第四个候选", "box": { "x": 0.4, "y": 0.4, "w": 0.2, "h": 0.2 }, "hint": "应被截断" }
+              ],
+              "defects": [],
+              "compositionScore": 92,
+              "reasonShort": "请点选你想拍的主角"
+            }
+            """
+            let decision = try decoder.decode(DirectorDecision.self, from: Data(ambiguousJSON.utf8)).clamped()
+            try assertEqual(decision.subjectStatus, .ambiguous)
+            try assertNil(decision.detectedSubjectName)
+            try assertNil(decision.detectedSubjectBox)
+            try assertNil(decision.guidance)
+            try assertEqual(decision.subjectCandidates.count, 3)
+            try assertEqual(decision.subjectCandidates.map(\.name), ["蓝色天桥", "红色巴士", "街角招牌"])
+            try assertFalse(decision.subjectCandidates[1].id.isEmpty)
+            try assertEqual(decision.subjectCandidates[1].box.w, 0.4, accuracy: 1e-6)
+            try assertEqual(decision.subjectCandidates[1].box.h, 0.45, accuracy: 1e-6)
+
+            let clearJSON = """
+            {
+              "sceneType": "cafe",
+              "subjectStatus": "clear",
+              "detectedSubjectName": "桌角咖啡",
+              "detectedSubjectBox": { "x": 0.3, "y": 0.4, "w": 0.25, "h": 0.3 },
+              "subjectCandidates": [],
+              "compositionScore": 90,
+              "defects": [],
+              "reasonShort": "杯口干净，正好拍"
+            }
+            """
+            let clearDecision = try decoder.decode(DirectorDecision.self, from: Data(clearJSON.utf8))
+            try assertEqual(clearDecision.subjectStatus, .clear)
+            try assertEqual(clearDecision.detectedSubjectName, "桌角咖啡")
+            try assertEqual(clearDecision.detectedSubjectBox, NormalizedRect(x: 0.3, y: 0.4, w: 0.25, h: 0.3))
+            try assertEqual(clearDecision.guidance, .aligned)
+
+            let selection = UserSubjectSelection(
+                name: "  蓝色天桥  ",
+                normalizedBox: NormalizedRect(x: -0.2, y: 0.8, w: 0.5, h: 0.5),
+                normalizedPoint: NormalizedPoint(x: 1.5, y: -0.1),
+                mode: .freehandLasso
+            ).clamped()
+            try assertEqual(selection.name, "蓝色天桥")
+            try assertEqual(selection.normalizedBox.x, 0.0, accuracy: 1e-9)
+            try assertEqual(selection.normalizedBox.y, 0.8, accuracy: 1e-9)
+            try assertEqual(selection.normalizedBox.w, 0.5, accuracy: 1e-9)
+            try assertEqual(selection.normalizedBox.h, 0.2, accuracy: 1e-9)
+            try assertEqual(selection.normalizedPoint, NormalizedPoint(x: 1.0, y: 0.0))
+            try assertEqual(selection.mode, .freehandLasso)
+
+            let encodedSelection = try encoder.encode(selection)
+            let decodedSelection = try decoder.decode(UserSubjectSelection.self, from: encodedSelection)
+            try assertEqual(decodedSelection, selection)
+        }
     }
 
     // MARK: - MotionMath & GuidanceStateMachine Tests (4)
@@ -1373,6 +1440,14 @@ public enum CoreTestSuite {
             )
             try assertFalse(GuidanceStateMachine.shouldAcceptVerificationPass(decision: unaligned))
 
+            let ambiguousAligned = DirectorDecision(
+                compositionScore: 95,
+                guidance: .aligned,
+                defects: [],
+                subjectStatus: .ambiguous
+            )
+            try assertFalse(GuidanceStateMachine.shouldAcceptVerificationPass(decision: ambiguousAligned))
+
             var machine = GuidanceStateMachine()
             let anchor = PortraitCameraOrientation(pitchDegrees: 0, rollDegrees: 0, headingDegrees: 0)
             let unalignedHoldStill = SpatialGuidance(direction: .holdStill, amount: .none, shortLabel: "稳住", isAligned: false)
@@ -1429,6 +1504,50 @@ public enum CoreTestSuite {
             try assertTrue(llLevel.isUprightForHorizon)
             try assertEqual(sample(.landscapeLeft, baseZDeg: -90, tiltCWDeg: 10, panRightDeg: -20).rollDegrees, 10.0, accuracy: 1e-6)
             try assertEqual(sample(.landscapeLeft, baseZDeg: -90, tiltCWDeg: -10, panRightDeg: -20).rollDegrees, -10.0, accuracy: 1e-6)
+        }
+
+        runner.run("Core.MotionMath.testPortraitToUprightNormalizedCoordinateMappingAllOrientations") {
+            let pTL = NormalizedPoint(x: 0.0, y: 0.0)
+            let pTR = NormalizedPoint(x: 1.0, y: 0.0)
+            let pBR = NormalizedPoint(x: 1.0, y: 1.0)
+            let pBL = NormalizedPoint(x: 0.0, y: 1.0)
+
+            try assertEqual(MotionMath.portraitNormalizedPointToUpright(pTL, orientation: .portrait), pTL)
+            try assertEqual(MotionMath.portraitNormalizedPointToUpright(pTR, orientation: .portrait), pTR)
+
+            try assertEqual(MotionMath.portraitNormalizedPointToUpright(pTL, orientation: .landscapeRight), NormalizedPoint(x: 0.0, y: 1.0))
+            try assertEqual(MotionMath.portraitNormalizedPointToUpright(pTR, orientation: .landscapeRight), NormalizedPoint(x: 0.0, y: 0.0))
+            try assertEqual(MotionMath.portraitNormalizedPointToUpright(pBR, orientation: .landscapeRight), NormalizedPoint(x: 1.0, y: 0.0))
+            try assertEqual(MotionMath.portraitNormalizedPointToUpright(pBL, orientation: .landscapeRight), NormalizedPoint(x: 1.0, y: 1.0))
+
+            try assertEqual(MotionMath.portraitNormalizedPointToUpright(pTL, orientation: .landscapeLeft), NormalizedPoint(x: 1.0, y: 0.0))
+            try assertEqual(MotionMath.portraitNormalizedPointToUpright(pTR, orientation: .landscapeLeft), NormalizedPoint(x: 1.0, y: 1.0))
+            try assertEqual(MotionMath.portraitNormalizedPointToUpright(pBR, orientation: .landscapeLeft), NormalizedPoint(x: 0.0, y: 1.0))
+            try assertEqual(MotionMath.portraitNormalizedPointToUpright(pBL, orientation: .landscapeLeft), NormalizedPoint(x: 0.0, y: 0.0))
+
+            let samplePoint = NormalizedPoint(x: 0.23, y: 0.71)
+            let sampleRect = NormalizedRect(x: 0.15, y: 0.25, w: 0.35, h: 0.45)
+
+            for orientation in CameraInterfaceOrientation.allCases {
+                let upPt = MotionMath.portraitNormalizedPointToUpright(samplePoint, orientation: orientation)
+                let rtPt = MotionMath.uprightNormalizedPointToPortrait(upPt, orientation: orientation)
+                try assertEqual(rtPt.x, samplePoint.x, accuracy: 1e-9)
+                try assertEqual(rtPt.y, samplePoint.y, accuracy: 1e-9)
+
+                let upRect = MotionMath.portraitNormalizedRectToUpright(sampleRect, orientation: orientation)
+                let rtRect = MotionMath.uprightNormalizedRectToPortrait(upRect, orientation: orientation)
+                try assertEqual(rtRect.x, sampleRect.x, accuracy: 1e-9)
+                try assertEqual(rtRect.y, sampleRect.y, accuracy: 1e-9)
+                try assertEqual(rtRect.w, sampleRect.w, accuracy: 1e-9)
+                try assertEqual(rtRect.h, sampleRect.h, accuracy: 1e-9)
+            }
+
+            let rightStrip = NormalizedRect(x: 0.85, y: 0.0, w: 0.15, h: 1.0)
+            let upRightStrip = MotionMath.portraitNormalizedRectToUpright(rightStrip, orientation: .landscapeRight)
+            try assertEqual(upRightStrip.x, 0.0, accuracy: 1e-9)
+            try assertEqual(upRightStrip.y, 0.0, accuracy: 1e-9)
+            try assertEqual(upRightStrip.w, 1.0, accuracy: 1e-9)
+            try assertEqual(upRightStrip.h, 0.15, accuracy: 1e-9)
         }
     }
 }

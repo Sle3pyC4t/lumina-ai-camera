@@ -613,4 +613,76 @@ final class ColorRecipeCodecTests: XCTestCase {
             XCTAssertEqual(preset.recipe, preset.recipe.clamped())
         }
     }
+
+    // MARK: - V2.4 Subject Alignment & Disambiguation Models
+
+    func testSubjectCandidatesUserSelectionAndAmbiguousDecisionCodec() throws {
+        // 1. Ambiguous cluttered scene with 4 raw candidates -> clamped to max 3, never synthesizes aligned!
+        let ambiguousJSON = """
+        {
+          "sceneType": "cluttered_street",
+          "subjectStatus": "ambiguous",
+          "detectedSubjectName": null,
+          "detectedSubjectBox": null,
+          "subjectCandidates": [
+            { "id": "bridge", "name": "蓝色天桥", "box": { "x": 0.1, "y": 0.2, "w": 0.7, "h": 0.25 }, "hint": "横跨画面更大气" },
+            { "name": "红色巴士", "box": { "x": 0.6, "y": 0.55, "w": 0.6, "h": 0.5 }, "hint": "切2倍更有港味" },
+            { "id": "empty_skip", "name": "   ", "box": { "x": 0.0, "y": 0.0, "w": 0.1, "h": 0.1 }, "hint": "ignored" },
+            { "id": "sign", "name": "街角招牌", "box": { "x": 0.05, "y": 0.1, "w": 0.2, "h": 0.3 }, "hint": "拍局部细节" },
+            { "id": "fourth", "name": "第四个候选", "box": { "x": 0.4, "y": 0.4, "w": 0.2, "h": 0.2 }, "hint": "应被截断" }
+          ],
+          "defects": [],
+          "compositionScore": 92,
+          "reasonShort": "请点选你想拍的主角"
+        }
+        """
+        let decision = try decoder.decode(DirectorDecision.self, from: Data(ambiguousJSON.utf8)).clamped()
+        XCTAssertEqual(decision.subjectStatus, .ambiguous)
+        XCTAssertNil(decision.detectedSubjectName)
+        XCTAssertNil(decision.detectedSubjectBox)
+        XCTAssertNil(decision.guidance) // NEVER synthesizes aligned when ambiguous even at score 92!
+        XCTAssertEqual(decision.subjectCandidates.count, 3)
+        XCTAssertEqual(decision.subjectCandidates.map(\.name), ["蓝色天桥", "红色巴士", "街角招牌"])
+        XCTAssertFalse(decision.subjectCandidates[1].id.isEmpty) // deterministic fallback id generated
+        XCTAssertEqual(decision.subjectCandidates[1].box.w, 0.4, accuracy: 1e-6) // clamped 0.6+0.6 -> 1.0
+        XCTAssertEqual(decision.subjectCandidates[1].box.h, 0.45, accuracy: 1e-6) // clamped 0.55+0.5 -> 1.0
+
+        // 2. Clear decision with detectedSubjectName & detectedSubjectBox round-trips cleanly
+        let clearJSON = """
+        {
+          "sceneType": "cafe",
+          "subjectStatus": "clear",
+          "detectedSubjectName": "桌角咖啡",
+          "detectedSubjectBox": { "x": 0.3, "y": 0.4, "w": 0.25, "h": 0.3 },
+          "subjectCandidates": [],
+          "compositionScore": 90,
+          "defects": [],
+          "reasonShort": "杯口干净，正好拍"
+        }
+        """
+        let clearDecision = try decoder.decode(DirectorDecision.self, from: Data(clearJSON.utf8))
+        XCTAssertEqual(clearDecision.subjectStatus, .clear)
+        XCTAssertEqual(clearDecision.detectedSubjectName, "桌角咖啡")
+        XCTAssertEqual(clearDecision.detectedSubjectBox, NormalizedRect(x: 0.3, y: 0.4, w: 0.25, h: 0.3))
+        XCTAssertEqual(clearDecision.guidance, .aligned)
+
+        // 3. UserSubjectSelection Codable + clamping + center fallback
+        let selection = UserSubjectSelection(
+            name: "  蓝色天桥  ",
+            normalizedBox: NormalizedRect(x: -0.2, y: 0.8, w: 0.5, h: 0.5),
+            normalizedPoint: NormalizedPoint(x: 1.5, y: -0.1),
+            mode: .freehandLasso
+        ).clamped()
+        XCTAssertEqual(selection.name, "蓝色天桥")
+        XCTAssertEqual(selection.normalizedBox.x, 0.0, accuracy: 1e-9)
+        XCTAssertEqual(selection.normalizedBox.y, 0.8, accuracy: 1e-9)
+        XCTAssertEqual(selection.normalizedBox.w, 0.5, accuracy: 1e-9)
+        XCTAssertEqual(selection.normalizedBox.h, 0.2, accuracy: 1e-9)
+        XCTAssertEqual(selection.normalizedPoint, NormalizedPoint(x: 1.0, y: 0.0))
+        XCTAssertEqual(selection.mode, .freehandLasso)
+
+        let encodedSelection = try encoder.encode(selection)
+        let decodedSelection = try decoder.decode(UserSubjectSelection.self, from: encodedSelection)
+        XCTAssertEqual(decodedSelection, selection)
+    }
 }

@@ -1638,9 +1638,11 @@ public final class CameraEngine: NSObject, ObservableObject {
 
     /// GPU-downscales the latest portrait `CVPixelBuffer` to `preset.maxEdge` (default `512px`),
     /// mirrors front-camera frames, rotates upright via `GradingEngine.orientPortraitFrameForAI`,
+    /// optionally overlays the V2.4 golden subject-selection box (`annotatedSelection`) on the AI copy only,
     /// and encodes JPEG entirely OFF `@MainActor` (`62.5ms -> 0ms` main-thread cost — #137 Section 2 #2).
     public func captureCurrentPreviewForAI(
-        preset: ImageEncodingPreset = .viewfinder
+        preset: ImageEncodingPreset = .viewfinder,
+        annotatedSelection: UserSubjectSelection? = nil
     ) async throws -> EncodedImageResult {
         guard let pixelBuffer = latestFrameStore.snapshot() else {
             throw CameraEngineError.previewFrameUnavailable
@@ -1648,6 +1650,7 @@ public final class CameraEngine: NSObject, ObservableObject {
         let isFront = (cameraPosition == .front)
         let physicalOrient = physicalOrientation
         let engine = gradingEngine
+        let selectionSnapshot = annotatedSelection?.clamped()
         let bufferBox = SendablePixelBufferBox(pixelBuffer: pixelBuffer)
 
         return try await Task.detached(priority: .userInitiated) {
@@ -1657,7 +1660,8 @@ public final class CameraEngine: NSObject, ObservableObject {
                     maxEdge: CGFloat(preset.maxEdge),
                     isFrontCamera: isFront,
                     physicalOrientation: physicalOrient,
-                    gradingEngine: engine
+                    gradingEngine: engine,
+                    annotatedSelection: selectionSnapshot
                 ) else {
                     throw CameraEngineError.previewFrameUnavailable
                 }
@@ -1671,7 +1675,8 @@ public final class CameraEngine: NSObject, ObservableObject {
         maxEdge: CGFloat,
         isFrontCamera: Bool,
         physicalOrientation: CameraInterfaceOrientation,
-        gradingEngine: GradingEngine
+        gradingEngine: GradingEngine,
+        annotatedSelection: UserSubjectSelection? = nil
     ) -> CGImage? {
         autoreleasepool {
             var ciImage = CIImage(cvPixelBuffer: pixelBuffer)
@@ -1704,6 +1709,15 @@ public final class CameraEngine: NSObject, ObservableObject {
                 ciImage,
                 physicalOrientation: physicalOrientation
             )
+
+            // 4. Optional V2.4 visual subject prompt: paint crisp amber-gold target box on the <=512px AI copy
+            //    (live 60fps preview & saved photos remain 100% untouched!).
+            if let selection = annotatedSelection {
+                ciImage = GradingEngine.annotateSubjectSelection(
+                    on: ciImage,
+                    selection: selection
+                )
+            }
 
             return try? gradingEngine.createCGImage(from: ciImage)
         }
@@ -2235,16 +2249,23 @@ public final class CameraEngine: NSObject, ObservableObject {
                 }
             }
 
-            // 2. Focus point or manual lens position
+            // 2. Focus point or manual lens position (map upright AI focusPoint -> Portrait-locked sensor coords!).
             if let lensPosition = plan.focusLensPosition,
                device.isLockingFocusWithCustomLensPositionSupported {
                 let clampedPos = min(max(lensPosition, 0.0), 1.0)
                 device.setFocusModeLocked(lensPosition: clampedPos, completionHandler: nil)
             } else if let focusPoint = plan.focusPoint, device.isFocusPointOfInterestSupported {
-                let devicePoint = convertViewPointToDevicePoint(focusPoint.cgPoint)
+                let portraitFocus = MotionMath.uprightNormalizedPointToPortrait(
+                    focusPoint,
+                    orientation: getPhysicalOrientation()
+                )
+                let devicePoint = convertViewPointToDevicePoint(portraitFocus.cgPoint)
                 device.focusPointOfInterest = devicePoint
                 if device.isFocusModeSupported(.autoFocus) {
                     device.focusMode = .autoFocus
+                }
+                if !cachedAEAFUserLocked {
+                    device.isSubjectAreaChangeMonitoringEnabled = true
                 }
             }
 

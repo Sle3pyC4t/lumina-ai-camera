@@ -2013,6 +2013,405 @@ public enum AITestSuite {
             try assertEqual(resized.height, 256)
             try assertNotEqual(resized.jpegData, largeJPEG.jpegData)
         }
+
+        await runner.runAsync("DeepSeekClientTests.ambiguousClutteredSceneReturnsCandidatesWithNoGuidance") {
+            let img = try makeSyntheticPNGData(width: 400, height: 300)
+            let ambiguousJSON = """
+            {
+              "defects": ["画面主角不明确"],
+              "subjectStatus": "ambiguous",
+              "detectedSubjectName": "街道",
+              "detectedSubjectBox": { "x": 0.1, "y": 0.1, "w": 0.8, "h": 0.8 },
+              "subjectCandidates": [
+                { "id": "bridge", "name": "蓝色天桥", "box": { "x": 0.10, "y": 0.25, "w": 0.70, "h": 0.22 }, "hint": "横跨画面更大气" },
+                { "id": "bus", "name": "红色巴士", "box": { "x": 0.55, "y": 0.55, "w": 0.30, "h": 0.28 }, "hint": "切2倍更有港味" },
+                { "id": "sign", "name": "街角招牌", "box": { "x": 0.08, "y": 0.12, "w": 0.24, "h": 0.35 }, "hint": "抬头拍更出片" },
+                { "id": "extra", "name": "多余候选项", "box": { "x": 0.2, "y": 0.2, "w": 0.1, "h": 0.1 }, "hint": "应被裁掉" }
+              ],
+              "compositionScore": 84,
+              "reasonShort": "请点选你想拍的主角",
+              "sceneType": "cluttered_street",
+              "tip": "往左移",
+              "guidance": {
+                "direction": "left",
+                "amount": "small",
+                "yawDeltaDegrees": -8.0,
+                "shortLabel": "往左移",
+                "isAligned": false
+              },
+              "hardware": { "mode": "autoWithBias", "zoomFactor": 2.0, "evBias": -0.3 }
+            }
+            """
+            let (client, host, _) = makeMockClient { request, _ in
+                return try makeChatCompletionResponse(content: ambiguousJSON, url: request.url!)
+            }
+            defer { AIMockURLProtocol.unregisterHandler(for: host) }
+
+            let coordinator = DirectorRequestCoordinator(client: client)
+            let decision = try await coordinator.requestAnalysis(
+                imageData: img,
+                telemetry: .neutral,
+                capabilities: .iPhone18ProMain
+            )
+
+            try assertEqual(decision.subjectStatus, .ambiguous)
+            try assertEqual(decision.subjectCandidates.count, 3)
+            try assertEqual(decision.subjectCandidates[0].name, "蓝色天桥")
+            try assertEqual(decision.subjectCandidates[1].name, "红色巴士")
+            try assertEqual(decision.subjectCandidates[2].name, "街角招牌")
+            try assertNil(decision.guidance)
+            try assertEqual(decision.tip, "")
+            try assertLessThanOrEqual(decision.compositionScore, 60)
+            try assertNil(decision.hardware.zoomFactor)
+            try assertNil(decision.detectedSubjectName)
+            try assertNil(decision.detectedSubjectBox)
+            try assertEqual(decision.reasonShort, "请点选你想拍的主角")
+            try assertFalse(GuidanceStateMachine.shouldAcceptVerificationPass(decision: decision))
+
+            let snap = await coordinator.currentSessionSnapshot()
+            try assertTrue(snap.recentTurns.isEmpty)
+        }
+
+        await runner.runAsync("DeepSeekClientTests.selectedSubjectForcesClearInjectsPayloadAndPersistsVerification") {
+            let capturedBodies = AILockedBox<[Data]>([])
+            let callIndex = AILockedBox<Int>(0)
+
+            let turn1JSON = """
+            {
+              "defects": ["右侧有杂乱路灯"],
+              "subjectStatus": "ambiguous",
+              "detectedSubjectName": null,
+              "detectedSubjectBox": null,
+              "subjectCandidates": [
+                { "id": "other", "name": "远处大楼", "box": { "x": 0.1, "y": 0.1, "w": 0.3, "h": 0.4 }, "hint": "忽略" }
+              ],
+              "compositionScore": 66,
+              "reasonShort": "避开右侧路灯",
+              "sceneType": "street_bridge",
+              "tip": "往左移",
+              "guidance": {
+                "direction": "left",
+                "amount": "medium",
+                "yawDeltaDegrees": -14.0,
+                "shortLabel": "往左移",
+                "isAligned": false
+              },
+              "hardware": { "mode": "autoWithBias", "focusPoint": null }
+            }
+            """
+
+            let turn2JSON = """
+            {
+              "defects": [],
+              "subjectStatus": "clear",
+              "detectedSubjectName": "蓝色天桥",
+              "detectedSubjectBox": { "x": 0.18, "y": 0.30, "w": 0.64, "h": 0.24 },
+              "subjectCandidates": [],
+              "compositionScore": 92,
+              "reasonShort": "天桥很舒展，正好拍",
+              "sceneType": "street_bridge",
+              "tip": "完美",
+              "guidance": {
+                "direction": "holdStill",
+                "amount": "none",
+                "shortLabel": "完美",
+                "isAligned": true
+              },
+              "hardware": { "mode": "autoWithBias" }
+            }
+            """
+
+            let (client, host, _) = makeMockClient { request, body in
+                var bodies = capturedBodies.get()
+                bodies.append(body)
+                capturedBodies.set(bodies)
+                let idx = callIndex.get()
+                callIndex.set(idx + 1)
+                return try makeChatCompletionResponse(
+                    content: idx == 0 ? turn1JSON : turn2JSON,
+                    url: request.url!
+                )
+            }
+            defer { AIMockURLProtocol.unregisterHandler(for: host) }
+
+            let clock = AILockedBox<Date>(Date(timeIntervalSince1970: 1_736_000_000))
+            let coordinator = DirectorRequestCoordinator(client: client, nowProvider: { clock.get() })
+            let img = try makeSyntheticPNGData(width: 400, height: 300)
+
+            let lassoSelection = UserSubjectSelection(
+                name: nil,
+                normalizedBox: NormalizedRect(x: 0.20, y: 0.30, w: 0.50, h: 0.25),
+                mode: .freehandLasso
+            )
+            let first = try await coordinator.requestAnalysis(
+                imageData: img,
+                telemetry: .neutral,
+                capabilities: .iPhone18ProMain,
+                selectedSubject: lassoSelection
+            )
+            try assertEqual(first.subjectStatus, .clear)
+            try assertTrue(first.subjectCandidates.isEmpty)
+            try assertEqual(first.detectedSubjectName, "选中主角")
+            try assertEqual(first.detectedSubjectBox, lassoSelection.normalizedBox)
+            try assertEqual(first.hardware.focusPoint, lassoSelection.normalizedPoint)
+            try assertEqual(first.guidance?.direction, .left)
+
+            clock.set(clock.get().addingTimeInterval(2.5))
+            let namedSelection = UserSubjectSelection(
+                name: "蓝色天桥",
+                normalizedBox: NormalizedRect(x: 0.18, y: 0.30, w: 0.64, h: 0.24),
+                mode: .candidateTap
+            )
+            let verified = try await coordinator.verifyAlignment(
+                imageData: img,
+                telemetry: .neutral,
+                capabilities: .iPhone18ProMain,
+                verificationRound: 1,
+                selectedSubject: namedSelection
+            )
+            try assertEqual(verified.subjectStatus, .clear)
+            try assertEqual(verified.detectedSubjectName, "蓝色天桥")
+            try assertTrue(GuidanceStateMachine.shouldAcceptVerificationPass(decision: verified))
+
+            let bodies = capturedBodies.get()
+            try assertEqual(bodies.count, 2)
+
+            let req1 = try JSONDecoder().decode(DeepSeekChatRequest.self, from: bodies[0])
+            guard case .parts(let parts1) = req1.messages[1].content,
+                  case .text(let text1) = parts1[0] else {
+                try fail("Expected multimodal parts in turn 1")
+            }
+            try assertTrue(text1.contains("selectedSubject"))
+            try assertTrue(text1.contains("golden highlight box"))
+            try assertTrue(text1.contains("freehandLasso"))
+
+            let req2 = try JSONDecoder().decode(DeepSeekChatRequest.self, from: bodies[1])
+            guard case .parts(let parts2) = req2.messages[1].content,
+                  case .text(let text2) = parts2[0] else {
+                try fail("Expected multimodal parts in turn 2")
+            }
+            try assertTrue(text2.contains("VERIFY-ON-ALIGN"))
+            try assertTrue(text2.contains("subject=\"选中主角\""))
+            try assertTrue(text2.contains("蓝色天桥"))
+            let imageCount2 = parts2.filter {
+                if case .imageURL = $0 { return true }
+                return false
+            }.count
+            try assertEqual(imageCount2, 1)
+        }
+
+        await runner.runAsync("DeepSeekClientTests.ambiguousEmptyCandidatesFallbackAndJargonSanitization") {
+            let img = try makeSyntheticPNGData(width: 400, height: 300)
+
+            let emptyCandJSON = """
+            {
+              "defects": [],
+              "subjectStatus": "ambiguous",
+              "detectedSubjectName": "三分法主体",
+              "subjectCandidates": [
+                { "id": "bad", "name": "三分法构图", "box": { "x": 0.2, "y": 0.2, "w": 0.3, "h": 0.3 }, "hint": "调高ISO曝光" }
+              ],
+              "compositionScore": 95,
+              "reasonShort": "完美",
+              "sceneType": "desk",
+              "tip": "完美",
+              "guidance": {
+                "direction": "holdStill",
+                "amount": "none",
+                "shortLabel": "完美",
+                "isAligned": true
+              },
+              "hardware": { "mode": "autoWithBias", "zoomFactor": 2.0 }
+            }
+            """
+            let (emptyClient, emptyHost, _) = makeMockClient { request, _ in
+                return try makeChatCompletionResponse(content: emptyCandJSON, url: request.url!)
+            }
+            defer { AIMockURLProtocol.unregisterHandler(for: emptyHost) }
+
+            let fallback = try await emptyClient.analyzeViewfinder(
+                imageData: img,
+                telemetry: .neutral,
+                capabilities: .iPhone16Main,
+                userIntent: nil
+            )
+            try assertEqual(fallback.subjectStatus, .clear)
+            try assertTrue(fallback.subjectCandidates.isEmpty)
+            try assertNil(fallback.detectedSubjectName)
+            try assertLessThanOrEqual(fallback.compositionScore, 60)
+            try assertNil(fallback.guidance)
+            try assertEqual(fallback.tip, "")
+            try assertNil(fallback.hardware.zoomFactor)
+            try assertFalse(GuidanceStateMachine.shouldAcceptVerificationPass(decision: fallback))
+
+            let mixedCandJSON = """
+            {
+              "defects": ["画面主角不明确"],
+              "subjectStatus": "ambiguous",
+              "subjectCandidates": [
+                { "id": "cat", "name": "窗台黑猫", "box": { "x": 0.2, "y": 0.2, "w": 0.3, "h": 0.3 }, "hint": "大光圈浅景深更美" },
+                { "id": "cup", "name": "桌角咖啡", "box": { "x": 0.6, "y": 0.6, "w": 0.2, "h": 0.2 }, "hint": "凑近拍更有氛围" }
+              ],
+              "compositionScore": 55,
+              "reasonShort": "请点选你想拍的主角",
+              "sceneType": "cafe",
+              "tip": "",
+              "guidance": null,
+              "hardware": { "mode": "autoWithBias" }
+            }
+            """
+            let (mixedClient, mixedHost, _) = makeMockClient { request, _ in
+                return try makeChatCompletionResponse(content: mixedCandJSON, url: request.url!)
+            }
+            defer { AIMockURLProtocol.unregisterHandler(for: mixedHost) }
+
+            let mixed = try await mixedClient.analyzeViewfinder(
+                imageData: img,
+                telemetry: .neutral,
+                capabilities: .iPhone16Main,
+                userIntent: nil
+            )
+            try assertEqual(mixed.subjectStatus, .ambiguous)
+            try assertEqual(mixed.subjectCandidates.count, 2)
+            try assertEqual(mixed.subjectCandidates[0].name, "窗台黑猫")
+            try assertEqual(mixed.subjectCandidates[0].hint, "")
+            try assertEqual(mixed.subjectCandidates[1].name, "桌角咖啡")
+            try assertEqual(mixed.subjectCandidates[1].hint, "凑近拍更有氛围")
+
+            for token in ["subjectStatus", "detectedSubjectName", "detectedSubjectBox", "subjectCandidates", "selectedSubject", "ambiguous"] {
+                try assertTrue(PromptBuilder.directorSystemPrompt.contains(token), "directorSystemPrompt missing V2.4 token: \(token)")
+            }
+        }
+
+        await runner.runAsync("DeepSeekClientTests.verifyOnAlignPreservesTrackedSubjectAndBlocksAmbiguousBounce") {
+            let capturedBodies = AILockedBox<[Data]>([])
+            let callIndex = AILockedBox<Int>(0)
+
+            let turn0JSON = """
+            {
+              "defects": ["左侧有窗框遮挡"],
+              "subjectStatus": "clear",
+              "detectedSubjectName": "红色巴士",
+              "detectedSubjectBox": { "x": 0.40, "y": 0.45, "w": 0.32, "h": 0.30 },
+              "subjectCandidates": [],
+              "compositionScore": 64,
+              "reasonShort": "避开左侧窗框",
+              "sceneType": "cluttered_street",
+              "tip": "往右移",
+              "guidance": {
+                "direction": "right",
+                "amount": "medium",
+                "yawDeltaDegrees": 14.0,
+                "shortLabel": "往右移",
+                "isAligned": false
+              },
+              "hardware": { "mode": "autoWithBias" }
+            }
+            """
+
+            let turn1AmbiguousBounceJSON = """
+            {
+              "defects": ["画面主角不明确"],
+              "subjectStatus": "ambiguous",
+              "detectedSubjectName": null,
+              "subjectCandidates": [
+                { "id": "b1", "name": "蓝色天桥", "box": { "x": 0.1, "y": 0.2, "w": 0.7, "h": 0.2 }, "hint": "大气" }
+              ],
+              "compositionScore": 55,
+              "reasonShort": "请点选你想拍的主角",
+              "sceneType": "cluttered_street",
+              "tip": "",
+              "guidance": null,
+              "hardware": { "mode": "autoWithBias", "zoomFactor": 2.0 }
+            }
+            """
+
+            let turn2CleanJSON = """
+            {
+              "defects": [],
+              "subjectStatus": "clear",
+              "detectedSubjectName": null,
+              "subjectCandidates": [],
+              "compositionScore": 91,
+              "reasonShort": "干净了，正好拍",
+              "sceneType": "cluttered_street",
+              "tip": "完美",
+              "guidance": {
+                "direction": "holdStill",
+                "amount": "none",
+                "shortLabel": "完美",
+                "isAligned": true
+              },
+              "hardware": { "mode": "autoWithBias" }
+            }
+            """
+
+            let (client, host, _) = makeMockClient { request, body in
+                var bodies = capturedBodies.get()
+                bodies.append(body)
+                capturedBodies.set(bodies)
+                let idx = callIndex.get()
+                callIndex.set(idx + 1)
+                let content = idx == 0 ? turn0JSON : (idx == 1 ? turn1AmbiguousBounceJSON : turn2CleanJSON)
+                return try makeChatCompletionResponse(content: content, url: request.url!)
+            }
+            defer { AIMockURLProtocol.unregisterHandler(for: host) }
+
+            let clock = AILockedBox<Date>(Date(timeIntervalSince1970: 1_736_100_000))
+            let coordinator = DirectorRequestCoordinator(client: client, nowProvider: { clock.get() })
+            let img = try makeSyntheticPNGData(width: 400, height: 300)
+
+            let busSelection = UserSubjectSelection(
+                name: "红色巴士",
+                normalizedBox: NormalizedRect(x: 0.40, y: 0.45, w: 0.32, h: 0.30),
+                mode: .candidateTap
+            )
+            let d0 = try await coordinator.requestAnalysis(
+                imageData: img,
+                telemetry: .neutral,
+                capabilities: .iPhone18ProMain,
+                selectedSubject: busSelection
+            )
+            try assertEqual(d0.detectedSubjectName, "红色巴士")
+
+            clock.set(clock.get().addingTimeInterval(2.0))
+            let v1 = try await coordinator.verifyAlignment(
+                imageData: img,
+                telemetry: .neutral,
+                capabilities: .iPhone18ProMain,
+                verificationRound: 1,
+                selectedSubject: nil
+            )
+            try assertEqual(v1.subjectStatus, .clear)
+            try assertTrue(v1.subjectCandidates.isEmpty)
+            try assertEqual(v1.detectedSubjectName, "红色巴士")
+            try assertNil(v1.guidance)
+            try assertLessThanOrEqual(v1.compositionScore, 60)
+            try assertFalse(GuidanceStateMachine.shouldAcceptVerificationPass(decision: v1))
+
+            let bodies = capturedBodies.get()
+            let v1Req = try JSONDecoder().decode(DeepSeekChatRequest.self, from: bodies[1])
+            guard case .parts(let v1Parts) = v1Req.messages[1].content,
+                  case .text(let v1Prompt) = v1Parts[0] else {
+                try fail("Expected multimodal parts for verification pass")
+            }
+            try assertTrue(v1Prompt.contains("VERIFY-ON-ALIGN"))
+            try assertTrue(v1Prompt.contains("红色巴士"))
+            try assertTrue(v1Prompt.contains("NEVER revert to \"ambiguous\""))
+            try assertFalse(v1Prompt.contains("return subjectStatus=\"ambiguous\""))
+
+            clock.set(clock.get().addingTimeInterval(2.0))
+            let v2 = try await coordinator.verifyAlignment(
+                imageData: img,
+                telemetry: .neutral,
+                capabilities: .iPhone18ProMain,
+                verificationRound: 2,
+                selectedSubject: nil
+            )
+            try assertEqual(v2.subjectStatus, .clear)
+            try assertEqual(v2.detectedSubjectName, "红色巴士")
+            try assertTrue(GuidanceStateMachine.shouldAcceptVerificationPass(decision: v2))
+        }
     }
 
     // MARK: - Helpers

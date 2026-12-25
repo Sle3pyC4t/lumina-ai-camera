@@ -89,9 +89,16 @@ public struct ViewfinderScreen: View {
     @State private var showPhotosPermissionAlert: Bool = false
     @State private var showMicPermissionAlert: Bool = false
 
-    // Inline filter intensity & Pro manual strip state
+    // Inline filter intensity, Pro manual strip & V2.4 subject alignment state
     @State private var showFilterIntensitySlider: Bool = false
     @State private var showProApertureStrip: Bool = false
+    @State private var isSubjectSelectionMode: Bool = false
+    @State private var lockedSubject: UserSubjectSelection?
+    @State private var lockedSubjectAnchor: MotionAttitudeSnapshot?
+    @State private var detectedSubjectName: String?
+    @State private var detectedSubjectBox: NormalizedRect?
+    @State private var confirmedSubjectFlashToken: UUID = UUID()
+    @State private var pendingCandidates: [SubjectCandidate] = []
 
     private enum ActiveFullScreenCover: Identifiable {
         case darkroom(DarkroomSessionInput)
@@ -153,6 +160,20 @@ public struct ViewfinderScreen: View {
             && !cameraEngine.isCapturingBurst
             && countdownRemaining == nil
             && !speechRecognizer.isListening
+    }
+
+    private var activeSubjectLabel: String? {
+        if let name = detectedSubjectName?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty {
+            return name
+        }
+        if let name = lockedSubject?.name?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty {
+            return name
+        }
+        return nil
+    }
+
+    private var isSubjectInteractionActive: Bool {
+        isSubjectSelectionMode || !pendingCandidates.isEmpty
     }
 
     private var iconRotationAngle: Angle {
@@ -345,6 +366,7 @@ public struct ViewfinderScreen: View {
             motionTracker.hapticsEnabled = settings.enableHaptics
             motionTracker.isFrontCamera = (cameraEngine.cameraPosition == .front)
             motionTracker.isAutoSteadyEnabled = shouldAutoSteadyRun
+            motionTracker.setAutoSteadyPaused(isSubjectInteractionActive)
             motionTracker.onReadyForVisualVerification = {
                 triggerVisualVerification()
             }
@@ -352,13 +374,17 @@ public struct ViewfinderScreen: View {
                 if let backoff = autoSteadyOfflineBackoffUntil, Date() < backoff {
                     return
                 }
-                Task { await triggerDirectorAnalysis(userIntent: nil, silentOnMissingKey: true) }
+                Task { await triggerDirectorAnalysis(userIntent: nil, selectedSubject: nil, silentOnMissingKey: true) }
             }
             motionTracker.onPhysicalOrientationChanged = { _ in
                 focusReticlePoint = nil
                 isAdjustingExposureDrag = false
+                clearSubjectAlignmentState()
                 cancelVerificationAndResetRound()
-                Task { await directorCoordinator.cancelCurrent() }
+                cancelInFlightDirectorAnalysis()
+            }
+            motionTracker.onSubjectAnchorExceededDrift = {
+                clearSubjectAlignmentState()
             }
             motionTracker.start()
 
@@ -374,13 +400,14 @@ public struct ViewfinderScreen: View {
             cancelCountdown()
             missingKeyDismissTask?.cancel()
             focusReticleHideTask?.cancel()
-            slowNetworkHintTask?.cancel()
             motionTracker.onReadyForVisualVerification = nil
             motionTracker.onAutoSteadyTrigger = nil
             motionTracker.onPhysicalOrientationChanged = nil
+            motionTracker.onSubjectAnchorExceededDrift = nil
+            motionTracker.setSubjectDriftAnchor(nil)
             cancelVerificationAndResetRound()
+            cancelInFlightDirectorAnalysis()
             motionTracker.stop()
-            Task { await directorCoordinator.cancelCurrent() }
         }
         .onChange(of: shouldKeepScreenAwake) { _, keepAwake in
             UIApplication.shared.isIdleTimerDisabled = keepAwake
@@ -393,7 +420,7 @@ public struct ViewfinderScreen: View {
             if hasModal {
                 cancelCountdown()
                 cancelVerificationAndResetRound()
-                Task { await directorCoordinator.cancelCurrent() }
+                cancelInFlightDirectorAnalysis()
             }
         }
         .onChange(of: scenePhase) { _, phase in
@@ -404,24 +431,29 @@ public struct ViewfinderScreen: View {
                 }
             } else {
                 cancelCountdown()
+                clearSubjectAlignmentState()
                 cancelVerificationAndResetRound()
+                cancelInFlightDirectorAnalysis()
                 motionTracker.clearGuidance()
                 motionTracker.stop()
-                Task { await directorCoordinator.cancelCurrent() }
             }
         }
     }
 
     private var bodyStage2: some View {
         bodyStage1
+            .onChange(of: isSubjectInteractionActive) { _, paused in
+                motionTracker.setAutoSteadyPaused(paused)
+            }
             .onChange(of: activeCover != nil) { _, hasCover in
                 if hasCover {
                     cancelCountdown()
+                    clearSubjectAlignmentState()
                     cancelVerificationAndResetRound()
+                    cancelInFlightDirectorAnalysis()
                     motionTracker.clearGuidance()
                     cameraEngine.pauseForOverlay()
                     motionTracker.stop()
-                    Task { await directorCoordinator.cancelCurrent() }
                 } else {
                     cameraEngine.resumeFromOverlay()
                     if scenePhase == .active {
@@ -468,12 +500,10 @@ public struct ViewfinderScreen: View {
             }
             .onChange(of: settings.directorMode) { _, newMode in
                 if newMode != .autoPatrol {
+                    clearSubjectAlignmentState()
                     cancelVerificationAndResetRound()
+                    cancelInFlightDirectorAnalysis(resetSession: true)
                     motionTracker.clearGuidance()
-                    Task {
-                        await directorCoordinator.cancelCurrent()
-                        await directorCoordinator.resetSession()
-                    }
                 }
             }
             .photosPicker(
@@ -493,7 +523,7 @@ public struct ViewfinderScreen: View {
     private var topBar: some View {
         let isAutoOn = settings.isAutoGuidanceEnabled
         return ZStack {
-            // Center: Aspect Ratio (+ RAW toggle in Pro Mode)
+            // Center: Aspect Ratio (+ RAW & Variable Aperture toggles in Pro Mode — cleanly fits 393pt with zero Zoom Row overlap!)
             HStack(spacing: 4) {
                 aspectRatioPillButton
                 if settings.isProMode {
@@ -513,6 +543,30 @@ public struct ViewfinderScreen: View {
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("切换 RAW 与 HEIF 格式")
+
+                    if cameraEngine.capabilities.supportsVariableAperture {
+                        Button {
+                            withAnimation(.snappy(duration: 0.2)) {
+                                showProApertureStrip.toggle()
+                            }
+                        } label: {
+                            Text(VariableApertureBridge.formatApertureStop(cameraEngine.telemetry.aperture))
+                                .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                                .foregroundStyle(showProApertureStrip ? .black : Color("AccentColor"))
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 5)
+                                .background(
+                                    showProApertureStrip ? Color("AccentColor") : Color.white.opacity(0.09),
+                                    in: Capsule()
+                                )
+                                .rotationEffect(iconRotationAngle)
+                                .animation(.easeInOut(duration: 0.22), value: orientationModel.physicalOrientation)
+                                .frame(minWidth: 44, minHeight: 44)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("手动光圈档位")
+                    }
                 }
             }
 
@@ -687,12 +741,10 @@ public struct ViewfinderScreen: View {
         Button {
             captureSequence &+= 1
             cancelCountdown()
+            clearSubjectAlignmentState()
             cancelVerificationAndResetRound()
+            cancelInFlightDirectorAnalysis(resetSession: true)
             motionTracker.clearGuidance()
-            Task {
-                await directorCoordinator.cancelCurrent()
-                await directorCoordinator.resetSession()
-            }
             cameraEngine.toggleCameraPosition()
         } label: {
             Image(systemName: "arrow.triangle.2.circlepath.camera")
@@ -717,12 +769,10 @@ public struct ViewfinderScreen: View {
         }
         settings.isAutoGuidanceEnabled = nextState
         if !nextState {
+            clearSubjectAlignmentState()
             cancelVerificationAndResetRound()
+            cancelInFlightDirectorAnalysis(resetSession: true)
             motionTracker.clearGuidance()
-            Task {
-                await directorCoordinator.cancelCurrent()
-                await directorCoordinator.resetSession()
-            }
         }
     }
 
@@ -736,6 +786,10 @@ public struct ViewfinderScreen: View {
                     contentMode: .aspectFill,
                     isPaused: isPreviewPaused,
                     onTapToFocus: { normalizedImagePoint in
+                        if !pendingCandidates.isEmpty {
+                            clearSubjectAlignmentState()
+                            motionTracker.dismissGuidanceByUser()
+                        }
                         if motionTracker.hasActiveGuidance || motionTracker.isAwaitingVerification {
                             cancelVerificationAndResetRound()
                             motionTracker.dismissGuidanceByUser()
@@ -798,7 +852,7 @@ public struct ViewfinderScreen: View {
                     .opacity(shutterFlashOpacity)
                     .allowsHitTesting(false)
 
-                // V2.3 Gravity-Rotated HUD Overlay (isolated motion leaf + AE/AF lock + countdown + analyzing + telemetry!)
+                // V2.4 Gravity-Rotated HUD Overlay (Prominent AI Thinking Pill + Breathing Glow + Subject Badge + Disambiguation Strip!)
                 if !cameraEngine.isCameraControlsFullscreen {
                     DirectorHUDOverlay(
                         motionTracker: motionTracker,
@@ -814,18 +868,20 @@ public struct ViewfinderScreen: View {
                         thermalWarning: thermalBannerText,
                         isProMode: settings.isProMode,
                         hideCenterGuidance: showVoiceCommandOverlay,
+                        activeSubjectLabel: activeSubjectLabel,
+                        hasLockedSubjectSelection: lockedSubject != nil,
+                        pendingCandidates: pendingCandidates,
+                        isSubjectSelectionMode: isSubjectSelectionMode,
                         onDismissGuidance: {
                             cancelVerificationAndResetRound()
+                            cancelInFlightDirectorAnalysis()
                             motionTracker.dismissGuidanceByUser()
-                            Task { await directorCoordinator.cancelCurrent() }
                         },
                         onCancelAnalyzing: {
-                            analysisGeneration &+= 1
-                            isAnalyzingDirector = false
-                            isSlowNetworkAnalyzing = false
-                            slowNetworkHintTask?.cancel()
-                            motionTracker.notifyBusyAnalyzing(false)
-                            Task { await directorCoordinator.cancelCurrent() }
+                            cancelInFlightDirectorAnalysis()
+                            if lockedSubject != nil && activeSubjectLabel == nil {
+                                clearSubjectAlignmentState()
+                            }
                         },
                         onUnlockAEAF: {
                             cameraEngine.unlockAEAF()
@@ -835,11 +891,53 @@ public struct ViewfinderScreen: View {
                         onCancelCountdown: {
                             cancelCountdown()
                         },
+                        onClearLockedSubject: {
+                            clearSubjectAlignmentState()
+                            cancelVerificationAndResetRound()
+                            cancelInFlightDirectorAnalysis(resetSession: true)
+                            motionTracker.dismissGuidanceByUser()
+                        },
+                        onDismissCandidates: {
+                            clearSubjectAlignmentState()
+                            cancelVerificationAndResetRound()
+                            cancelInFlightDirectorAnalysis()
+                            motionTracker.dismissGuidanceByUser()
+                        },
+                        onSelectCandidate: { candidate in
+                            handleCandidateSelected(candidate)
+                        },
+                        onEnterLassoMode: {
+                            enterSubjectSelectionMode()
+                        },
                         onTapTelemetryBar: {
                             if settings.isProMode {
                                 withAnimation(.snappy(duration: 0.2)) {
                                     showProApertureStrip.toggle()
                                 }
+                            }
+                        }
+                    )
+                }
+
+                // V2.4 Interactive Candidate Pins, Transient 1.5s Confirmation Brackets & Freehand Lasso Canvas
+                if !cameraEngine.isCameraControlsFullscreen {
+                    SubjectSelectionOverlay(
+                        previewRenderer: cameraEngine.previewRenderer,
+                        orientationModel: orientationModel,
+                        isSelectionMode: isSubjectSelectionMode && countdownRemaining == nil,
+                        candidates: (isAnalyzingDirector || countdownRemaining != nil) ? [] : pendingCandidates,
+                        confirmedSubjectBox: detectedSubjectBox,
+                        confirmedSubjectName: activeSubjectLabel,
+                        confirmedFlashToken: confirmedSubjectFlashToken,
+                        onSelectCandidate: { candidate in
+                            handleCandidateSelected(candidate)
+                        },
+                        onCompleteUserSelection: { selection in
+                            handleUserSelectionCompleted(selection)
+                        },
+                        onCancelSelectionMode: {
+                            withAnimation(.snappy(duration: 0.18)) {
+                                isSubjectSelectionMode = false
                             }
                         }
                     )
@@ -931,7 +1029,7 @@ public struct ViewfinderScreen: View {
                                 .padding(.vertical, 7)
                                 .background(.black.opacity(0.80), in: Capsule())
                                 .overlay(Capsule().strokeBorder(.orange.opacity(0.55), lineWidth: 0.8))
-                                .padding(.top, (showMissingKeyBanner || cameraEngine.isAEAFUserLocked) ? 62 : 14)
+                                .padding(.top, (showMissingKeyBanner || cameraEngine.isAEAFUserLocked || isAnalyzingDirector || activeSubjectLabel != nil || lockedSubject != nil) ? 62 : 14)
                             Spacer()
                         }
                         .allowsHitTesting(false)
@@ -1068,37 +1166,13 @@ public struct ViewfinderScreen: View {
 
     private var bottomControlDeck: some View {
         VStack(spacing: 8) {
-            // Zoom Row: ZStack-centered above Shutter, optional Pro aperture on left & Flip on right
+            // Zoom Row: ZStack-centered above Shutter, `◎ 主角` (44pt) on left & Flip (44pt) on right — zero overlap even at 5 zoom stops on 393pt!
             ZStack {
                 zoomWheel
 
-                HStack {
-                    if settings.isProMode && cameraEngine.capabilities.supportsVariableAperture {
-                        Button {
-                            withAnimation(.snappy(duration: 0.2)) {
-                                showProApertureStrip.toggle()
-                            }
-                        } label: {
-                            Text(VariableApertureBridge.formatApertureStop(cameraEngine.telemetry.aperture))
-                                .font(.system(size: 11, weight: .bold, design: .monospaced))
-                                .foregroundStyle(showProApertureStrip ? .black : Color("AccentColor"))
-                                .padding(.horizontal, 9)
-                                .padding(.vertical, 6)
-                                .background(
-                                    showProApertureStrip ? Color("AccentColor") : Color.white.opacity(0.12),
-                                    in: Capsule()
-                                )
-                                .rotationEffect(iconRotationAngle)
-                                .animation(.easeInOut(duration: 0.22), value: orientationModel.physicalOrientation)
-                                .frame(minWidth: 44, minHeight: 44)
-                                .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("手动光圈档位")
-                    }
-
+                HStack(spacing: 0) {
+                    subjectLassoButton
                     Spacer(minLength: 0)
-
                     flipCameraButton
                 }
             }
@@ -1408,6 +1482,141 @@ public struct ViewfinderScreen: View {
         }
     }
 
+    private var subjectLassoButton: some View {
+        let isHighlighted = isSubjectSelectionMode || lockedSubject != nil
+        return Button {
+            if isSubjectSelectionMode {
+                withAnimation(.snappy(duration: 0.18)) {
+                    isSubjectSelectionMode = false
+                }
+            } else {
+                enterSubjectSelectionMode()
+            }
+        } label: {
+            VStack(spacing: 1) {
+                Image(systemName: "scope")
+                    .font(.system(size: 13, weight: .semibold))
+                Text("主角")
+                    .font(.system(size: 9, weight: .bold))
+                    .lineLimit(1)
+            }
+            .foregroundStyle(isSubjectSelectionMode ? .black : (isHighlighted ? Color("AccentColor") : .white.opacity(0.90)))
+            .frame(width: 40, height: 38)
+            .background(
+                isSubjectSelectionMode
+                    ? Color("AccentColor")
+                    : (isHighlighted ? Color("AccentColor").opacity(0.24) : Color.white.opacity(0.12)),
+                in: RoundedRectangle(cornerRadius: 11, style: .continuous)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    .strokeBorder(
+                        isHighlighted ? Color("AccentColor") : Color.white.opacity(0.14),
+                        lineWidth: 0.9
+                    )
+            )
+            .rotationEffect(iconRotationAngle)
+            .animation(.easeInOut(duration: 0.22), value: orientationModel.physicalOrientation)
+            .frame(width: 44, height: 44)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(cameraEngine.authorizationStatus == .denied || cameraEngine.authorizationStatus == .restricted)
+        .accessibilityLabel(isSubjectSelectionMode ? "取消圈选主角" : "圈选拍摄主角")
+    }
+
+    private func enterSubjectSelectionMode() {
+        if !settings.hasAPIKey {
+            presentMissingKeyBanner()
+            return
+        }
+        if settings.enableHaptics {
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        }
+        cancelVerificationAndResetRound()
+        cancelInFlightDirectorAnalysis()
+        motionTracker.clearGuidance()
+        pendingCandidates = []
+        withAnimation(.snappy(duration: 0.18)) {
+            isSubjectSelectionMode = true
+        }
+    }
+
+    private func handleCandidateSelected(_ candidate: SubjectCandidate) {
+        if settings.enableHaptics {
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        }
+        let selection = UserSubjectSelection(
+            name: candidate.name,
+            normalizedBox: candidate.box,
+            normalizedPoint: candidate.box.center,
+            mode: .candidateTap
+        ).clamped()
+        commitSubjectSelection(selection)
+    }
+
+    private func handleUserSelectionCompleted(_ selection: UserSubjectSelection) {
+        if settings.enableHaptics {
+            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        }
+        withAnimation(.snappy(duration: 0.16)) {
+            isSubjectSelectionMode = false
+        }
+        commitSubjectSelection(selection)
+    }
+
+    private func commitSubjectSelection(_ selection: UserSubjectSelection) {
+        pendingCandidates = []
+        lockedSubject = selection
+        detectedSubjectName = selection.name
+        detectedSubjectBox = selection.normalizedBox
+        confirmedSubjectFlashToken = UUID()
+
+        let anchor = motionTracker.currentAttitudeSnapshot()
+        lockedSubjectAnchor = anchor
+        motionTracker.setSubjectDriftAnchor(anchor, thresholdDegrees: 35.0)
+
+        // Focus & expose hardware lens directly onto the user's selected subject!
+        let portraitPt = MotionMath.uprightNormalizedPointToPortrait(
+            selection.normalizedPoint,
+            orientation: orientationModel.physicalOrientation
+        )
+        cameraEngine.focusAndExpose(at: CGPoint(x: portraitPt.x, y: portraitPt.y))
+
+        Task {
+            await triggerDirectorAnalysis(
+                userIntent: nil,
+                selectedSubject: selection,
+                silentOnMissingKey: false
+            )
+        }
+    }
+
+    private func clearSubjectAlignmentState() {
+        isSubjectSelectionMode = false
+        lockedSubject = nil
+        lockedSubjectAnchor = nil
+        detectedSubjectName = nil
+        detectedSubjectBox = nil
+        pendingCandidates = []
+        motionTracker.setSubjectDriftAnchor(nil)
+    }
+
+    private func cancelInFlightDirectorAnalysis(resetSession: Bool = false) {
+        analysisGeneration &+= 1
+        isAnalyzingDirector = false
+        isSlowNetworkAnalyzing = false
+        slowNetworkHintTask?.cancel()
+        slowNetworkHintTask = nil
+        motionTracker.notifyBusyAnalyzing(verificationTask != nil)
+        Task {
+            await directorCoordinator.cancelCurrent()
+            if resetSession {
+                await directorCoordinator.resetSession()
+            }
+        }
+    }
+
     private func cancelVerificationAndResetRound() {
         verificationGeneration &+= 1
         verificationTask?.cancel()
@@ -1419,10 +1628,14 @@ public struct ViewfinderScreen: View {
         motionTracker.notifyBusyAnalyzing(isAnalyzingDirector)
     }
 
-    /// Triggers AI Director framing analysis (called by hands-free `SteadyHoldDetector` OR manual `✨ 帮我拍` / voice).
-    /// Immediately clears any prior guidance (zero stale green resurrection on cancel/error!) and sets feedback
-    /// BEFORE off-main-thread GPU frame capture. Enforces Ironclad Zero-Fake-Green Invariant!
-    private func triggerDirectorAnalysis(userIntent: String?, silentOnMissingKey: Bool = false) async {
+    /// Triggers AI Director framing analysis (called by hands-free `SteadyHoldDetector`, manual `✨ 帮我拍` / voice,
+    /// or V2.4 Subject Alignment tap/lasso). Immediately clears prior guidance and displays prominent thinking state
+    /// BEFORE off-main-thread GPU capture. Enforces Subject Disambiguation + Ironclad Zero-Fake-Green Invariant!
+    private func triggerDirectorAnalysis(
+        userIntent: String?,
+        selectedSubject: UserSubjectSelection? = nil,
+        silentOnMissingKey: Bool = false
+    ) async {
         if !settings.hasAPIKey {
             if !silentOnMissingKey {
                 presentMissingKeyBanner()
@@ -1430,11 +1643,22 @@ public struct ViewfinderScreen: View {
             return
         }
 
-        if !silentOnMissingKey && settings.enableHaptics {
+        if !silentOnMissingKey && selectedSubject == nil && settings.enableHaptics {
             UIImpactFeedbackGenerator(style: .light).impactOccurred()
         }
 
-        // Clear any prior guidance immediately so cancel/error can NEVER resurrect stale green `拍！`
+        // Clear prior guidance & candidates immediately so cancel/error can NEVER resurrect stale green `拍！`
+        pendingCandidates = []
+        if selectedSubject == nil,
+           let intent = userIntent?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !intent.isEmpty {
+            // Explicit new voice/text intent replaces any previously locked subject
+            lockedSubject = nil
+            lockedSubjectAnchor = nil
+            detectedSubjectName = nil
+            detectedSubjectBox = nil
+            motionTracker.setSubjectDriftAnchor(nil)
+        }
         motionTracker.clearGuidance()
         cancelVerificationAndResetRound()
 
@@ -1467,9 +1691,15 @@ public struct ViewfinderScreen: View {
         let anchorAttitude = motionTracker.snapshotAnchorAttitude()
         let encodedFrame: EncodedImageResult
         do {
-            // Runs GPU downscale + upright gravity rotation + JPEG encoding completely OFF @MainActor!
-            encodedFrame = try await cameraEngine.captureCurrentPreviewForAI(preset: .viewfinder)
+            // Paint crisp golden highlight box ONLY when the user just tapped/circled `selectedSubject` on THIS frame!
+            encodedFrame = try await cameraEngine.captureCurrentPreviewForAI(
+                preset: .viewfinder,
+                annotatedSelection: selectedSubject
+            )
         } catch {
+            if selectedSubject != nil && detectedSubjectName == nil {
+                clearSubjectAlignmentState()
+            }
             if !silentOnMissingKey {
                 flashToast(error.localizedDescription)
             }
@@ -1492,7 +1722,8 @@ public struct ViewfinderScreen: View {
                 imageData: encodedFrame.jpegData,
                 telemetry: telemetrySnapshot,
                 capabilities: capabilitiesSnapshot,
-                userIntent: userIntent
+                userIntent: userIntent,
+                selectedSubject: selectedSubject
             )
             guard !Task.isCancelled,
                   analysisGeneration == myGen,
@@ -1504,6 +1735,9 @@ public struct ViewfinderScreen: View {
 
             // Drop stale slow-LTE responses if user already turned > 28° away
             if let anchor = anchorAttitude, motionTracker.angularDriftDegrees(from: anchor) > 28.0 {
+                if selectedSubject != nil && detectedSubjectName == nil {
+                    clearSubjectAlignmentState()
+                }
                 if !silentOnMissingKey {
                     flashToast("画面已移动，请重新对准")
                 }
@@ -1511,6 +1745,58 @@ public struct ViewfinderScreen: View {
             }
 
             autoSteadyOfflineBackoffUntil = nil
+
+            // Case 3: Ambiguous cluttered scene -> ask user to pick a subject candidate instead of guessing an arrow!
+            // If the user already locked a subject (e.g. post-Smart-Zoom recheck), NEVER bounce back to `.ambiguous`
+            // or drop the locked subject!
+            if selectedSubject == nil, decision.subjectStatus == .ambiguous {
+                motionTracker.clearGuidance()
+                if lockedSubject == nil, !decision.subjectCandidates.isEmpty {
+                    detectedSubjectName = nil
+                    detectedSubjectBox = nil
+                    pendingCandidates = decision.subjectCandidates
+                    motionTracker.setSubjectDriftAnchor(anchorAttitude, thresholdDegrees: 35.0)
+                }
+                return
+            }
+
+            // Clear subject confirmed -> update subject label/box and flash 1.5s corner brackets!
+            pendingCandidates = []
+            let resolvedName: String? = {
+                if let named = decision.detectedSubjectName, !named.isEmpty {
+                    return named
+                }
+                if let explicit = selectedSubject?.name, !explicit.isEmpty {
+                    return explicit
+                }
+                if let lockedName = lockedSubject?.name, !lockedName.isEmpty {
+                    return lockedName
+                }
+                return nil
+            }()
+            let resolvedBox = decision.detectedSubjectBox ?? selectedSubject?.normalizedBox
+            detectedSubjectName = resolvedName
+            detectedSubjectBox = resolvedBox
+            if let selected = selectedSubject {
+                var updated = selected
+                if let resolvedName, !resolvedName.isEmpty {
+                    updated.name = resolvedName
+                }
+                lockedSubject = updated
+            } else if let resolvedName,
+                      let priorName = lockedSubject?.name,
+                      !priorName.isEmpty,
+                      priorName != resolvedName {
+                // Scene changed to a different subject without explicit re-selection — release stale lock box
+                lockedSubject = nil
+                lockedSubjectAnchor = nil
+            }
+            if resolvedBox != nil {
+                confirmedSubjectFlashToken = UUID()
+            }
+            if resolvedName != nil || lockedSubject != nil {
+                motionTracker.setSubjectDriftAnchor(anchorAttitude, thresholdDegrees: 35.0)
+            }
 
             let allowZoom = (userIntent != nil && !userIntent!.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             let isSmartZoom = (decision.guidance?.direction == .zoomIn || decision.guidance?.direction == .zoomOut)
@@ -1555,6 +1841,9 @@ public struct ViewfinderScreen: View {
         } catch let dsError as DeepSeekError where dsError == .cancelled {
             // Superseded by newer frame, shutter, or user cancel — ignore cleanly.
         } catch {
+            if selectedSubject != nil && detectedSubjectName == nil {
+                clearSubjectAlignmentState()
+            }
             if silentOnMissingKey {
                 autoSteadyOfflineBackoffUntil = Date().addingTimeInterval(10.0)
             } else {
@@ -1676,6 +1965,15 @@ public struct ViewfinderScreen: View {
                     } else {
                         motionTracker.clearGuidance()
                     }
+                } else if decision.subjectStatus == .ambiguous {
+                    motionTracker.clearGuidance()
+                    // Never wipe an explicitly locked subject or pop disambiguation over it during Verify-on-Align!
+                    if lockedSubject == nil, !decision.subjectCandidates.isEmpty, currentRound < 3 {
+                        detectedSubjectName = nil
+                        detectedSubjectBox = nil
+                        pendingCandidates = decision.subjectCandidates
+                        motionTracker.setSubjectDriftAnchor(anchorAttitude, thresholdDegrees: 35.0)
+                    }
                 } else if currentRound >= 3 {
                     // Honest exit after 3 failed verification rounds — NEVER fake green `拍！`!
                     motionTracker.clearGuidance()
@@ -1771,6 +2069,11 @@ public struct ViewfinderScreen: View {
 
     private func startSelfTimerCountdown(seconds: Int) {
         countdownTask?.cancel()
+        isSubjectSelectionMode = false
+        pendingCandidates = []
+        cancelVerificationAndResetRound()
+        cancelInFlightDirectorAnalysis()
+        motionTracker.clearGuidance()
         countdownRemaining = seconds
         countdownTask = Task { @MainActor in
             for remaining in stride(from: seconds, through: 1, by: -1) {
@@ -1798,11 +2101,12 @@ public struct ViewfinderScreen: View {
         guard !cameraEngine.isCapturingPhoto, !cameraEngine.isCapturingBurst else { return }
 
         captureSequence &+= 1
+        clearSubjectAlignmentState()
         cancelVerificationAndResetRound()
+        cancelInFlightDirectorAnalysis()
         motionTracker.clearGuidance()
         motionTracker.recordShotCaptured()
         Task {
-            await directorCoordinator.cancelCurrent()
             await directorCoordinator.recordShutterCaptured()
         }
 
@@ -1875,11 +2179,12 @@ public struct ViewfinderScreen: View {
         }
         captureSequence &+= 1
         cancelCountdown()
+        clearSubjectAlignmentState()
         cancelVerificationAndResetRound()
+        cancelInFlightDirectorAnalysis()
         motionTracker.clearGuidance()
         motionTracker.recordShotCaptured()
         Task {
-            await directorCoordinator.cancelCurrent()
             await directorCoordinator.recordShutterCaptured()
         }
         Task {

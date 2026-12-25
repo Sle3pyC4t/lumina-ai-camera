@@ -1546,4 +1546,109 @@ final class GradingEngineTests: XCTestCase {
             }
         }
     }
+
+    // MARK: - 16. V2.4 Visual Subject Annotation (Portrait, Landscape & End-to-End MotionMath Alignment)
+
+    func testAnnotateSubjectSelectionPortraitLandscapeAndLandscapeRightEndToEnd() {
+        // 1. Portrait 384×512 image: box in upper-left quadrant (top-left normalized x: 0.20..0.60, y: 0.15..0.45)
+        let portraitBase = CIImage(cgImage: makeSolidCGImage(width: 384, height: 512, r: 90, g: 110, b: 140))
+        let portraitBox = NormalizedRect(x: 0.20, y: 0.15, w: 0.40, h: 0.30)
+        let portraitSelection = UserSubjectSelection(
+            name: "测试主角",
+            normalizedBox: portraitBox,
+            mode: .candidateTap
+        )
+        let annotatedPortrait = GradingEngine.annotateSubjectSelection(on: portraitBase, selection: portraitSelection)
+        XCTAssertEqual(annotatedPortrait.extent, portraitBase.extent)
+
+        // Top border in CI bottom-left coords: y = (1.0 - 0.15) * 512 = 435.2, x = 0.20*384..0.60*384 (76.8..230.4)
+        let pTopBorder = sampleRegionStats(of: annotatedPortrait, rect: CGRect(x: 100, y: 434, width: 100, height: 3))
+        XCTAssertGreaterThan(pTopBorder.meanR, 0.85, "Portrait top border must be bright amber-gold (high R)")
+        XCTAssertGreaterThan(pTopBorder.meanG, 0.62, "Portrait top border must be bright amber-gold (high G)")
+        XCTAssertLessThan(pTopBorder.meanB, 0.28, "Portrait top border must be bright amber-gold (low B)")
+
+        // Bottom border in CI bottom-left coords: y = (1.0 - 0.45) * 512 = 281.6
+        let pBottomBorder = sampleRegionStats(of: annotatedPortrait, rect: CGRect(x: 100, y: 280, width: 100, height: 3))
+        XCTAssertGreaterThan(pBottomBorder.meanR, 0.85)
+        XCTAssertGreaterThan(pBottomBorder.meanG, 0.62)
+        XCTAssertLessThan(pBottomBorder.meanB, 0.28)
+
+        // Untouched corner far outside the box must keep original slate blue color
+        let pCorner = sampleRegionStats(of: annotatedPortrait, rect: CGRect(x: 10, y: 10, width: 32, height: 32))
+        XCTAssertGreaterThan(pCorner.meanB, pCorner.meanR + 0.12)
+
+        // 2. Landscape 512×384 direct test: box in lower-right quadrant (x: 0.50..0.85, y: 0.55..0.85)
+        let landscapeBase = CIImage(cgImage: makeSolidCGImage(width: 512, height: 384, r: 80, g: 120, b: 100))
+        let landscapeBox = NormalizedRect(x: 0.50, y: 0.55, w: 0.35, h: 0.30)
+        let annotatedLandscape = GradingEngine.annotateSubjectSelection(
+            on: landscapeBase,
+            selection: UserSubjectSelection(name: "右侧主角", normalizedBox: landscapeBox, mode: .screenTap)
+        )
+        XCTAssertEqual(annotatedLandscape.extent, landscapeBase.extent)
+        // Top border: y_ci = (1.0 - 0.55) * 384 = 172.8, x = 256..435
+        let lTopBorder = sampleRegionStats(of: annotatedLandscape, rect: CGRect(x: 280, y: 171, width: 120, height: 3))
+        XCTAssertGreaterThan(lTopBorder.meanR, 0.85)
+        XCTAssertGreaterThan(lTopBorder.meanG, 0.62)
+        XCTAssertLessThan(lTopBorder.meanB, 0.28)
+
+        // 3. End-to-end Portrait Buffer -> MotionMath.portraitNormalizedRectToUpright + orientPortraitFrameForAI (.landscapeRight):
+        //    Paint a RED right-strip in a portrait 384×512 buffer at top-left normalized x: 0.80..0.96, y: 0.20..0.80.
+        let pW = 384, pH = 512
+        let colorSpace = CGColorSpace(name: CGColorSpace.displayP3) ?? CGColorSpaceCreateDeviceRGB()
+        var pixels = [UInt8](repeating: 0, count: pW * pH * 4)
+        for y in 0..<pH {
+            let normY = Double(y) / Double(pH)
+            for x in 0..<pW {
+                let normX = Double(x) / Double(pW)
+                let idx = (y * pW + x) * 4
+                if normX >= 0.80 && normX <= 0.96 && normY >= 0.20 && normY <= 0.80 {
+                    pixels[idx] = 235; pixels[idx + 1] = 30; pixels[idx + 2] = 30; pixels[idx + 3] = 255
+                } else {
+                    pixels[idx] = 96; pixels[idx + 1] = 104; pixels[idx + 2] = 112; pixels[idx + 3] = 255
+                }
+            }
+        }
+        let provider = CGDataProvider(data: Data(pixels) as CFData)!
+        let stripPortraitCG = CGImage(
+            width: pW,
+            height: pH,
+            bitsPerComponent: 8,
+            bitsPerPixel: 32,
+            bytesPerRow: pW * 4,
+            space: colorSpace,
+            bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
+            provider: provider,
+            decode: nil,
+            shouldInterpolate: true,
+            intent: .defaultIntent
+        )!
+        let stripPortraitCI = CIImage(cgImage: stripPortraitCG)
+
+        // Map portrait box over the red right-strip into upright .landscapeRight coordinates & rotate image
+        let portraitStripBox = NormalizedRect(x: 0.80, y: 0.20, w: 0.16, h: 0.60)
+        let uprightStripBox = MotionMath.portraitNormalizedRectToUpright(portraitStripBox, orientation: .landscapeRight)
+        let uprightLR = GradingEngine.orientPortraitFrameForAI(stripPortraitCI, physicalOrientation: .landscapeRight)
+        XCTAssertEqual(uprightLR.extent, CGRect(x: 0, y: 0, width: 512, height: 384))
+
+        let annotatedLR = GradingEngine.annotateSubjectSelection(
+            on: uprightLR,
+            selection: UserSubjectSelection(name: "红色横条", normalizedBox: uprightStripBox, mode: .freehandLasso)
+        )
+        XCTAssertEqual(annotatedLR.extent, uprightLR.extent)
+
+        // In .landscapeRight, the red strip moved to visual TOP: x_ci = 102..410, y_ci = 307..369!
+        // Verify golden box borders land right at y_ci ≈ 368 (top) & y_ci ≈ 307 (bottom), framing the red interior!
+        let lrTopGold = sampleRegionStats(of: annotatedLR, rect: CGRect(x: 140, y: 367, width: 220, height: 3))
+        let lrBottomGold = sampleRegionStats(of: annotatedLR, rect: CGRect(x: 140, y: 306, width: 220, height: 3))
+        let lrRedInterior = sampleRegionStats(of: annotatedLR, rect: CGRect(x: 140, y: 322, width: 80, height: 30))
+        XCTAssertGreaterThan(lrTopGold.meanR, 0.85, "Golden top edge must land at top of rotated red strip")
+        XCTAssertGreaterThan(lrTopGold.meanG, 0.62)
+        XCTAssertLessThan(lrTopGold.meanB, 0.28)
+        XCTAssertGreaterThan(lrBottomGold.meanR, 0.85, "Golden bottom edge must land at bottom of rotated red strip")
+        XCTAssertGreaterThan(lrBottomGold.meanG, 0.62)
+        XCTAssertLessThan(lrBottomGold.meanB, 0.28)
+        XCTAssertGreaterThan(lrRedInterior.meanR, 0.80, "Interior inside golden box must remain the exact red strip")
+        XCTAssertLessThan(lrRedInterior.meanG, 0.22)
+        XCTAssertLessThan(lrRedInterior.meanB, 0.22)
+    }
 }

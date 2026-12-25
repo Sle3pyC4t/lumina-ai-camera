@@ -16,6 +16,7 @@ public struct DirectorSessionTurn: Codable, Equatable, Hashable, Sendable {
     public let kelvin: Float?
     public let defects: [String]
     public let zoomFactor: Double?
+    public let subjectName: String?
 
     public init(
         timestamp: Date = Date(),
@@ -29,7 +30,8 @@ public struct DirectorSessionTurn: Codable, Equatable, Hashable, Sendable {
         evBias: Float? = nil,
         kelvin: Float? = nil,
         defects: [String] = [],
-        zoomFactor: Double? = nil
+        zoomFactor: Double? = nil,
+        subjectName: String? = nil
     ) {
         self.timestamp = timestamp
         self.sceneType = sceneType
@@ -45,6 +47,8 @@ public struct DirectorSessionTurn: Codable, Equatable, Hashable, Sendable {
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
         self.zoomFactor = zoomFactor.flatMap { ($0.isFinite && $0 > 0) ? $0 : nil }
+        let trimmedSubject = subjectName?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.subjectName = (trimmedSubject?.isEmpty == false) ? trimmedSubject : nil
     }
 }
 
@@ -92,6 +96,9 @@ public struct DirectorSessionSnapshot: Codable, Equatable, Hashable, Sendable {
                     "score=\(turn.compositionScore)",
                     "aligned=\(turn.isAligned)"
                 ]
+                if let subjectName = turn.subjectName, !subjectName.isEmpty {
+                    parts.append("subject=\"\(subjectName)\"")
+                }
                 if !turn.defects.isEmpty {
                     let quotedDefects = turn.defects.map { "\"\($0)\"" }.joined(separator: ", ")
                     parts.append("defects=[\(quotedDefects)]")
@@ -202,6 +209,11 @@ public struct DirectorSessionMemory: Sendable, Equatable {
         }
 
         let clamped = decision.clamped()
+        // Do not record ambiguous disambiguation prompts as framing turns (no arrow was issued).
+        guard clamped.subjectStatus == .clear else {
+            return
+        }
+
         let guidance = clamped.guidance
         let direction = guidance?.direction ?? .holdStill
         let amount = guidance?.amount ?? .none
@@ -211,8 +223,10 @@ public struct DirectorSessionMemory: Sendable, Equatable {
             shortLabel = guidanceLabel
         } else if !clamped.tip.isEmpty {
             shortLabel = clamped.tip
+        } else if isAligned {
+            shortLabel = MoveDirection.holdStill.defaultShortLabel
         } else {
-            shortLabel = direction.defaultShortLabel
+            shortLabel = ""
         }
 
         let recordedZoom = guidance?.recommendedZoomFactor ?? clamped.hardware.zoomFactor
@@ -229,7 +243,8 @@ public struct DirectorSessionMemory: Sendable, Equatable {
             evBias: clamped.hardware.evBias,
             kelvin: clamped.hardware.whiteBalanceKelvin,
             defects: clamped.defects,
-            zoomFactor: recordedZoom
+            zoomFactor: recordedZoom,
+            subjectName: clamped.detectedSubjectName
         )
 
         turns.append(turn)
@@ -269,7 +284,8 @@ public struct DirectorSessionMemory: Sendable, Equatable {
     ) -> DirectorDecision {
         _ = verificationRound
         let normalized = decision.clamped()
-        guard var guidance = normalized.guidance,
+        guard normalized.subjectStatus == .clear,
+              var guidance = normalized.guidance,
               !guidance.isAligned,
               guidance.direction != .holdStill else {
             return normalized

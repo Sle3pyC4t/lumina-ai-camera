@@ -101,6 +101,176 @@ public struct NormalizedRect: Codable, Equatable, Hashable, Sendable {
 /// Composition guide box in normalized viewfinder coordinates (`0...1`).
 public typealias GuideBox = NormalizedRect
 
+// MARK: - V2.4 Subject Alignment & Disambiguation Models
+
+/// Indicates whether the camera scene has a single clear subject or multiple competing candidates.
+public enum SubjectIntentStatus: String, Codable, CaseIterable, Equatable, Hashable, Sendable {
+    case clear
+    case ambiguous
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        guard let raw = try? container.decode(String.self) else {
+            self = .clear
+            return
+        }
+        if let exact = SubjectIntentStatus(rawValue: raw) {
+            self = exact
+            return
+        }
+        switch raw.lowercased().trimmingCharacters(in: .whitespacesAndNewlines) {
+        case "ambiguous", "unclear", "multiple", "choose", "cluttered", "unknown":
+            self = .ambiguous
+        default:
+            self = .clear
+        }
+    }
+}
+
+/// A visible candidate subject proposed by AI when a cluttered scene has multiple competing focal points.
+public struct SubjectCandidate: Codable, Equatable, Hashable, Identifiable, Sendable {
+    public var id: String
+    /// Short plain-Chinese object name (2–6 chars, e.g. `"蓝色天桥"`, `"红色巴士"`).
+    public var name: String
+    /// Bounding box in upright physical-orientation `[0..1]` top-left normalized coordinates.
+    public var box: NormalizedRect
+    /// Short plain-Chinese shooting idea (`<= 12` chars, e.g. `"切2倍更有港味"`).
+    public var hint: String
+
+    public init(
+        id: String = "",
+        name: String,
+        box: NormalizedRect,
+        hint: String = ""
+    ) {
+        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedID = id.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.id = trimmedID.isEmpty ? Self.deterministicID(name: trimmedName, box: box) : trimmedID
+        self.name = trimmedName
+        self.box = box
+        self.hint = hint.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, name, box, hint
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let rawName = (try? c.decodeIfPresent(String.self, forKey: .name))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let decodedBox = (try? c.decodeIfPresent(NormalizedRect.self, forKey: .box)) ?? NormalizedRect(x: 0.25, y: 0.25, w: 0.5, h: 0.5)
+        let rawID = (try? c.decodeIfPresent(String.self, forKey: .id))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let rawHint = (try? c.decodeIfPresent(String.self, forKey: .hint))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+
+        self.id = rawID.isEmpty ? Self.deterministicID(name: rawName, box: decodedBox) : rawID
+        self.name = rawName
+        self.box = decodedBox
+        self.hint = rawHint
+    }
+
+    public func clamped() -> SubjectCandidate {
+        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let clampedBox = box.clamped()
+        let trimmedID = id.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedHint = hint.trimmingCharacters(in: .whitespacesAndNewlines)
+        return SubjectCandidate(
+            id: trimmedID.isEmpty ? Self.deterministicID(name: trimmedName, box: clampedBox) : trimmedID,
+            name: trimmedName,
+            box: clampedBox,
+            hint: trimmedHint
+        )
+    }
+
+    private static func deterministicID(name: String, box: NormalizedRect) -> String {
+        let slug = name.replacingOccurrences(of: " ", with: "_")
+        let cx = Int((clampFinite(box.midX, to: 0.0...1.0, fallback: 0.5) * 100.0).rounded())
+        let cy = Int((clampFinite(box.midY, to: 0.0...1.0, fallback: 0.5) * 100.0).rounded())
+        if !slug.isEmpty {
+            return "cand_\(slug)_\(cx)_\(cy)"
+        }
+        return "cand_\(cx)_\(cy)"
+    }
+}
+
+/// How the user explicitly selected their intended shooting subject on the viewfinder.
+public enum UserSubjectSelectionMode: String, Codable, CaseIterable, Equatable, Hashable, Sendable {
+    case candidateTap
+    case screenTap
+    case freehandLasso
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        guard let raw = try? container.decode(String.self) else {
+            self = .screenTap
+            return
+        }
+        if let exact = UserSubjectSelectionMode(rawValue: raw) {
+            self = exact
+            return
+        }
+        switch raw.lowercased().replacingOccurrences(of: "_", with: "").replacingOccurrences(of: "-", with: "") {
+        case "candidatetap", "candidate", "chip":
+            self = .candidateTap
+        case "freehandlasso", "lasso", "circle", "draw":
+            self = .freehandLasso
+        default:
+            self = .screenTap
+        }
+    }
+}
+
+/// Explicit user-selected subject target in UPRIGHT physical-orientation `[0..1]` top-left normalized coordinates.
+public struct UserSubjectSelection: Codable, Equatable, Hashable, Sendable {
+    public var name: String?
+    /// Bounding box in UPRIGHT physical-orientation `[0..1]` top-left coordinates.
+    public var normalizedBox: NormalizedRect
+    /// Focus / center point in UPRIGHT physical-orientation `[0..1]` top-left coordinates.
+    public var normalizedPoint: NormalizedPoint
+    public var mode: UserSubjectSelectionMode
+
+    public init(
+        name: String? = nil,
+        normalizedBox: NormalizedRect,
+        normalizedPoint: NormalizedPoint? = nil,
+        mode: UserSubjectSelectionMode
+    ) {
+        let trimmed = name?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.name = (trimmed?.isEmpty == false) ? trimmed : nil
+        self.normalizedBox = normalizedBox
+        self.normalizedPoint = normalizedPoint ?? normalizedBox.center
+        self.mode = mode
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case name, normalizedBox, normalizedPoint, mode
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let rawName = (try? c.decodeIfPresent(String.self, forKey: .name))?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let box = (try? c.decodeIfPresent(NormalizedRect.self, forKey: .normalizedBox)) ?? NormalizedRect(x: 0.35, y: 0.35, w: 0.3, h: 0.3)
+        let point = (try? c.decodeIfPresent(NormalizedPoint.self, forKey: .normalizedPoint)) ?? box.center
+        let mode = (try? c.decodeIfPresent(UserSubjectSelectionMode.self, forKey: .mode)) ?? .screenTap
+
+        self.name = (rawName?.isEmpty == false) ? rawName : nil
+        self.normalizedBox = box
+        self.normalizedPoint = point
+        self.mode = mode
+    }
+
+    public func clamped() -> UserSubjectSelection {
+        let trimmed = name?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let clampedBox = normalizedBox.clamped()
+        let clampedPoint = normalizedPoint.clamped(to: 0.0...1.0)
+        return UserSubjectSelection(
+            name: (trimmed?.isEmpty == false) ? trimmed : nil,
+            normalizedBox: clampedBox,
+            normalizedPoint: clampedPoint,
+            mode: mode
+        )
+    }
+}
+
 // MARK: - SpatialGuidance (V2 Visual Alignment Protocol)
 
 /// Discrete spatial camera movement instruction for idiot-proof visual arrow guidance.
@@ -494,6 +664,14 @@ public struct DirectorDecision: Codable, Equatable, Hashable, Sendable {
     public var defects: [String]
     /// Concise human reason (`<= 10` Chinese chars, e.g. `"避开左侧窗框"`) shown under the directional cue.
     public var reasonShort: String?
+    /// Indicates whether the frame has a single clear subject or multiple competing candidates.
+    public var subjectStatus: SubjectIntentStatus
+    /// Plain-Chinese name of the detected or user-selected subject (2–6 chars, e.g. `"蓝色天桥"`).
+    public var detectedSubjectName: String?
+    /// Bounding box of the detected/selected subject in upright `[0..1]` top-left coordinates.
+    public var detectedSubjectBox: NormalizedRect?
+    /// Up to 3 selectable visible subject candidates when `subjectStatus == .ambiguous`.
+    public var subjectCandidates: [SubjectCandidate]
 
     public init(
         sceneType: String = "general",
@@ -505,7 +683,11 @@ public struct DirectorDecision: Codable, Equatable, Hashable, Sendable {
         livePreviewRecipe: ColorRecipe? = nil,
         guidance: SpatialGuidance? = nil,
         defects: [String] = [],
-        reasonShort: String? = nil
+        reasonShort: String? = nil,
+        subjectStatus: SubjectIntentStatus = .clear,
+        detectedSubjectName: String? = nil,
+        detectedSubjectBox: NormalizedRect? = nil,
+        subjectCandidates: [SubjectCandidate] = []
     ) {
         self.sceneType = sceneType
         self.compositionScore = compositionScore
@@ -517,6 +699,10 @@ public struct DirectorDecision: Codable, Equatable, Hashable, Sendable {
         self.guidance = guidance
         self.defects = defects
         self.reasonShort = reasonShort
+        self.subjectStatus = subjectStatus
+        self.detectedSubjectName = detectedSubjectName
+        self.detectedSubjectBox = detectedSubjectBox
+        self.subjectCandidates = subjectCandidates
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -530,6 +716,10 @@ public struct DirectorDecision: Codable, Equatable, Hashable, Sendable {
         case guidance
         case defects
         case reasonShort
+        case subjectStatus
+        case detectedSubjectName
+        case detectedSubjectBox
+        case subjectCandidates
     }
 
     public init(from decoder: Decoder) throws {
@@ -552,10 +742,25 @@ public struct DirectorDecision: Codable, Equatable, Hashable, Sendable {
         let rawReason = (try? c.decodeIfPresent(String.self, forKey: .reasonShort))?.trimmingCharacters(in: .whitespacesAndNewlines)
         self.reasonShort = (rawReason?.isEmpty == false) ? rawReason : nil
 
+        let decodedSubjectStatus = (try? c.decodeIfPresent(SubjectIntentStatus.self, forKey: .subjectStatus)) ?? .clear
+        self.subjectStatus = decodedSubjectStatus
+
+        let rawDetectedName = (try? c.decodeIfPresent(String.self, forKey: .detectedSubjectName))?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.detectedSubjectName = (rawDetectedName?.isEmpty == false) ? rawDetectedName : nil
+        self.detectedSubjectBox = try? c.decodeIfPresent(NormalizedRect.self, forKey: .detectedSubjectBox)
+
+        let rawCandidates = (try? c.decodeIfPresent([SubjectCandidate].self, forKey: .subjectCandidates)) ?? []
+        self.subjectCandidates = Array(
+            rawCandidates
+                .map { $0.clamped() }
+                .filter { !$0.name.isEmpty }
+                .prefix(3)
+        )
+
         let decodedGuidance = try? c.decodeIfPresent(SpatialGuidance.self, forKey: .guidance)
         if let decodedGuidance {
             self.guidance = decodedGuidance
-        } else if cleanedDefects.isEmpty && clampedScore >= 88 {
+        } else if decodedSubjectStatus == .clear && cleanedDefects.isEmpty && clampedScore >= 88 {
             self.guidance = .aligned
         } else {
             self.guidance = nil
@@ -574,6 +779,13 @@ public struct DirectorDecision: Codable, Equatable, Hashable, Sendable {
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
         let cleanedReason = reasonShort?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanedDetectedName = detectedSubjectName?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanedCandidates = Array(
+            subjectCandidates
+                .map { $0.clamped() }
+                .filter { !$0.name.isEmpty }
+                .prefix(3)
+        )
         return DirectorDecision(
             sceneType: sceneType.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "general" : sceneType,
             compositionScore: min(max(compositionScore, 0), 100),
@@ -584,7 +796,11 @@ public struct DirectorDecision: Codable, Equatable, Hashable, Sendable {
             livePreviewRecipe: livePreviewRecipe?.clamped(),
             guidance: guidance?.clamped(),
             defects: cleanedDefects,
-            reasonShort: (cleanedReason?.isEmpty == false) ? cleanedReason : nil
+            reasonShort: (cleanedReason?.isEmpty == false) ? cleanedReason : nil,
+            subjectStatus: subjectStatus,
+            detectedSubjectName: (cleanedDetectedName?.isEmpty == false) ? cleanedDetectedName : nil,
+            detectedSubjectBox: detectedSubjectBox?.clamped(),
+            subjectCandidates: cleanedCandidates
         )
     }
 }

@@ -515,6 +515,15 @@ final class MotionMathTests: XCTestCase {
         )
         XCTAssertFalse(GuidanceStateMachine.shouldAcceptVerificationPass(decision: unalignedGuidance))
 
+        // Ambiguous subject status -> MUST strictly reject even if defects empty & guidance aligned!
+        let ambiguousAligned = DirectorDecision(
+            compositionScore: 95,
+            guidance: .aligned,
+            defects: [],
+            subjectStatus: .ambiguous
+        )
+        XCTAssertFalse(GuidanceStateMachine.shouldAcceptVerificationPass(decision: ambiguousAligned))
+
         // 2. GuidanceStateMachine with requiresVisualVerification == true NEVER sets isAligned = true locally
         // (even if direction == .holdStill && amount == .none with isAligned == false, or across dwell/timeout/drift!)
         var machine = GuidanceStateMachine()
@@ -579,5 +588,56 @@ final class MotionMathTests: XCTestCase {
         XCTAssertTrue(llLevel.isUprightForHorizon)
         XCTAssertEqual(sample(interfaceOrientation: .landscapeLeft, baseZDeg: -90, tiltCWDeg: 10, panRightDeg: -20).rollDegrees, 10.0, accuracy: 1e-6)
         XCTAssertEqual(sample(interfaceOrientation: .landscapeLeft, baseZDeg: -90, tiltCWDeg: -10, panRightDeg: -20).rollDegrees, -10.0, accuracy: 1e-6)
+    }
+
+    func testPortraitToUprightNormalizedCoordinateMappingAllOrientations() {
+        // Corner checks matching `GradingEngine.orientPortraitFrameForAI` pixel-for-pixel:
+        // Portrait top-left (0,0), top-right (1,0), bottom-right (1,1), bottom-left (0,1)
+        let pTL = NormalizedPoint(x: 0.0, y: 0.0)
+        let pTR = NormalizedPoint(x: 1.0, y: 0.0)
+        let pBR = NormalizedPoint(x: 1.0, y: 1.0)
+        let pBL = NormalizedPoint(x: 0.0, y: 1.0)
+
+        // 1. Portrait = identity
+        XCTAssertEqual(MotionMath.portraitNormalizedPointToUpright(pTL, orientation: .portrait), pTL)
+        XCTAssertEqual(MotionMath.portraitNormalizedPointToUpright(pTR, orientation: .portrait), pTR)
+
+        // 2. LandscapeRight (90° CCW): right edge (x=1) -> top (y'=0), top edge (y=0) -> left (x'=0)
+        XCTAssertEqual(MotionMath.portraitNormalizedPointToUpright(pTL, orientation: .landscapeRight), NormalizedPoint(x: 0.0, y: 1.0))
+        XCTAssertEqual(MotionMath.portraitNormalizedPointToUpright(pTR, orientation: .landscapeRight), NormalizedPoint(x: 0.0, y: 0.0))
+        XCTAssertEqual(MotionMath.portraitNormalizedPointToUpright(pBR, orientation: .landscapeRight), NormalizedPoint(x: 1.0, y: 0.0))
+        XCTAssertEqual(MotionMath.portraitNormalizedPointToUpright(pBL, orientation: .landscapeRight), NormalizedPoint(x: 1.0, y: 1.0))
+
+        // 3. LandscapeLeft (90° CW): left edge (x=0) -> top (y'=0), top edge (y=0) -> right (x'=1)
+        XCTAssertEqual(MotionMath.portraitNormalizedPointToUpright(pTL, orientation: .landscapeLeft), NormalizedPoint(x: 1.0, y: 0.0))
+        XCTAssertEqual(MotionMath.portraitNormalizedPointToUpright(pTR, orientation: .landscapeLeft), NormalizedPoint(x: 1.0, y: 1.0))
+        XCTAssertEqual(MotionMath.portraitNormalizedPointToUpright(pBR, orientation: .landscapeLeft), NormalizedPoint(x: 0.0, y: 1.0))
+        XCTAssertEqual(MotionMath.portraitNormalizedPointToUpright(pBL, orientation: .landscapeLeft), NormalizedPoint(x: 0.0, y: 0.0))
+
+        // 4. Exact inverse round-trip on arbitrary asymmetric points & rectangles across all 3 orientations
+        let samplePoint = NormalizedPoint(x: 0.23, y: 0.71)
+        let sampleRect = NormalizedRect(x: 0.15, y: 0.25, w: 0.35, h: 0.45)
+
+        for orientation in CameraInterfaceOrientation.allCases {
+            let upPt = MotionMath.portraitNormalizedPointToUpright(samplePoint, orientation: orientation)
+            let rtPt = MotionMath.uprightNormalizedPointToPortrait(upPt, orientation: orientation)
+            XCTAssertEqual(rtPt.x, samplePoint.x, accuracy: 1e-9)
+            XCTAssertEqual(rtPt.y, samplePoint.y, accuracy: 1e-9)
+
+            let upRect = MotionMath.portraitNormalizedRectToUpright(sampleRect, orientation: orientation)
+            let rtRect = MotionMath.uprightNormalizedRectToPortrait(upRect, orientation: orientation)
+            XCTAssertEqual(rtRect.x, sampleRect.x, accuracy: 1e-9)
+            XCTAssertEqual(rtRect.y, sampleRect.y, accuracy: 1e-9)
+            XCTAssertEqual(rtRect.w, sampleRect.w, accuracy: 1e-9)
+            XCTAssertEqual(rtRect.h, sampleRect.h, accuracy: 1e-9)
+        }
+
+        // Verify red right strip (x: 0.85..1.0, y: 0..1) lands at upright TOP strip in .landscapeRight
+        let rightStrip = NormalizedRect(x: 0.85, y: 0.0, w: 0.15, h: 1.0)
+        let upRightStrip = MotionMath.portraitNormalizedRectToUpright(rightStrip, orientation: .landscapeRight)
+        XCTAssertEqual(upRightStrip.x, 0.0, accuracy: 1e-9)
+        XCTAssertEqual(upRightStrip.y, 0.0, accuracy: 1e-9)
+        XCTAssertEqual(upRightStrip.w, 1.0, accuracy: 1e-9)
+        XCTAssertEqual(upRightStrip.h, 0.15, accuracy: 1e-9)
     }
 }

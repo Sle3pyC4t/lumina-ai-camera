@@ -10,7 +10,8 @@ public protocol DeepSeekClientProtocol: Sendable {
         capabilities: CameraCapabilityProfile,
         userIntent: String?,
         sessionContext: DirectorSessionSnapshot?,
-        isVerificationPass: Bool
+        isVerificationPass: Bool,
+        selectedSubject: UserSubjectSelection?
     ) async throws -> DirectorDecision
 
     func generateColorRecipe(
@@ -41,7 +42,8 @@ public extension DeepSeekClientProtocol {
         telemetry: CameraTelemetry,
         capabilities: CameraCapabilityProfile,
         userIntent: String? = nil,
-        sessionContext: DirectorSessionSnapshot? = nil
+        sessionContext: DirectorSessionSnapshot? = nil,
+        isVerificationPass: Bool = false
     ) async throws -> DirectorDecision {
         try await analyzeViewfinder(
             imageData: imageData,
@@ -49,7 +51,8 @@ public extension DeepSeekClientProtocol {
             capabilities: capabilities,
             userIntent: userIntent,
             sessionContext: sessionContext,
-            isVerificationPass: false
+            isVerificationPass: isVerificationPass,
+            selectedSubject: nil
         )
     }
 
@@ -156,7 +159,8 @@ public actor DeepSeekClient: DeepSeekClientProtocol {
         capabilities: CameraCapabilityProfile,
         userIntent: String? = nil,
         sessionContext: DirectorSessionSnapshot? = nil,
-        isVerificationPass: Bool = false
+        isVerificationPass: Bool = false,
+        selectedSubject: UserSubjectSelection? = nil
     ) async throws -> DirectorDecision {
         try checkCancellation()
 
@@ -167,7 +171,8 @@ public actor DeepSeekClient: DeepSeekClientProtocol {
             capabilities: capabilities,
             userIntent: userIntent,
             sessionContext: sessionContext,
-            isVerificationPass: isVerificationPass
+            isVerificationPass: isVerificationPass,
+            selectedSubject: selectedSubject
         )
 
         // CRITICAL: DeepSeek V4.1 Flash has thinking enabled by default;
@@ -186,7 +191,14 @@ public actor DeepSeekClient: DeepSeekClientProtocol {
             timeout: configuration.directorTimeout
         )
         let decoded: DirectorDecision = try decodeSanitizedJSON(DirectorDecision.self, from: rawContent)
-        return normalizeDirectorDecision(decoded, telemetry: telemetry, capabilities: capabilities)
+        return normalizeDirectorDecision(
+            decoded,
+            telemetry: telemetry,
+            capabilities: capabilities,
+            selectedSubject: selectedSubject,
+            sessionContext: sessionContext,
+            isVerificationPass: isVerificationPass
+        )
     }
 
     // MARK: - Protocol B (Initial): Darkroom Color Grading
@@ -500,9 +512,113 @@ public actor DeepSeekClient: DeepSeekClientProtocol {
     private func normalizeDirectorDecision(
         _ rawDecision: DirectorDecision,
         telemetry: CameraTelemetry,
-        capabilities: CameraCapabilityProfile
+        capabilities: CameraCapabilityProfile,
+        selectedSubject: UserSubjectSelection? = nil,
+        sessionContext: DirectorSessionSnapshot? = nil,
+        isVerificationPass: Bool = false
     ) -> DirectorDecision {
         var decision = rawDecision.clamped()
+        let trackedSubjectName = Self.sanitizeSubjectLabel(
+            sessionContext?.recentTurns.reversed().compactMap(\.subjectName).first,
+            maxChars: 6
+        )
+
+        // 1. Sanitize `detectedSubjectName` and `subjectCandidates` against banned jargon & length caps.
+        decision.detectedSubjectName = Self.sanitizeSubjectLabel(decision.detectedSubjectName, maxChars: 6)
+        decision.subjectCandidates = Array(
+            decision.subjectCandidates.compactMap { candidate -> SubjectCandidate? in
+                guard let cleanName = Self.sanitizeSubjectLabel(candidate.name, maxChars: 6) else {
+                    return nil
+                }
+                let cleanHint = Self.sanitizeSubjectHint(candidate.hint, maxChars: 12)
+                return SubjectCandidate(
+                    id: candidate.id,
+                    name: cleanName,
+                    box: candidate.box.clamped(),
+                    hint: cleanHint
+                )
+            }.prefix(3)
+        )
+
+        // 2. Enforce V2.4 Subject Alignment invariants:
+        if let selection = selectedSubject?.clamped() {
+            // Case A: User explicitly tapped/circled a target -> strictly `.clear`, zero candidates.
+            decision.subjectStatus = .clear
+            decision.subjectCandidates = []
+            if decision.detectedSubjectBox == nil {
+                decision.detectedSubjectBox = selection.normalizedBox
+            }
+            if decision.detectedSubjectName == nil {
+                decision.detectedSubjectName = Self.sanitizeSubjectLabel(selection.name, maxChars: 6) ?? "选中主角"
+            }
+            if decision.hardware.focusPoint == nil {
+                decision.hardware.focusPoint = selection.normalizedPoint
+            }
+        } else if isVerificationPass {
+            // Case A2: Verify-on-Align pass — preserve locked/tracked subject continuity and NEVER
+            // bounce back into `.ambiguous` chooser (while strictly blocking fake green if model
+            // accidentally returned `.ambiguous`!).
+            let bouncedAmbiguous = (decision.subjectStatus == .ambiguous)
+            decision.subjectStatus = .clear
+            decision.subjectCandidates = []
+            if decision.detectedSubjectName == nil {
+                decision.detectedSubjectName = trackedSubjectName
+            }
+            if bouncedAmbiguous {
+                decision.compositionScore = min(decision.compositionScore, 60)
+                decision.guidance = nil
+                decision.tip = ""
+                decision.hardware.zoomFactor = nil
+                if decision.defects.isEmpty {
+                    decision.defects = ["画面主角不明确"]
+                }
+                return decision
+            }
+        } else if decision.subjectStatus == .ambiguous {
+            if !decision.subjectCandidates.isEmpty {
+                // Case B: Cluttered/ambiguous scene with valid candidates -> NO arrows, NO zoom jump, score <= 60.
+                decision.detectedSubjectName = nil
+                decision.detectedSubjectBox = nil
+                decision.guidance = nil
+                decision.tip = ""
+                decision.compositionScore = min(decision.compositionScore, 60)
+                decision.hardware.zoomFactor = nil
+                if let rawReason = decision.reasonShort?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !rawReason.isEmpty,
+                   !PromptBuilder.containsBannedJargon(rawReason),
+                   !Self.isSycophanticReason(rawReason) {
+                    decision.reasonShort = rawReason.count > 12 ? String(rawReason.prefix(12)) : rawReason
+                } else {
+                    decision.reasonShort = "请点选你想拍的主角"
+                }
+                return decision
+            } else {
+                // Case C: Ambiguous with empty/stripped candidates -> fall back to `.clear` so UI
+                // never displays an empty chooser, AND strictly cap score + clear guidance so an
+                // AI-declared `.ambiguous` frame can NEVER become fake green "拍！"!
+                decision.subjectStatus = .clear
+                decision.subjectCandidates = []
+                decision.detectedSubjectName = nil
+                decision.detectedSubjectBox = nil
+                decision.compositionScore = min(decision.compositionScore, 60)
+                decision.guidance = nil
+                decision.tip = ""
+                decision.hardware.zoomFactor = nil
+                return decision
+            }
+        } else {
+            // `.clear` status must not carry stale disambiguation candidates; preserve tracked
+            // subject name on same-scene continuous follow-up (e.g. post-Smart-Zoom) if omitted.
+            decision.subjectCandidates = []
+            if decision.detectedSubjectName == nil,
+               let trackedSubjectName,
+               let lastTurn = sessionContext?.recentTurns.last,
+               lastTurn.sceneType.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                == decision.sceneType.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+                decision.detectedSubjectName = trackedSubjectName
+            }
+        }
+
         let hasDefects = !decision.defects.isEmpty
 
         // Sanitize `reasonShort`: strip banned photography jargon, replace sycophantic reasons when
@@ -715,6 +831,23 @@ public actor DeepSeekClient: DeepSeekClientProtocol {
         return nil
     }
 
+    private static func sanitizeSubjectLabel(_ raw: String?, maxChars: Int) -> String? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty,
+              !PromptBuilder.containsBannedJargon(trimmed) else {
+            return nil
+        }
+        return trimmed.count > maxChars ? String(trimmed.prefix(maxChars)) : trimmed
+    }
+
+    private static func sanitizeSubjectHint(_ raw: String, maxChars: Int) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !PromptBuilder.containsBannedJargon(trimmed) else {
+            return ""
+        }
+        return trimmed.count > maxChars ? String(trimmed.prefix(maxChars)) : trimmed
+    }
+
     private func decodeSanitizedJSON<T: Decodable>(_ type: T.Type, from rawContent: String) throws -> T {
         let sanitizedData: Data
         do {
@@ -767,7 +900,8 @@ public actor DirectorRequestCoordinator {
         imageData: Data,
         telemetry: CameraTelemetry,
         capabilities: CameraCapabilityProfile,
-        userIntent: String? = nil
+        userIntent: String? = nil,
+        selectedSubject: UserSubjectSelection? = nil
     ) async throws -> DirectorDecision {
         try await runAnalysis(
             imageData: imageData,
@@ -775,7 +909,8 @@ public actor DirectorRequestCoordinator {
             capabilities: capabilities,
             userIntent: userIntent,
             isVerificationPass: false,
-            verificationRound: 0
+            verificationRound: 0,
+            selectedSubject: selectedSubject
         )
     }
 
@@ -785,7 +920,8 @@ public actor DirectorRequestCoordinator {
         imageData: Data,
         telemetry: CameraTelemetry,
         capabilities: CameraCapabilityProfile,
-        verificationRound: Int = 1
+        verificationRound: Int = 1,
+        selectedSubject: UserSubjectSelection? = nil
     ) async throws -> DirectorDecision {
         try await runAnalysis(
             imageData: imageData,
@@ -793,7 +929,8 @@ public actor DirectorRequestCoordinator {
             capabilities: capabilities,
             userIntent: nil,
             isVerificationPass: true,
-            verificationRound: max(1, verificationRound)
+            verificationRound: max(1, verificationRound),
+            selectedSubject: selectedSubject
         )
     }
 
@@ -803,7 +940,8 @@ public actor DirectorRequestCoordinator {
         capabilities: CameraCapabilityProfile,
         userIntent: String?,
         isVerificationPass: Bool,
-        verificationRound: Int
+        verificationRound: Int,
+        selectedSubject: UserSubjectSelection?
     ) async throws -> DirectorDecision {
         latestGeneration &+= 1
         let generation = latestGeneration
@@ -823,7 +961,8 @@ public actor DirectorRequestCoordinator {
                 capabilities: capabilities,
                 userIntent: userIntent,
                 sessionContext: contextToSend,
-                isVerificationPass: isVerificationPass
+                isVerificationPass: isVerificationPass,
+                selectedSubject: selectedSubject
             )
         }
         currentTask = task

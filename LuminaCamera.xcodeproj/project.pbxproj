@@ -23,6 +23,7 @@
 		AA1000120000000000000001 /* SettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB1000120000000000000001 /* SettingsView.swift */; };
 		AA1000130000000000000001 /* DirectorHUDOverlay.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB1000130000000000000001 /* DirectorHUDOverlay.swift */; };
 		AA1000140000000000000001 /* ViewfinderScreen.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB1000140000000000000001 /* ViewfinderScreen.swift */; };
+		AA1000200000000000000001 /* SubjectSelectionOverlay.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB1000200000000000000001 /* SubjectSelectionOverlay.swift */; };
 		AA1000150000000000000001 /* VoiceCommandBar.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB1000150000000000000001 /* VoiceCommandBar.swift */; };
 		AA1000160000000000000001 /* SpeechCommandRecognizer.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB1000160000000000000001 /* SpeechCommandRecognizer.swift */; };
 		AA1000170000000000000001 /* SwiftDataModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB1000170000000000000001 /* SwiftDataModels.swift */; };
@@ -50,6 +51,7 @@
 		BB1000120000000000000001 /* SettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsView.swift; sourceTree = "<group>"; };
 		BB1000130000000000000001 /* DirectorHUDOverlay.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DirectorHUDOverlay.swift; sourceTree = "<group>"; };
 		BB1000140000000000000001 /* ViewfinderScreen.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ViewfinderScreen.swift; sourceTree = "<group>"; };
+		BB1000200000000000000001 /* SubjectSelectionOverlay.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SubjectSelectionOverlay.swift; sourceTree = "<group>"; };
 		BB1000150000000000000001 /* VoiceCommandBar.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VoiceCommandBar.swift; sourceTree = "<group>"; };
 		BB1000160000000000000001 /* SpeechCommandRecognizer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SpeechCommandRecognizer.swift; sourceTree = "<group>"; };
 		BB1000170000000000000001 /* SwiftDataModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SwiftDataModels.swift; sourceTree = "<group>"; };
@@ -167,6 +169,7 @@
 			isa = PBXGroup;
 			children = (
 				BB1000130000000000000001 /* DirectorHUDOverlay.swift */,
+				BB1000200000000000000001 /* SubjectSelectionOverlay.swift */,
 				BB1000140000000000000001 /* ViewfinderScreen.swift */,
 				BB1000150000000000000001 /* VoiceCommandBar.swift */,
 			);
@@ -307,6 +310,7 @@
 				AA1000120000000000000001 /* SettingsView.swift in Sources */,
 				AA1000130000000000000001 /* DirectorHUDOverlay.swift in Sources */,
 				AA1000140000000000000001 /* ViewfinderScreen.swift in Sources */,
+				AA1000200000000000000001 /* SubjectSelectionOverlay.swift in Sources */,
 				AA1000150000000000000001 /* VoiceCommandBar.swift in Sources */,
 				AA1000160000000000000001 /* SpeechCommandRecognizer.swift in Sources */,
 				AA1000170000000000000001 /* SwiftDataModels.swift in Sources */,
@@ -443,7 +447,7 @@
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 23;
+				CURRENT_PROJECT_VERSION = 24;
 				DEVELOPMENT_ASSET_PATHS = "";
 				DEVELOPMENT_TEAM = "";
 				ENABLE_PREVIEWS = YES;
@@ -454,7 +458,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 2.3.0;
+				MARKETING_VERSION = 2.4.0;
 				PRODUCT_BUNDLE_IDENTIFIER = com.lumina.camera;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
@@ -473,7 +477,7 @@
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 23;
+				CURRENT_PROJECT_VERSION = 24;
 				DEVELOPMENT_ASSET_PATHS = "";
 				DEVELOPMENT_TEAM = "";
 				ENABLE_PREVIEWS = YES;
@@ -484,7 +488,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 2.3.0;
+				MARKETING_VERSION = 2.4.0;
 				PRODUCT_BUNDLE_IDENTIFIER = com.lumina.camera;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";

@@ -1,21 +1,21 @@
 import LuminaCore
 import SwiftUI
 
-/// V2.3 Zero-Lag Gravity-Rotated Viewfinder HUD Overlay:
+/// V2.4 Visible AI Thinking + Subject Alignment + Zero-Lag Gravity-Rotated HUD Overlay:
 ///
 /// 1. **Zero 60Hz Parent Subscription**:
-///    - `DirectorHUDOverlay` holds `motionTracker` as a plain non-observed reference and observes ONLY
-///      the 0Hz-idle `DeviceOrientationModel` (`0° / +90° / -90°`).
-///    - All 20–60Hz motion HUD rendering lives strictly inside the tiny isolated `MotionGuidanceCenterLeafView`,
-///      eliminating full-tree SwiftUI re-evaluation storms AND removing `.animation(.interactiveSpring, value: horizonRollDegrees)`.
-/// 2. **Portrait-Lock-Immune Virtual Gravity-Rotated HUD Frame**:
+///    - Holds `motionTracker` as a plain non-observed reference and observes ONLY 0Hz-idle `DeviceOrientationModel`.
+///    - All 20–60Hz motion HUD updates live strictly inside `MotionGuidanceCenterLeafView`.
+/// 2. **Unmistakable AI Thinking State (Never Looks Frozen!)**:
+///    - Top-center high-contrast status pill (`AI 正在看画面…` / `正在围绕「...」分析…` / `网络稍慢，AI 思考中…` + `取消`)
+///      AND subtle breathing `2pt` amber glow border around the viewfinder frame while AI is analyzing or verifying!
+/// 3. **Subject Lock Badge & Thumb-Friendly Disambiguation Strip**:
+///    - Displays calm top badge `🎯 拍：<subject> ✕` when a subject is confirmed/locked.
+///    - Displays thumb-friendly bottom `想拍哪个？` candidate strip + `◎ 自己圈` button right above `[ ● AI ]`
+///      whenever `pendingCandidates` is non-empty.
+/// 4. **Portrait-Lock-Immune Virtual Gravity-Rotated HUD Frame**:
 ///    - Swaps virtual canvas dimensions (`W×H` <-> `H×W`) and rotates by `orientationModel.rotationAngleDegrees`
-///      so arrows, reticle axes, counter-rotating horizon level (`-horizonRollDegrees`), `"正在看画面… [取消]"`,
-///      `AE/AF 锁定`, countdown, thermal notice, and the `[ ● AI ]` telemetry bar ALWAYS stay upright and edge-aligned
-///      even when iOS Portrait Orientation Lock is ON!
-/// 3. **Immediate Honest Feedback**:
-///    - Always displays `"正在看画面… [取消]"` (or `"网络较慢，仍在分析… [取消]"` after 2.5s) whenever `isAnalyzing == true`,
-///      cleanly replacing any stale prior guidance cue.
+///      (`0° / +90° / -90°`) so every pill, arrow, reticle, horizon bar, and telemetry strip stays upright!
 @MainActor
 public struct DirectorHUDOverlay: View {
     public let motionTracker: MotionGuidanceTracker
@@ -31,11 +31,21 @@ public struct DirectorHUDOverlay: View {
     public let thermalWarning: String?
     public let isProMode: Bool
     public let hideCenterGuidance: Bool
+    public let activeSubjectLabel: String?
+    public let hasLockedSubjectSelection: Bool
+    public let pendingCandidates: [SubjectCandidate]
+    public let isSubjectSelectionMode: Bool
     public let onDismissGuidance: (() -> Void)?
     public let onCancelAnalyzing: (() -> Void)?
     public let onUnlockAEAF: (() -> Void)?
     public let onCancelCountdown: (() -> Void)?
+    public let onClearLockedSubject: (() -> Void)?
+    public let onDismissCandidates: (() -> Void)?
+    public let onSelectCandidate: ((SubjectCandidate) -> Void)?
+    public let onEnterLassoMode: (() -> Void)?
     public let onTapTelemetryBar: (() -> Void)?
+
+    @State private var thinkingBorderPulse: Bool = false
 
     private let emerald = Color(red: 0.28, green: 0.90, blue: 0.56)
 
@@ -53,10 +63,18 @@ public struct DirectorHUDOverlay: View {
         thermalWarning: String? = nil,
         isProMode: Bool = false,
         hideCenterGuidance: Bool = false,
+        activeSubjectLabel: String? = nil,
+        hasLockedSubjectSelection: Bool = false,
+        pendingCandidates: [SubjectCandidate] = [],
+        isSubjectSelectionMode: Bool = false,
         onDismissGuidance: (() -> Void)? = nil,
         onCancelAnalyzing: (() -> Void)? = nil,
         onUnlockAEAF: (() -> Void)? = nil,
         onCancelCountdown: (() -> Void)? = nil,
+        onClearLockedSubject: (() -> Void)? = nil,
+        onDismissCandidates: (() -> Void)? = nil,
+        onSelectCandidate: ((SubjectCandidate) -> Void)? = nil,
+        onEnterLassoMode: (() -> Void)? = nil,
         onTapTelemetryBar: (() -> Void)? = nil
     ) {
         self.motionTracker = motionTracker
@@ -72,10 +90,18 @@ public struct DirectorHUDOverlay: View {
         self.thermalWarning = thermalWarning
         self.isProMode = isProMode
         self.hideCenterGuidance = hideCenterGuidance
+        self.activeSubjectLabel = activeSubjectLabel
+        self.hasLockedSubjectSelection = hasLockedSubjectSelection
+        self.pendingCandidates = pendingCandidates
+        self.isSubjectSelectionMode = isSubjectSelectionMode
         self.onDismissGuidance = onDismissGuidance
         self.onCancelAnalyzing = onCancelAnalyzing
         self.onUnlockAEAF = onUnlockAEAF
         self.onCancelCountdown = onCancelCountdown
+        self.onClearLockedSubject = onClearLockedSubject
+        self.onDismissCandidates = onDismissCandidates
+        self.onSelectCandidate = onSelectCandidate
+        self.onEnterLassoMode = onEnterLassoMode
         self.onTapTelemetryBar = onTapTelemetryBar
     }
 
@@ -84,13 +110,39 @@ public struct DirectorHUDOverlay: View {
             let isRotatedLandscape = orientationModel.physicalOrientation != .portrait
             let hudWidth = isRotatedLandscape ? geo.size.height : geo.size.width
             let hudHeight = isRotatedLandscape ? geo.size.width : geo.size.height
+            let suppressGuidance = hideCenterGuidance
+                || isAnalyzing
+                || countdownRemaining != nil
+                || isSubjectSelectionMode
+                || !pendingCandidates.isEmpty
 
             ZStack {
+                // 0. Breathing 2pt amber glow border while AI is analyzing (unmistakable live thinking cue!)
+                if isAnalyzing && !isSubjectSelectionMode {
+                    RoundedRectangle(cornerRadius: 18, style: .continuous)
+                        .strokeBorder(
+                            Color("AccentColor").opacity(thinkingBorderPulse ? 0.85 : 0.28),
+                            lineWidth: 2.2
+                        )
+                        .shadow(color: Color("AccentColor").opacity(thinkingBorderPulse ? 0.50 : 0.15), radius: 8)
+                        .allowsHitTesting(false)
+                        .onAppear {
+                            thinkingBorderPulse = false
+                            withAnimation(.easeInOut(duration: 0.78).repeatForever(autoreverses: true)) {
+                                thinkingBorderPulse = true
+                            }
+                        }
+                        .onDisappear {
+                            thinkingBorderPulse = false
+                        }
+                }
+
                 // 1. Isolated 20–60Hz Motion Leaf View (ONLY this leaf observes MotionGuidanceTracker!)
                 MotionGuidanceCenterLeafView(
                     motionTracker: motionTracker,
                     isCompactLandscape: isRotatedLandscape,
-                    hideCenterGuidance: hideCenterGuidance || isAnalyzing || countdownRemaining != nil,
+                    hideCenterGuidance: suppressGuidance,
+                    activeSubjectLabel: activeSubjectLabel,
                     onDismissGuidance: onDismissGuidance
                 )
 
@@ -119,9 +171,20 @@ public struct DirectorHUDOverlay: View {
                     .transition(.scale(scale: 0.9).combined(with: .opacity))
                 }
 
-                // 3. Top Notices (AE/AF Lock + Thermal) & Bottom Chrome (Analyzing Pill + Single-Line Telemetry Bar)
+                // 3. Top Status Pills & Bottom Disambiguation / Telemetry Chrome
                 VStack(spacing: 8) {
-                    if isAEAFUserLocked, let onUnlockAEAF {
+                    // Top-Center Prominent AI Thinking Pill (ALWAYS unmistakable while analyzing!)
+                    if isAnalyzing && !isSubjectSelectionMode && countdownRemaining == nil {
+                        analyzingTopStatusPill
+                            .transition(.move(edge: .top).combined(with: .opacity))
+                    } else if !isSubjectSelectionMode,
+                              pendingCandidates.isEmpty,
+                              let displaySubject = (activeSubjectLabel?.isEmpty == false ? activeSubjectLabel : (hasLockedSubjectSelection ? "已圈选主角" : nil)) {
+                        lockedSubjectTopPill(displaySubject)
+                            .transition(.move(edge: .top).combined(with: .opacity))
+                    }
+
+                    if isAEAFUserLocked, let onUnlockAEAF, !isSubjectSelectionMode {
                         Button(action: onUnlockAEAF) {
                             HStack(spacing: 6) {
                                 Image(systemName: "lock.fill")
@@ -140,7 +203,7 @@ public struct DirectorHUDOverlay: View {
                         .transition(.move(edge: .top).combined(with: .opacity))
                     }
 
-                    if let thermalWarning, !thermalWarning.isEmpty {
+                    if let thermalWarning, !thermalWarning.isEmpty, !isSubjectSelectionMode {
                         HStack(spacing: 6) {
                             Image(systemName: "thermometer.high")
                                 .font(.caption2.weight(.semibold))
@@ -159,41 +222,15 @@ public struct DirectorHUDOverlay: View {
 
                     Spacer(minLength: 0)
 
-                    // Always shown immediately when analyzing (replaces any prior stale cue cleanly!)
-                    if isAnalyzing && !hideCenterGuidance && countdownRemaining == nil {
-                        HStack(spacing: 8) {
-                            ProgressView()
-                                .progressViewStyle(.circular)
-                                .tint(Color("AccentColor"))
-                                .scaleEffect(0.74)
-                            Text(isSlowNetworkAnalyzing ? "网络较慢，仍在分析…" : "正在看画面…")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(.white.opacity(0.95))
-                                .lineLimit(1)
-                            if let onCancelAnalyzing {
-                                Button(action: onCancelAnalyzing) {
-                                    Text("取消")
-                                        .font(.caption2.weight(.bold))
-                                        .foregroundStyle(.white.opacity(0.88))
-                                        .padding(.horizontal, 10)
-                                        .padding(.vertical, 5)
-                                        .background(Color.white.opacity(0.18), in: Capsule())
-                                        .frame(minHeight: 38)
-                                        .contentShape(Rectangle())
-                                }
-                                .buttonStyle(.plain)
-                                .accessibilityLabel("取消画面分析")
-                            }
-                        }
-                        .padding(.leading, 13)
-                        .padding(.trailing, onCancelAnalyzing != nil ? 6 : 13)
-                        .padding(.vertical, onCancelAnalyzing != nil ? 2 : 7)
-                        .background(.black.opacity(0.76), in: Capsule())
-                        .overlay(Capsule().strokeBorder(Color("AccentColor").opacity(0.45), lineWidth: 0.8))
-                        .transition(.opacity)
+                    // Thumb-Friendly Bottom Disambiguation Strip (when scene is ambiguous!)
+                    if !pendingCandidates.isEmpty && !isAnalyzing && !isSubjectSelectionMode && countdownRemaining == nil {
+                        candidateDisambiguationStrip
+                            .transition(.move(edge: .bottom).combined(with: .opacity))
                     }
 
-                    cinemaAutopilotDashboard
+                    if !isSubjectSelectionMode {
+                        cinemaAutopilotDashboard
+                    }
                 }
                 .padding(.horizontal, 8)
                 .padding(.vertical, 8)
@@ -205,7 +242,184 @@ public struct DirectorHUDOverlay: View {
         }
     }
 
-    // MARK: - Single-Line Cinema Autopilot Dashboard Telemetry Bar (Zero Clipping & Zero Jitter!)
+    // MARK: - Top AI Thinking Pill & Locked Subject Pill
+
+    private var analyzingTopStatusPill: some View {
+        let labelText: String = {
+            if isSlowNetworkAnalyzing {
+                return "网络稍慢，AI 思考中…"
+            }
+            if let subject = activeSubjectLabel?.trimmingCharacters(in: .whitespacesAndNewlines), !subject.isEmpty {
+                return "正在围绕「\(subject)」分析…"
+            }
+            if hasLockedSubjectSelection {
+                return "正在分析圈选主角…"
+            }
+            return "AI 正在看画面…"
+        }()
+
+        return HStack(spacing: 8) {
+            ProgressView()
+                .progressViewStyle(.circular)
+                .tint(Color("AccentColor"))
+                .scaleEffect(0.78)
+
+            Circle()
+                .fill(Color("AccentColor"))
+                .frame(width: 6, height: 6)
+                .opacity(thinkingBorderPulse ? 1.0 : 0.35)
+
+            Text(labelText)
+                .font(.caption.weight(.bold))
+                .foregroundStyle(.white)
+                .lineLimit(1)
+                .minimumScaleFactor(0.85)
+
+            if let onCancelAnalyzing {
+                Button(action: onCancelAnalyzing) {
+                    Text("取消")
+                        .font(.caption2.weight(.bold))
+                        .foregroundStyle(.black)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(Color("AccentColor"), in: Capsule())
+                        .frame(minWidth: 44, minHeight: 38)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("取消 AI 分析")
+            }
+        }
+        .padding(.leading, 13)
+        .padding(.trailing, onCancelAnalyzing != nil ? 4 : 14)
+        .padding(.vertical, onCancelAnalyzing != nil ? 2 : 8)
+        .background(.black.opacity(0.84), in: Capsule())
+        .overlay(Capsule().strokeBorder(Color("AccentColor").opacity(0.82), lineWidth: 1.1))
+        .shadow(color: .black.opacity(0.60), radius: 8, y: 2)
+    }
+
+    private func lockedSubjectTopPill(_ subject: String) -> some View {
+        HStack(spacing: 6) {
+            Text("🎯 拍：\(subject)")
+                .font(.caption.weight(.bold))
+                .foregroundStyle(.white)
+                .lineLimit(1)
+
+            if let onClearLockedSubject {
+                Button(action: onClearLockedSubject) {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundStyle(.white.opacity(0.82))
+                        .frame(width: 22, height: 22)
+                        .background(Color.white.opacity(0.16), in: Circle())
+                        .frame(width: 36, height: 36)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("取消锁定主角")
+            }
+        }
+        .padding(.leading, 12)
+        .padding(.trailing, onClearLockedSubject != nil ? 2 : 12)
+        .padding(.vertical, onClearLockedSubject != nil ? 1 : 6)
+        .background(.black.opacity(0.76), in: Capsule())
+        .overlay(Capsule().strokeBorder(Color("AccentColor").opacity(0.65), lineWidth: 0.9))
+        .shadow(color: .black.opacity(0.50), radius: 6, y: 2)
+    }
+
+    // MARK: - Thumb-Friendly Bottom Disambiguation Strip
+
+    private var candidateDisambiguationStrip: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 5) {
+                Image(systemName: "sparkles")
+                    .font(.caption2.weight(.bold))
+                    .foregroundStyle(Color("AccentColor"))
+                Text("想拍哪个？点画面标签或选一个")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.white.opacity(0.92))
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                if let onDismissCandidates {
+                    Button(action: onDismissCandidates) {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 11, weight: .bold))
+                            .foregroundStyle(.white.opacity(0.82))
+                            .frame(width: 24, height: 24)
+                            .background(Color.white.opacity(0.16), in: Circle())
+                            .frame(width: 44, height: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("关闭主角选择")
+                }
+            }
+            .padding(.leading, 12)
+            .padding(.trailing, onDismissCandidates != nil ? 2 : 12)
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(pendingCandidates) { candidate in
+                        Button {
+                            onSelectCandidate?(candidate)
+                        } label: {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(candidate.name)
+                                    .font(.caption.weight(.bold))
+                                    .foregroundStyle(.white)
+                                    .lineLimit(1)
+                                if !candidate.hint.isEmpty {
+                                    Text(candidate.hint)
+                                        .font(.system(size: 10, weight: .medium))
+                                        .foregroundStyle(.white.opacity(0.72))
+                                        .lineLimit(1)
+                                }
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 7)
+                            .frame(minHeight: 44)
+                            .background(Color.white.opacity(0.14), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                    .strokeBorder(Color("AccentColor").opacity(0.70), lineWidth: 1.0)
+                            )
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+
+                    if let onEnterLassoMode {
+                        Button(action: onEnterLassoMode) {
+                            HStack(spacing: 4) {
+                                Image(systemName: "scope")
+                                    .font(.caption.weight(.bold))
+                                Text("自己圈")
+                                    .font(.caption.weight(.bold))
+                            }
+                            .foregroundStyle(.black)
+                            .padding(.horizontal, 12)
+                            .frame(minHeight: 44)
+                            .background(Color("AccentColor"), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("自己在画面上圈选主角")
+                    }
+                }
+                .padding(.horizontal, 10)
+            }
+        }
+        .padding(.top, onDismissCandidates != nil ? 2 : 9)
+        .padding(.bottom, 9)
+        .background(.black.opacity(0.82), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .strokeBorder(Color("AccentColor").opacity(0.55), lineWidth: 0.9)
+        )
+        .shadow(color: .black.opacity(0.55), radius: 8, y: 2)
+    }
+
+    // MARK: - Single-Line Cinema Autopilot Dashboard Telemetry Bar
 
     private var cinemaAutopilotDashboard: some View {
         let barContent = HStack(spacing: 4) {
@@ -314,6 +528,7 @@ private struct MotionGuidanceCenterLeafView: View {
     @ObservedObject var motionTracker: MotionGuidanceTracker
     let isCompactLandscape: Bool
     let hideCenterGuidance: Bool
+    let activeSubjectLabel: String?
     let onDismissGuidance: (() -> Void)?
 
     @State private var arrowPulse: Bool = false
@@ -327,6 +542,17 @@ private struct MotionGuidanceCenterLeafView: View {
         let isVerifying = motionTracker.isAwaitingVerification
 
         ZStack {
+            // Subtle breathing amber frame glow while AI is verifying the aligned frame!
+            if !hideCenterGuidance && isVerifying {
+                RoundedRectangle(cornerRadius: 18, style: .continuous)
+                    .strokeBorder(
+                        Color("AccentColor").opacity(arrowPulse ? 0.85 : 0.28),
+                        lineWidth: 2.2
+                    )
+                    .shadow(color: Color("AccentColor").opacity(arrowPulse ? 0.48 : 0.14), radius: 8)
+                    .allowsHitTesting(false)
+            }
+
             // 1. Subtle Offline Horizon Level (already EMA-smoothed — ZERO 60Hz spring transaction spam!)
             if !hideCenterGuidance && !state.hasActiveGuidance && !isVerifying && motionTracker.isWithinHorizonIndicatorRange {
                 offlineHorizonLevel
@@ -381,7 +607,6 @@ private struct MotionGuidanceCenterLeafView: View {
             Capsule()
                 .fill(levelColor)
                 .frame(width: motionTracker.isHorizonLevel ? 74 : 58, height: motionTracker.isHorizonLevel ? 2.4 : 1.8)
-                // Negate rollDegrees so clockwise tilt rotates horizon bar counter-clockwise (true real-world level!)
                 .rotationEffect(.degrees(-motionTracker.horizonRollDegrees))
         }
         .shadow(color: .black.opacity(0.82), radius: 2.5)
@@ -542,16 +767,16 @@ private struct MotionGuidanceCenterLeafView: View {
     private var verifyingGuidanceView: some View {
         ZStack {
             Circle()
-                .fill(Color.black.opacity(0.56))
+                .fill(Color.black.opacity(0.62))
                 .frame(width: 72, height: 72)
             Circle()
-                .strokeBorder(Color("AccentColor").opacity(arrowPulse ? 0.95 : 0.45), lineWidth: 2.4)
+                .strokeBorder(Color("AccentColor").opacity(arrowPulse ? 0.96 : 0.45), lineWidth: 2.4)
                 .frame(width: 72, height: 72)
-                .scaleEffect(arrowPulse ? 1.05 : 0.98)
+                .scaleEffect(arrowPulse ? 1.06 : 0.97)
             ProgressView()
                 .progressViewStyle(.circular)
                 .tint(Color("AccentColor"))
-                .scaleEffect(0.95)
+                .scaleEffect(0.98)
         }
     }
 
@@ -574,30 +799,43 @@ private struct MotionGuidanceCenterLeafView: View {
 
     private func guidanceCuePill(state: GuidanceAlignmentState, isVerifying: Bool) -> some View {
         let aligned = !isVerifying && (state.visualStyle == .aligned || state.isAligned)
-        let reasonText = motionTracker.liveReasonShort?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let hasReason = !isVerifying && (reasonText?.isEmpty == false)
+        let rawReason = motionTracker.liveReasonShort?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let subtitle: String? = {
+            guard !isVerifying else { return nil }
+            let cleanSubject = activeSubjectLabel?.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let reason = rawReason, !reason.isEmpty {
+                if let subject = cleanSubject, !subject.isEmpty, !reason.contains(subject) {
+                    return "拍「\(subject)」· \(reason)"
+                }
+                return reason
+            }
+            if let subject = cleanSubject, !subject.isEmpty {
+                return "主角：\(subject)"
+            }
+            return nil
+        }()
 
         return HStack(spacing: 8) {
             if isVerifying {
                 ProgressView()
                     .progressViewStyle(.circular)
                     .tint(Color("AccentColor"))
-                    .scaleEffect(0.68)
+                    .scaleEffect(0.72)
             } else if aligned {
                 Image(systemName: "checkmark.circle.fill")
                     .font(.system(size: 16, weight: .bold))
             }
 
             VStack(alignment: .leading, spacing: 1.5) {
-                Text(isVerifying ? "复检画面…" : (aligned ? "拍！" : state.liveShortLabel))
+                Text(isVerifying ? "AI 正在复检新画面…" : (aligned ? "拍！" : state.liveShortLabel))
                     .font(.system(size: aligned ? 17 : 15.5, weight: .bold, design: .rounded))
                     .lineLimit(1)
                     .minimumScaleFactor(0.85)
 
-                if hasReason, let reason = reasonText {
-                    Text(reason)
+                if let subtitle {
+                    Text(subtitle)
                         .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(aligned ? .black.opacity(0.75) : .white.opacity(0.82))
+                        .foregroundStyle(aligned ? .black.opacity(0.75) : .white.opacity(0.84))
                         .lineLimit(1)
                         .truncationMode(.tail)
                 }
@@ -623,15 +861,15 @@ private struct MotionGuidanceCenterLeafView: View {
         .foregroundStyle(aligned ? .black : .white)
         .padding(.leading, aligned ? 15 : 14)
         .padding(.trailing, onDismissGuidance != nil ? 2 : 15)
-        .padding(.vertical, onDismissGuidance != nil ? 1 : (hasReason ? 7 : 8))
-        .frame(maxWidth: 280)
+        .padding(.vertical, onDismissGuidance != nil ? 1 : (subtitle != nil ? 7 : 8))
+        .frame(maxWidth: 290)
         .background(
-            aligned ? emerald : Color.black.opacity(0.80),
+            aligned ? emerald : Color.black.opacity(0.82),
             in: Capsule()
         )
         .overlay(
             Capsule().strokeBorder(
-                aligned ? Color.white.opacity(0.45) : Color("AccentColor").opacity(0.75),
+                aligned ? Color.white.opacity(0.45) : Color("AccentColor").opacity(0.78),
                 lineWidth: 1.1
             )
         )

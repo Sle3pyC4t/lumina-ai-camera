@@ -184,6 +184,10 @@ public final class MotionGuidanceTracker: ObservableObject {
         }
     }
 
+    /// Temporarily pauses hands-free `SteadyHoldDetector` (e.g., while subject disambiguation candidates
+    /// or freehand lasso selection overlay is active) without altering user `isAutoSteadyEnabled` preference.
+    public private(set) var isAutoSteadyPaused: Bool = false
+
     /// Current discrete physical orientation (mirrors `orientationModel.physicalOrientation`).
     public var interfaceOrientation: CameraInterfaceOrientation {
         get { orientationModel.physicalOrientation }
@@ -226,6 +230,11 @@ public final class MotionGuidanceTracker: ObservableObject {
     /// Optional callback fired whenever physical gravity orientation switches cleanly (`.portrait` / `.landscapeRight` / `.landscapeLeft`).
     public var onPhysicalOrientationChanged: ((CameraInterfaceOrientation) -> Void)?
 
+    /// Optional one-shot callback fired on `@MainActor` when camera orientation drifts `>= subjectDriftThresholdDegrees`
+    /// (default `35°`) away from a registered `setSubjectDriftAnchor(_:thresholdDegrees:)`, enabling zero-polling
+    /// auto-clear of locked subjects or disambiguation candidates on scene change.
+    public var onSubjectAnchorExceededDrift: (() -> Void)?
+
     // MARK: - Private Motion, State Machines & Haptics
 
     private static let idleUpdateInterval: TimeInterval = 1.0 / 20.0
@@ -246,6 +255,8 @@ public final class MotionGuidanceTracker: ObservableObject {
     private var stateMachine: GuidanceStateMachine
     private var steadyHoldDetector: SteadyHoldDetector
     private var isBusyAnalyzing: Bool = false
+    private var subjectDriftAnchor: MotionAttitudeSnapshot?
+    private var subjectDriftThresholdDegrees: Double = 35.0
     private weak var attachedCameraEngine: CameraEngine?
 
     private let orientationLock = NSLock()
@@ -349,6 +360,23 @@ public final class MotionGuidanceTracker: ObservableObject {
 
     // MARK: - Steady-Hold Auto-Trigger Coordination
 
+    /// Temporarily pauses or resumes hands-free `SteadyHoldDetector` (e.g., while subject candidate
+    /// pills or freehand lasso selection is visible so auto-steady never interrupts the user).
+    public func setAutoSteadyPaused(_ paused: Bool) {
+        isAutoSteadyPaused = paused
+    }
+
+    /// Registers an optional attitude anchor for a user-locked subject or active disambiguation chooser.
+    /// When angular drift reaches `thresholdDegrees` (default `35°`), `onSubjectAnchorExceededDrift`
+    /// fires ONCE on `@MainActor` (zero timers, zero 60Hz SwiftUI diffing). Pass `nil` to clear.
+    public func setSubjectDriftAnchor(
+        _ anchor: MotionAttitudeSnapshot?,
+        thresholdDegrees: Double = 35.0
+    ) {
+        subjectDriftAnchor = anchor
+        subjectDriftThresholdDegrees = thresholdDegrees.isFinite ? max(5.0, thresholdDegrees) : 35.0
+    }
+
     /// Informs `SteadyHoldDetector` whether an AI Director request is currently in flight.
     public func notifyBusyAnalyzing(_ busy: Bool) {
         let wasBusy = isBusyAnalyzing
@@ -402,6 +430,12 @@ public final class MotionGuidanceTracker: ObservableObject {
             )
         }
         return nil
+    }
+
+    /// Returns the latest gimbal-lock-free camera attitude snapshot (convenience alias for `snapshotAnchorAttitude()`
+    /// used for scene-change subject drift checks).
+    public func currentAttitudeSnapshot() -> MotionAttitudeSnapshot? {
+        snapshotAnchorAttitude()
     }
 
     /// Computes the maximum angular drift in degrees (`max(|Δyaw|, |Δpitch|, |Δroll|)`) between
@@ -647,14 +681,21 @@ public final class MotionGuidanceTracker: ObservableObject {
             }
         }
 
-        // 4. Keep SteadyHoldDetector velocity & cooldown history continuous on every tick;
-        //    only eligible to fire hands-free auto-trigger when idle (!busy && !hasActiveGuidance).
+        // 4. One-shot zero-polling subject drift check (>= 35° scene change auto-clears locked subject/candidates).
+        if let anchor = subjectDriftAnchor,
+           angularDriftDegrees(from: anchor) >= subjectDriftThresholdDegrees {
+            subjectDriftAnchor = nil
+            onSubjectAnchorExceededDrift?()
+        }
+
+        // 5. Keep SteadyHoldDetector velocity & cooldown history continuous on every tick;
+        //    only eligible to fire hands-free auto-trigger when idle (!busy && !hasActiveGuidance && !paused).
         let effectivelyBusy = isBusyAnalyzing || isAwaitingVerification || stateMachine.hasActiveGuidance
         let shouldAutoTrigger = steadyHoldDetector.update(
             orientation: orientation,
             now: now,
             isBusy: effectivelyBusy,
-            isAutoEnabled: isAutoSteadyEnabled
+            isAutoEnabled: isAutoSteadyEnabled && !isAutoSteadyPaused
         )
         if shouldAutoTrigger {
             // Mark triggered synchronously before invoking callback so consecutive ticks never double-fire.

@@ -274,6 +274,79 @@ public enum MotionMath: Sendable {
     public static func shortestAngleDeltaDegrees(from current: Double, to target: Double) -> Double {
         wrapDegrees(target - current)
     }
+
+    // MARK: - Portrait Buffer <-> Upright Physical Orientation Coordinate Mapping (Top-Left Origin [0..1])
+
+    /// Maps a top-left normalized point `[0..1]` in the portrait-locked camera buffer to the
+    /// upright physical-orientation image produced by `GradingEngine.orientPortraitFrameForAI`.
+    /// - `.portrait`: `(x, y)`
+    /// - `.landscapeRight` (90° CCW; portrait right `x=1` -> upright top `y'=0`, portrait top `y=0` -> upright left `x'=0`): `(y, 1 - x)`
+    /// - `.landscapeLeft` (90° CW; portrait left `x=0` -> upright top `y'=0`, portrait top `y=0` -> upright right `x'=1`): `(1 - y, x)`
+    public static func portraitNormalizedPointToUpright(
+        _ point: NormalizedPoint,
+        orientation: CameraInterfaceOrientation
+    ) -> NormalizedPoint {
+        let p = point.clamped(to: 0.0...1.0)
+        switch orientation {
+        case .portrait:
+            return p
+        case .landscapeRight:
+            return NormalizedPoint(x: p.y, y: 1.0 - p.x).clamped(to: 0.0...1.0)
+        case .landscapeLeft:
+            return NormalizedPoint(x: 1.0 - p.y, y: p.x).clamped(to: 0.0...1.0)
+        }
+    }
+
+    /// Exact inverse of `portraitNormalizedPointToUpright(_:orientation:)`:
+    /// maps an upright physical-orientation top-left normalized point `[0..1]` back into
+    /// portrait-locked viewfinder coordinates.
+    public static func uprightNormalizedPointToPortrait(
+        _ point: NormalizedPoint,
+        orientation: CameraInterfaceOrientation
+    ) -> NormalizedPoint {
+        let p = point.clamped(to: 0.0...1.0)
+        switch orientation {
+        case .portrait:
+            return p
+        case .landscapeRight:
+            return NormalizedPoint(x: 1.0 - p.y, y: p.x).clamped(to: 0.0...1.0)
+        case .landscapeLeft:
+            return NormalizedPoint(x: p.y, y: 1.0 - p.x).clamped(to: 0.0...1.0)
+        }
+    }
+
+    /// Maps a top-left normalized rectangle `[0..1]` from portrait-locked camera coordinates into
+    /// upright physical-orientation image coordinates (exact corner transform).
+    public static func portraitNormalizedRectToUpright(
+        _ rect: NormalizedRect,
+        orientation: CameraInterfaceOrientation
+    ) -> NormalizedRect {
+        let r = rect.clamped()
+        let p1 = portraitNormalizedPointToUpright(NormalizedPoint(x: r.minX, y: r.minY), orientation: orientation)
+        let p2 = portraitNormalizedPointToUpright(NormalizedPoint(x: r.maxX, y: r.maxY), orientation: orientation)
+        let minX = min(p1.x, p2.x)
+        let maxX = max(p1.x, p2.x)
+        let minY = min(p1.y, p2.y)
+        let maxY = max(p1.y, p2.y)
+        return NormalizedRect(x: minX, y: minY, w: maxX - minX, h: maxY - minY).clamped()
+    }
+
+    /// Exact inverse of `portraitNormalizedRectToUpright(_:orientation:)`:
+    /// maps an upright physical-orientation top-left normalized rectangle `[0..1]` back into
+    /// portrait-locked viewfinder coordinates.
+    public static func uprightNormalizedRectToPortrait(
+        _ rect: NormalizedRect,
+        orientation: CameraInterfaceOrientation
+    ) -> NormalizedRect {
+        let r = rect.clamped()
+        let p1 = uprightNormalizedPointToPortrait(NormalizedPoint(x: r.minX, y: r.minY), orientation: orientation)
+        let p2 = uprightNormalizedPointToPortrait(NormalizedPoint(x: r.maxX, y: r.maxY), orientation: orientation)
+        let minX = min(p1.x, p2.x)
+        let maxX = max(p1.x, p2.x)
+        let minY = min(p1.y, p2.y)
+        let maxY = max(p1.y, p2.y)
+        return NormalizedRect(x: minX, y: minY, w: maxX - minX, h: maxY - minY).clamped()
+    }
 }
 
 // MARK: - PhysicalOrientationDetector (Portrait-Lock-Immune Gravity Rotation)
@@ -738,8 +811,9 @@ public struct GuidanceStateMachine: Sendable {
     }
 
     /// Ironclad anti-fake-green gate: returns `true` ONLY when DeepSeek inspected the latest frame
-    /// and explicitly confirmed ZERO visual defects AND `guidance.isAligned == true`.
+    /// and explicitly confirmed `subjectStatus == .clear`, ZERO visual defects, AND `guidance.isAligned == true`.
     public static func shouldAcceptVerificationPass(decision: DirectorDecision) -> Bool {
+        guard decision.subjectStatus == .clear else { return false }
         let hasDefects = decision.defects.contains { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
         guard !hasDefects else { return false }
         return decision.guidance?.isAligned == true
