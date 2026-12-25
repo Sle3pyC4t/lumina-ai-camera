@@ -1,0 +1,465 @@
+import Combine
+import Foundation
+import LuminaCore
+import SwiftData
+
+// MARK: - Shared JSON Codec Helpers
+
+private enum LuminaEntityCodec {
+    static let encoder: JSONEncoder = {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        return encoder
+    }()
+
+    static let decoder = JSONDecoder()
+
+    static func encode<T: Encodable>(_ value: T) -> Data {
+        (try? encoder.encode(value)) ?? Data()
+    }
+
+    static func decode<T: Decodable>(_ type: T.Type, from data: Data) -> T? {
+        guard !data.isEmpty else { return nil }
+        return try? decoder.decode(type, from: data)
+    }
+}
+
+// MARK: - PhotoProjectEntity
+
+/// SwiftData persistent entity backing a non-destructive AI Darkroom editing project.
+/// Bridges 1:1 with `LuminaCore.PhotoProjectDTO`.
+@Model
+public final class PhotoProjectEntity {
+    @Attribute(.unique) public var id: UUID
+    public var phAssetLocalID: String
+    public var createdAt: Date
+    public var updatedAt: Date
+    public var telemetryJSON: Data?
+    public var currentRecipeJSON: Data
+    public var recipeHistoryJSON: Data
+    public var chatHistoryJSON: Data
+
+    public init(
+        id: UUID = UUID(),
+        phAssetLocalID: String,
+        createdAt: Date = Date(),
+        updatedAt: Date = Date(),
+        telemetryJSON: Data? = nil,
+        currentRecipeJSON: Data = Data(),
+        recipeHistoryJSON: Data = Data(),
+        chatHistoryJSON: Data = Data()
+    ) {
+        self.id = id
+        self.phAssetLocalID = phAssetLocalID
+        self.createdAt = createdAt
+        self.updatedAt = updatedAt
+        self.telemetryJSON = telemetryJSON
+        self.currentRecipeJSON = currentRecipeJSON.isEmpty
+            ? LuminaEntityCodec.encode(ColorRecipe.identity)
+            : currentRecipeJSON
+        self.recipeHistoryJSON = recipeHistoryJSON.isEmpty
+            ? LuminaEntityCodec.encode([ColorRecipe]())
+            : recipeHistoryJSON
+        self.chatHistoryJSON = chatHistoryJSON.isEmpty
+            ? LuminaEntityCodec.encode([ChatTurnDTO]())
+            : chatHistoryJSON
+    }
+
+    // MARK: - Typed Accessors
+
+    public var telemetry: CameraTelemetry? {
+        get {
+            telemetryJSON.flatMap { LuminaEntityCodec.decode(CameraTelemetry.self, from: $0) }
+        }
+        set {
+            telemetryJSON = newValue.map { LuminaEntityCodec.encode($0) }
+        }
+    }
+
+    public var currentRecipe: ColorRecipe {
+        get {
+            LuminaEntityCodec.decode(ColorRecipe.self, from: currentRecipeJSON)?.clamped() ?? .identity
+        }
+        set {
+            currentRecipeJSON = LuminaEntityCodec.encode(newValue.clamped())
+        }
+    }
+
+    public var recipeHistory: [ColorRecipe] {
+        get {
+            LuminaEntityCodec.decode([ColorRecipe].self, from: recipeHistoryJSON) ?? []
+        }
+        set {
+            recipeHistoryJSON = LuminaEntityCodec.encode(newValue.map { $0.clamped() })
+        }
+    }
+
+    public var chatHistory: [ChatTurnDTO] {
+        get {
+            LuminaEntityCodec.decode([ChatTurnDTO].self, from: chatHistoryJSON) ?? []
+        }
+        set {
+            chatHistoryJSON = LuminaEntityCodec.encode(newValue)
+        }
+    }
+
+    // MARK: - DTO Bridging
+
+    public static func fromDTO(_ dto: PhotoProjectDTO) -> PhotoProjectEntity {
+        PhotoProjectEntity(
+            id: dto.id,
+            phAssetLocalID: dto.phAssetLocalID,
+            createdAt: dto.createdAt,
+            updatedAt: dto.updatedAt,
+            telemetryJSON: dto.telemetry.map { LuminaEntityCodec.encode($0) },
+            currentRecipeJSON: LuminaEntityCodec.encode(dto.currentRecipe.clamped()),
+            recipeHistoryJSON: LuminaEntityCodec.encode(dto.recipeHistory.map { $0.clamped() }),
+            chatHistoryJSON: LuminaEntityCodec.encode(dto.chatHistory)
+        )
+    }
+
+    public func apply(dto: PhotoProjectDTO) {
+        phAssetLocalID = dto.phAssetLocalID
+        updatedAt = dto.updatedAt
+        telemetry = dto.telemetry
+        currentRecipe = dto.currentRecipe
+        recipeHistory = dto.recipeHistory
+        chatHistory = dto.chatHistory
+    }
+
+    public func toDTO() -> PhotoProjectDTO {
+        PhotoProjectDTO(
+            id: id,
+            phAssetLocalID: phAssetLocalID,
+            createdAt: createdAt,
+            updatedAt: updatedAt,
+            telemetry: telemetry,
+            currentRecipe: currentRecipe,
+            recipeHistory: recipeHistory,
+            chatHistory: chatHistory
+        )
+    }
+}
+
+// MARK: - UserPresetEntity
+
+/// SwiftData persistent entity backing a saved film look / AI color recipe preset.
+/// Bridges 1:1 with `LuminaCore.UserPresetDTO`.
+@Model
+public final class UserPresetEntity {
+    @Attribute(.unique) public var id: UUID
+    public var name: String
+    public var recipeJSON: Data
+    @Attribute(.externalStorage) public var thumbnailData: Data?
+    public var isPinnedToViewfinder: Bool
+    public var createdAt: Date
+    public var updatedAt: Date
+
+    public init(
+        id: UUID = UUID(),
+        name: String,
+        recipeJSON: Data = Data(),
+        thumbnailData: Data? = nil,
+        isPinnedToViewfinder: Bool = false,
+        createdAt: Date = Date(),
+        updatedAt: Date = Date()
+    ) {
+        self.id = id
+        self.name = name
+        self.recipeJSON = recipeJSON.isEmpty
+            ? LuminaEntityCodec.encode(ColorRecipe.identity)
+            : recipeJSON
+        self.thumbnailData = thumbnailData
+        self.isPinnedToViewfinder = isPinnedToViewfinder
+        self.createdAt = createdAt
+        self.updatedAt = updatedAt
+    }
+
+    // MARK: - Typed Accessors
+
+    public var recipe: ColorRecipe {
+        get {
+            LuminaEntityCodec.decode(ColorRecipe.self, from: recipeJSON)?.clamped() ?? .identity
+        }
+        set {
+            recipeJSON = LuminaEntityCodec.encode(newValue.clamped())
+        }
+    }
+
+    // MARK: - DTO Bridging
+
+    public static func fromDTO(_ dto: UserPresetDTO) -> UserPresetEntity {
+        UserPresetEntity(
+            id: dto.id,
+            name: dto.name,
+            recipeJSON: LuminaEntityCodec.encode(dto.recipe.clamped()),
+            thumbnailData: dto.thumbnailData,
+            isPinnedToViewfinder: dto.isPinnedToViewfinder,
+            createdAt: dto.createdAt,
+            updatedAt: dto.updatedAt
+        )
+    }
+
+    public func apply(dto: UserPresetDTO) {
+        name = dto.name
+        recipe = dto.recipe
+        thumbnailData = dto.thumbnailData
+        isPinnedToViewfinder = dto.isPinnedToViewfinder
+        updatedAt = dto.updatedAt
+    }
+
+    public func toDTO() -> UserPresetDTO {
+        UserPresetDTO(
+            id: id,
+            name: name,
+            recipe: recipe,
+            thumbnailData: thumbnailData,
+            isPinnedToViewfinder: isPinnedToViewfinder,
+            createdAt: createdAt,
+            updatedAt: updatedAt
+        )
+    }
+}
+
+// MARK: - LuminaModelContainer
+
+/// Factory and asynchronous initializer for the Lumina SwiftData stack.
+///
+/// Supports off-main-thread initialization (`makeContainerAsync`) so app cold start opens directly
+/// into the live viewfinder in `< 0.5s` without waiting on SQLite store setup.
+public enum LuminaModelContainer {
+
+    public static var schema: Schema {
+        Schema([
+            PhotoProjectEntity.self,
+            UserPresetEntity.self
+        ])
+    }
+
+    /// Creates a `ModelContainer` synchronously (use `makeContainerAsync` on app launch for non-blocking cold start).
+    /// Explicitly disables App Group and CloudKit containers so free Apple ID / Sideloadly builds never probe
+    /// paid entitlements.
+    public static func makeContainer(inMemory: Bool = false) throws -> ModelContainer {
+        let configuration = ModelConfiguration(
+            "LuminaCameraStore",
+            schema: schema,
+            isStoredInMemoryOnly: inMemory,
+            allowsSave: true,
+            groupContainer: .none,
+            cloudKitDatabase: .none
+        )
+        return try ModelContainer(for: schema, configurations: [configuration])
+    }
+
+    /// Creates a resilient `ModelContainer` with automatic in-memory fallback if persistent storage fails.
+    public static func makeResilientContainer(inMemory: Bool = false) -> ModelContainer {
+        if let container = try? makeContainer(inMemory: inMemory) {
+            return container
+        }
+        if let fallback = try? makeContainer(inMemory: true) {
+            return fallback
+        }
+        fatalError("Failed to initialize Lumina SwiftData ModelContainer.")
+    }
+
+    /// Initializes the SwiftData `ModelContainer` and seeds starter built-in presets off the main thread.
+    public static func makeContainerAsync(inMemory: Bool = false) async -> ModelContainer {
+        await Task.detached(priority: .utility) {
+            let container = makeResilientContainer(inMemory: inMemory)
+            seedBuiltInPresetsIfNeeded(in: container)
+            return container
+        }.value
+    }
+
+    /// Seeds `UserPresetDTO.builtInPresets` when the preset library is empty so offline viewfinder
+    /// film looks work immediately on first launch.
+    public static func seedBuiltInPresetsIfNeeded(in container: ModelContainer) {
+        let context = ModelContext(container)
+        let descriptor = FetchDescriptor<UserPresetEntity>()
+        let existingCount = (try? context.fetchCount(descriptor)) ?? 0
+        guard existingCount == 0 else { return }
+
+        for preset in UserPresetDTO.builtInPresets {
+            context.insert(UserPresetEntity.fromDTO(preset))
+        }
+        try? context.save()
+    }
+}
+
+// MARK: - LuminaPersistenceStore
+
+/// `@MainActor` observable repository bridging SwiftData entities to Sendable `LuminaCore` DTOs
+/// for clean SwiftUI consumption across Viewfinder, Darkroom, and Preset Library screens.
+@MainActor
+public final class LuminaPersistenceStore: ObservableObject {
+
+    @Published public private(set) var presets: [UserPresetDTO] = UserPresetDTO.builtInPresets
+    @Published public private(set) var pinnedPresets: [UserPresetDTO] = UserPresetDTO.builtInPresets
+    @Published public private(set) var projects: [PhotoProjectDTO] = []
+    @Published public private(set) var isReady: Bool = false
+
+    public private(set) var container: ModelContainer?
+
+    public init(container: ModelContainer? = nil) {
+        self.container = container
+        if container != nil {
+            self.isReady = true
+            reloadAll()
+        }
+    }
+
+    /// Asynchronously attaches the persistent SwiftData container without blocking cold-start camera preview.
+    public func initializeAsync(inMemory: Bool = false) async {
+        guard container == nil else {
+            reloadAll()
+            return
+        }
+        let created = await LuminaModelContainer.makeContainerAsync(inMemory: inMemory)
+        container = created
+        isReady = true
+        reloadAll()
+    }
+
+    /// Reloads all presets and photo projects from SwiftData into published DTO snapshots.
+    public func reloadAll() {
+        guard let container = container else { return }
+        let context = container.mainContext
+
+        let presetDescriptor = FetchDescriptor<UserPresetEntity>(
+            sortBy: [SortDescriptor(\UserPresetEntity.createdAt, order: .forward)]
+        )
+        if let entities = try? context.fetch(presetDescriptor) {
+            let dtos = entities.map { $0.toDTO() }
+            presets = dtos.isEmpty ? UserPresetDTO.builtInPresets : dtos
+            let pinned = presets.filter(\.isPinnedToViewfinder)
+            pinnedPresets = pinned.isEmpty ? [UserPresetDTO.builtInPresets[0]] : pinned
+        }
+
+        let projectDescriptor = FetchDescriptor<PhotoProjectEntity>(
+            sortBy: [SortDescriptor(\PhotoProjectEntity.updatedAt, order: .reverse)]
+        )
+        if let projectEntities = try? context.fetch(projectDescriptor) {
+            projects = projectEntities.map { $0.toDTO() }
+        }
+    }
+
+    // MARK: - Preset CRUD
+
+    /// Inserts or updates a `UserPresetDTO` in SwiftData.
+    public func savePreset(_ dto: UserPresetDTO) {
+        guard let container = container else {
+            upsertInMemoryPreset(dto)
+            return
+        }
+        let context = container.mainContext
+        let targetID = dto.id
+        let descriptor = FetchDescriptor<UserPresetEntity>(
+            predicate: #Predicate<UserPresetEntity> { $0.id == targetID }
+        )
+
+        if let existing = try? context.fetch(descriptor).first {
+            existing.apply(dto: dto)
+        } else {
+            context.insert(UserPresetEntity.fromDTO(dto))
+        }
+        try? context.save()
+        reloadAll()
+    }
+
+    /// Toggles `isPinnedToViewfinder` for a saved preset.
+    public func togglePinPreset(id: UUID) {
+        guard var preset = presets.first(where: { $0.id == id }) else { return }
+        preset.isPinnedToViewfinder.toggle()
+        preset.updatedAt = Date()
+        savePreset(preset)
+    }
+
+    /// Deletes a saved preset by ID (protects the built-in `"原图"` identity preset from accidental deletion).
+    public func deletePreset(id: UUID) {
+        guard id != UserPresetDTO.builtInPresets.first?.id else { return }
+        guard let container = container else {
+            presets.removeAll { $0.id == id }
+            pinnedPresets = presets.filter(\.isPinnedToViewfinder)
+            return
+        }
+        let context = container.mainContext
+        let targetID = id
+        let descriptor = FetchDescriptor<UserPresetEntity>(
+            predicate: #Predicate<UserPresetEntity> { $0.id == targetID }
+        )
+        if let existing = try? context.fetch(descriptor).first {
+            context.delete(existing)
+            try? context.save()
+        }
+        reloadAll()
+    }
+
+    // MARK: - PhotoProject CRUD
+
+    /// Inserts or updates a `PhotoProjectDTO` in SwiftData.
+    public func saveProject(_ dto: PhotoProjectDTO) {
+        guard let container = container else {
+            if let idx = projects.firstIndex(where: { $0.id == dto.id }) {
+                projects[idx] = dto
+            } else {
+                projects.insert(dto, at: 0)
+            }
+            return
+        }
+        let context = container.mainContext
+        let targetID = dto.id
+        let descriptor = FetchDescriptor<PhotoProjectEntity>(
+            predicate: #Predicate<PhotoProjectEntity> { $0.id == targetID }
+        )
+        if let existing = try? context.fetch(descriptor).first {
+            existing.apply(dto: dto)
+        } else {
+            context.insert(PhotoProjectEntity.fromDTO(dto))
+        }
+        try? context.save()
+        reloadAll()
+    }
+
+    /// Looks up an existing Darkroom project by its PhotoKit `PHAsset.localIdentifier`.
+    public func fetchProject(phAssetLocalID: String) -> PhotoProjectDTO? {
+        if let cached = projects.first(where: { $0.phAssetLocalID == phAssetLocalID }) {
+            return cached
+        }
+        guard let container = container else { return nil }
+        let context = container.mainContext
+        let descriptor = FetchDescriptor<PhotoProjectEntity>(
+            predicate: #Predicate<PhotoProjectEntity> { $0.phAssetLocalID == phAssetLocalID }
+        )
+        return (try? context.fetch(descriptor).first)?.toDTO()
+    }
+
+    /// Deletes a `PhotoProjectEntity` by ID.
+    public func deleteProject(id: UUID) {
+        guard let container = container else {
+            projects.removeAll { $0.id == id }
+            return
+        }
+        let context = container.mainContext
+        let targetID = id
+        let descriptor = FetchDescriptor<PhotoProjectEntity>(
+            predicate: #Predicate<PhotoProjectEntity> { $0.id == targetID }
+        )
+        if let existing = try? context.fetch(descriptor).first {
+            context.delete(existing)
+            try? context.save()
+        }
+        reloadAll()
+    }
+
+    // MARK: - In-Memory Fallback (Before Async Store Finishes Booting)
+
+    private func upsertInMemoryPreset(_ dto: UserPresetDTO) {
+        if let idx = presets.firstIndex(where: { $0.id == dto.id }) {
+            presets[idx] = dto
+        } else {
+            presets.append(dto)
+        }
+        let pinned = presets.filter(\.isPinnedToViewfinder)
+        pinnedPresets = pinned.isEmpty ? [UserPresetDTO.builtInPresets[0]] : pinned
+    }
+}

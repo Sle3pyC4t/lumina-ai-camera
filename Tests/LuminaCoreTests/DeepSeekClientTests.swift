@@ -1,0 +1,1116 @@
+import CoreGraphics
+import Foundation
+import ImageIO
+import UniformTypeIdentifiers
+import XCTest
+@testable import LuminaCore
+
+// MARK: - Mock URLProtocol
+
+private final class MockHandlerRegistry: @unchecked Sendable {
+    typealias Handler = @Sendable (URLRequest, Data) async throws -> (HTTPURLResponse, Data)
+
+    static let shared = MockHandlerRegistry()
+
+    private let lock = NSLock()
+    private var handlers: [String: Handler] = [:]
+
+    func register(host: String, handler: @escaping Handler) {
+        lock.lock()
+        handlers[host] = handler
+        lock.unlock()
+    }
+
+    func unregister(host: String) {
+        lock.lock()
+        handlers.removeValue(forKey: host)
+        lock.unlock()
+    }
+
+    func handler(for host: String?) -> Handler? {
+        guard let host else { return nil }
+        lock.lock()
+        defer { lock.unlock() }
+        return handlers[host]
+    }
+}
+
+private final class MockDeepSeekURLProtocol: URLProtocol, @unchecked Sendable {
+    typealias Handler = MockHandlerRegistry.Handler
+
+    static func registerHandler(for host: String, handler: @escaping Handler) {
+        MockHandlerRegistry.shared.register(host: host, handler: handler)
+    }
+
+    static func unregisterHandler(for host: String) {
+        MockHandlerRegistry.shared.unregister(host: host)
+    }
+
+    private let taskLock = NSLock()
+    private var activeTask: Task<Void, Never>?
+
+    override class func canInit(with request: URLRequest) -> Bool {
+        true
+    }
+
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest {
+        request
+    }
+
+    override func startLoading() {
+        let capturedRequest = request
+        let bodyData = Self.extractBodyData(from: capturedRequest)
+        guard let handler = MockHandlerRegistry.shared.handler(for: capturedRequest.url?.host) else {
+            client?.urlProtocol(
+                self,
+                didFailWithError: URLError(.cannotFindHost)
+            )
+            return
+        }
+
+        let task = Task { [weak self] in
+            guard let self else { return }
+            do {
+                let (response, data) = try await handler(capturedRequest, bodyData)
+                if Task.isCancelled {
+                    self.client?.urlProtocol(self, didFailWithError: URLError(.cancelled))
+                    return
+                }
+                self.client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+                self.client?.urlProtocol(self, didLoad: data)
+                self.client?.urlProtocolDidFinishLoading(self)
+            } catch is CancellationError {
+                self.client?.urlProtocol(self, didFailWithError: URLError(.cancelled))
+            } catch {
+                self.client?.urlProtocol(self, didFailWithError: error)
+            }
+        }
+        taskLock.lock()
+        activeTask = task
+        taskLock.unlock()
+    }
+
+    override func stopLoading() {
+        taskLock.lock()
+        let task = activeTask
+        activeTask = nil
+        taskLock.unlock()
+        task?.cancel()
+    }
+
+    private static func extractBodyData(from request: URLRequest) -> Data {
+        if let body = request.httpBody {
+            return body
+        }
+        guard let stream = request.httpBodyStream else {
+            return Data()
+        }
+        stream.open()
+        defer { stream.close() }
+
+        var data = Data()
+        let bufferSize = 4096
+        let buffer = UnsafeMutablePointer<UInt8>.allocate(capacity: bufferSize)
+        defer { buffer.deallocate() }
+
+        while stream.hasBytesAvailable {
+            let readCount = stream.read(buffer, maxLength: bufferSize)
+            if readCount > 0 {
+                data.append(buffer, count: readCount)
+            } else {
+                break
+            }
+        }
+        return data
+    }
+}
+
+// MARK: - Captured Request Box
+
+private final class LockedBox<Value>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var storage: Value
+
+    init(_ initial: Value) {
+        self.storage = initial
+    }
+
+    func set(_ value: Value) {
+        lock.lock()
+        storage = value
+        lock.unlock()
+    }
+
+    func get() -> Value {
+        lock.lock()
+        defer { lock.unlock() }
+        return storage
+    }
+}
+
+// MARK: - DeepSeekClientTests
+
+final class DeepSeekClientTests: XCTestCase {
+    private var registeredHosts: [String] = []
+
+    override func tearDown() {
+        for host in registeredHosts {
+            MockDeepSeekURLProtocol.unregisterHandler(for: host)
+        }
+        registeredHosts.removeAll()
+        super.tearDown()
+    }
+
+    // MARK: - Helpers
+
+    private func makeMockClient(
+        apiKey: String? = "sk-test-lumina-key",
+        pathPrefix: String = "",
+        handler: @escaping MockDeepSeekURLProtocol.Handler
+    ) -> (DeepSeekClient, URL) {
+        let host = "mock-\(UUID().uuidString.lowercased()).deepseek.test"
+        registeredHosts.append(host)
+        MockDeepSeekURLProtocol.registerHandler(for: host, handler: handler)
+
+        let baseURL = URL(string: "https://\(host)\(pathPrefix)")!
+        let sessionConfig = URLSessionConfiguration.ephemeral
+        sessionConfig.protocolClasses = [MockDeepSeekURLProtocol.self]
+        let session = URLSession(configuration: sessionConfig)
+
+        let config = DeepSeekConfiguration(
+            baseURL: baseURL,
+            model: DeepSeekConfiguration.defaultModel
+        )
+        let client = DeepSeekClient(
+            apiKey: apiKey,
+            configuration: config,
+            session: session
+        )
+        return (client, baseURL)
+    }
+
+    private static func makeChatCompletionResponse(
+        content: String,
+        reasoningContent: String? = nil,
+        statusCode: Int = 200,
+        url: URL
+    ) throws -> (HTTPURLResponse, Data) {
+        let chatResponse = DeepSeekChatResponse(
+            id: "chatcmpl-test-1",
+            object: "chat.completion",
+            created: 1_735_084_800,
+            model: "deepseek-flash",
+            choices: [
+                .init(
+                    index: 0,
+                    message: .init(
+                        role: "assistant",
+                        content: content,
+                        reasoningContent: reasoningContent
+                    ),
+                    finishReason: "stop"
+                )
+            ],
+            usage: .init(
+                promptTokens: 320,
+                completionTokens: 140,
+                totalTokens: 460
+            )
+        )
+        let data = try JSONEncoder().encode(chatResponse)
+        let http = HTTPURLResponse(
+            url: url,
+            statusCode: statusCode,
+            httpVersion: "HTTP/1.1",
+            headerFields: ["Content-Type": "application/json"]
+        )!
+        return (http, data)
+    }
+
+    private func makeSyntheticPNGData(width: Int, height: Int) throws -> Data {
+        let colorSpace = CGColorSpace(name: CGColorSpace.sRGB)!
+        let bitmapInfo = CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue
+        guard let context = CGContext(
+            data: nil,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: colorSpace,
+            bitmapInfo: bitmapInfo
+        ) else {
+            throw ImageEncoderError.resizeFailed
+        }
+
+        context.setFillColor(red: 0.85, green: 0.45, blue: 0.20, alpha: 1.0)
+        context.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        context.setFillColor(red: 0.15, green: 0.35, blue: 0.75, alpha: 1.0)
+        context.fill(CGRect(x: width / 4, y: height / 4, width: width / 2, height: height / 2))
+
+        guard let cgImage = context.makeImage() else {
+            throw ImageEncoderError.resizeFailed
+        }
+
+        let output = NSMutableData()
+        guard let dest = CGImageDestinationCreateWithData(
+            output as CFMutableData,
+            UTType.png.identifier as CFString,
+            1,
+            nil
+        ) else {
+            throw ImageEncoderError.jpegEncodingFailed
+        }
+        CGImageDestinationAddImage(dest, cgImage, nil)
+        guard CGImageDestinationFinalize(dest) else {
+            throw ImageEncoderError.jpegEncodingFailed
+        }
+        return output as Data
+    }
+
+    private func imageDimensions(fromJPEGDataURI uri: String) -> (Int, Int)? {
+        let prefix = "data:image/jpeg;base64,"
+        guard uri.hasPrefix(prefix) else { return nil }
+        let base64 = String(uri.dropFirst(prefix.count))
+        guard let data = Data(base64Encoded: base64),
+              let source = CGImageSourceCreateWithData(data as CFData, nil),
+              let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
+            return nil
+        }
+        return (image.width, image.height)
+    }
+
+    // MARK: - 1. Viewfinder Director Payload & Parsing Tests
+
+    func testAnalyzeViewfinderSendsExactDeepSeekFlashPayloadAndClampsDecision() async throws {
+        let capturedRequest = LockedBox<URLRequest?>(nil)
+        let capturedBody = LockedBox<Data?>(nil)
+
+        let rawModelJSON = """
+        {
+          "sceneType": "sunset_portrait",
+          "compositionScore": 142,
+          "tip": "向右移半步避开背景路灯，机位略低更显修长",
+          "guideBox": { "x": 0.80, "y": -0.20, "w": 0.50, "h": 0.60 },
+          "hardware": {
+            "mode": "aperturePriority",
+            "zoomFactor": 2.0,
+            "evBias": -0.7,
+            "targetAperture": 1.8,
+            "targetShutterSeconds": null,
+            "targetISO": null,
+            "whiteBalanceKelvin": 6200,
+            "whiteBalanceTint": 5,
+            "focusPoint": { "x": 0.51, "y": 1.25 },
+            "focusLensPosition": null
+          },
+          "suggestedPresetName": "日落暖金胶片",
+          "livePreviewRecipe": null
+        }
+        """
+
+        let (client, _) = makeMockClient { request, body in
+            capturedRequest.set(request)
+            capturedBody.set(body)
+            return try Self.makeChatCompletionResponse(
+                content: rawModelJSON,
+                url: request.url!
+            )
+        }
+
+        let inputImage = try makeSyntheticPNGData(width: 2000, height: 1000)
+        let telemetry = CameraTelemetry(
+            iso: 125,
+            shutterSeconds: 1.0 / 250.0,
+            aperture: 1.48,
+            evBias: 0.0,
+            exposureTargetOffset: 0.1,
+            zoomFactor: 1.0,
+            equivalentFocalLengthMM: 24,
+            kelvin: 5400,
+            tint: 0,
+            focusLensPosition: 0.65,
+            highlightClipPct: 12.5,
+            shadowClipPct: 1.2,
+            meanLuma: 0.58
+        )
+
+        let decision = try await client.analyzeViewfinder(
+            imageData: inputImage,
+            telemetry: telemetry,
+            capabilities: .iPhone18ProMain,
+            userIntent: "把晚霞拍金黄一点"
+        )
+
+        // Verify HTTP headers & path
+        let req = try XCTUnwrap(capturedRequest.get())
+        XCTAssertEqual(req.httpMethod, "POST")
+        XCTAssertTrue(req.url?.path.hasSuffix("/chat/completions") == true)
+        XCTAssertEqual(req.value(forHTTPHeaderField: "Authorization"), "Bearer sk-test-lumina-key")
+        XCTAssertEqual(req.value(forHTTPHeaderField: "Content-Type"), "application/json")
+
+        // Verify exact JSON wire payload
+        let bodyData = try XCTUnwrap(capturedBody.get())
+        let jsonObj = try XCTUnwrap(JSONSerialization.jsonObject(with: bodyData) as? [String: Any])
+        XCTAssertEqual(jsonObj["model"] as? String, "deepseek-flash")
+        XCTAssertEqual(jsonObj["max_tokens"] as? Int, 450)
+        XCTAssertEqual(try XCTUnwrap(jsonObj["temperature"] as? Double), 0.1, accuracy: 0.0001)
+
+        let thinking = try XCTUnwrap(jsonObj["thinking"] as? [String: Any])
+        XCTAssertEqual(thinking["type"] as? String, "disabled")
+        XCTAssertNil(thinking["reasoning_effort"])
+
+        let responseFormat = try XCTUnwrap(jsonObj["response_format"] as? [String: Any])
+        XCTAssertEqual(responseFormat["type"] as? String, "json_object")
+
+        // Verify decoded request messages & image spec (512px max edge, detail: "low")
+        let decodedReq = try JSONDecoder().decode(DeepSeekChatRequest.self, from: bodyData)
+        XCTAssertEqual(decodedReq.messages.count, 2)
+        XCTAssertEqual(decodedReq.messages[0].role, .system)
+        XCTAssertEqual(decodedReq.messages[1].role, .user)
+
+        guard case .parts(let parts) = decodedReq.messages[1].content else {
+            return XCTFail("Expected multimodal parts for viewfinder user message")
+        }
+        XCTAssertEqual(parts.count, 2)
+        if case .text(let promptText) = parts[0] {
+            XCTAssertTrue(promptText.contains("把晚霞拍金黄一点"))
+            XCTAssertTrue(promptText.contains("1.48"))
+            XCTAssertTrue(promptText.contains("12.5"))
+        } else {
+            XCTFail("Expected text part first")
+        }
+
+        if case .imageURL(let imageURL) = parts[1] {
+            XCTAssertEqual(imageURL.detail, .low)
+            XCTAssertTrue(imageURL.url.hasPrefix("data:image/jpeg;base64,"))
+            let dims = try XCTUnwrap(imageDimensions(fromJPEGDataURI: imageURL.url))
+            XCTAssertEqual(dims.0, 512)
+            XCTAssertEqual(dims.1, 256)
+        } else {
+            XCTFail("Expected image_url part second")
+        }
+
+        // Verify parsed & clamped DirectorDecision
+        XCTAssertEqual(decision.sceneType, "sunset_portrait")
+        XCTAssertEqual(decision.compositionScore, 100) // clamped from 142
+        XCTAssertEqual(decision.tip, "向右移半步避开背景路灯，机位略低更显修长")
+        XCTAssertEqual(decision.hardware.mode, .aperturePriority)
+        XCTAssertEqual(decision.hardware.zoomFactor, 2.0)
+        XCTAssertEqual(decision.hardware.evBias, -0.7)
+        XCTAssertEqual(decision.hardware.targetAperture, 1.8)
+        XCTAssertEqual(decision.hardware.whiteBalanceKelvin, 6200)
+        XCTAssertEqual(decision.hardware.focusPoint, NormalizedPoint(x: 0.51, y: 1.0)) // y clamped from 1.25
+        let guideBox = try XCTUnwrap(decision.guideBox)
+        XCTAssertEqual(guideBox.x, 0.80, accuracy: 0.0001)
+        XCTAssertEqual(guideBox.y, 0.0, accuracy: 0.0001) // clamped from -0.20
+        XCTAssertEqual(guideBox.w, 0.20, accuracy: 0.0001) // clamped to 1.0 - 0.80
+        XCTAssertEqual(decision.suggestedPresetName, "日落暖金胶片")
+
+        let usage = await client.lastUsage
+        XCTAssertEqual(usage?.totalTokens, 460)
+    }
+
+    // MARK: - 2. Darkroom Grading (Thinking Enabled vs Disabled)
+
+    func testGenerateColorRecipeWithThinkingEnabledOmitsTemperatureAndUses1024pxAutoDetail() async throws {
+        let capturedBody = LockedBox<Data?>(nil)
+
+        let recipeJSON = """
+        {
+          "styleName": "富士 Classic Chrome 蓝调",
+          "explanation": "压低高光霓虹保留色彩层次，阴影微冷，主体面部单独提亮",
+          "global": {
+            "exposure": 9.5,
+            "contrast": 1.08,
+            "highlights": -0.45,
+            "shadows": 0.30,
+            "blacks": -0.05,
+            "whites": 0.05,
+            "temperatureDelta": -280,
+            "tintDelta": 6,
+            "vibrance": 0.15,
+            "saturation": -0.05
+          },
+          "splitTone": {
+            "shadowHue": 208,
+            "shadowSaturation": 0.18,
+            "highlightHue": 40,
+            "highlightSaturation": 0.10,
+            "balance": 0.0
+          },
+          "film": {
+            "grainAmount": 0.16,
+            "grainSize": 1.1,
+            "halationAmount": 0.20,
+            "vignetteIntensity": 0.28
+          },
+          "local": {
+            "subjectExposure": 0.25,
+            "subjectWarmth": 120,
+            "backgroundExposure": -0.30,
+            "backgroundBlurRadius": 6.0,
+            "skyExposure": -0.35,
+            "skySaturation": 0.20
+          },
+          "geometry": {
+            "straightenDegrees": -1.4,
+            "aspectRatio": "16:9",
+            "cropCenterOffset": { "x": 0.0, "y": -0.04 },
+            "cropScale": 0.05
+          }
+        }
+        """
+
+        let (client, _) = makeMockClient(pathPrefix: "/v1") { request, body in
+            capturedBody.set(body)
+            XCTAssertEqual(request.url?.path, "/v1/chat/completions")
+            return try Self.makeChatCompletionResponse(
+                content: recipeJSON,
+                reasoningContent: "Checking highlight clipping and neon saturation...",
+                url: request.url!
+            )
+        }
+
+        let inputImage = try makeSyntheticPNGData(width: 1500, height: 3000)
+        let recipe = try await client.generateColorRecipe(
+            imageData: inputImage,
+            telemetry: .neutral,
+            userIntent: "电影感胶片色调",
+            enableThinking: true
+        )
+
+        let bodyData = try XCTUnwrap(capturedBody.get())
+        let jsonObj = try XCTUnwrap(JSONSerialization.jsonObject(with: bodyData) as? [String: Any])
+        XCTAssertEqual(jsonObj["model"] as? String, "deepseek-flash")
+        XCTAssertEqual(jsonObj["max_tokens"] as? Int, 1200)
+        XCTAssertNil(jsonObj["temperature"], "temperature must be omitted when thinking is enabled")
+
+        let thinking = try XCTUnwrap(jsonObj["thinking"] as? [String: Any])
+        XCTAssertEqual(thinking["type"] as? String, "enabled")
+        XCTAssertEqual(thinking["reasoning_effort"] as? String, "low")
+
+        let responseFormat = try XCTUnwrap(jsonObj["response_format"] as? [String: Any])
+        XCTAssertEqual(responseFormat["type"] as? String, "json_object")
+
+        // Verify 1024px portrait downscaling and detail: "auto"
+        let decodedReq = try JSONDecoder().decode(DeepSeekChatRequest.self, from: bodyData)
+        guard case .parts(let parts) = decodedReq.messages[1].content,
+              case .imageURL(let imageURL) = parts[1] else {
+            return XCTFail("Expected multimodal image part")
+        }
+        XCTAssertEqual(imageURL.detail, .auto)
+        let dims = try XCTUnwrap(imageDimensions(fromJPEGDataURI: imageURL.url))
+        XCTAssertEqual(dims.0, 512)
+        XCTAssertEqual(dims.1, 1024)
+
+        // Verify clamping and reasoning capture
+        XCTAssertEqual(recipe.styleName, "富士 Classic Chrome 蓝调")
+        XCTAssertEqual(recipe.global.exposure, 3.0, accuracy: 0.0001) // clamped from 9.5
+        XCTAssertEqual(recipe.global.temperatureDelta, -280, accuracy: 0.0001)
+        XCTAssertEqual(recipe.geometry.aspectRatio, .ratio16x9)
+        XCTAssertEqual(recipe.geometry.cropScale, 0.25, accuracy: 0.0001) // clamped from 0.05
+
+        let reasoning = await client.lastReasoningContent
+        XCTAssertEqual(reasoning, "Checking highlight clipping and neon saturation...")
+    }
+
+    func testGenerateColorRecipeWithThinkingDisabledSetsFastModeAndTemperature() async throws {
+        let capturedBody = LockedBox<Data?>(nil)
+        let (client, _) = makeMockClient { request, body in
+            capturedBody.set(body)
+            return try Self.makeChatCompletionResponse(
+                content: #"{"styleName":"Fast Clean","global":{"contrast":1.05}}"#,
+                url: request.url!
+            )
+        }
+
+        let inputImage = try makeSyntheticPNGData(width: 600, height: 400)
+        let recipe = try await client.generateColorRecipe(
+            imageData: inputImage,
+            telemetry: nil,
+            userIntent: nil,
+            enableThinking: false
+        )
+
+        let bodyData = try XCTUnwrap(capturedBody.get())
+        let jsonObj = try XCTUnwrap(JSONSerialization.jsonObject(with: bodyData) as? [String: Any])
+        let thinking = try XCTUnwrap(jsonObj["thinking"] as? [String: Any])
+        XCTAssertEqual(thinking["type"] as? String, "disabled")
+        XCTAssertNil(thinking["reasoning_effort"])
+        XCTAssertEqual(try XCTUnwrap(jsonObj["temperature"] as? Double), 0.2, accuracy: 0.0001)
+
+        XCTAssertEqual(recipe.styleName, "Fast Clean")
+        XCTAssertEqual(recipe.global.contrast, 1.05, accuracy: 0.0001)
+        XCTAssertEqual(recipe.splitTone, .identity)
+    }
+
+    // MARK: - 3. Multi-turn Refinement Without Image Duplication
+
+    func testRefineColorRecipeDoesNotResendImageAndPreservesConversationHistory() async throws {
+        let capturedBody = LockedBox<Data?>(nil)
+
+        let baseline = ColorRecipe(
+            styleName: "日落暖金",
+            explanation: "暖金高光",
+            global: GlobalAdjustments(exposure: -0.1, contrast: 1.08, shadows: 0.20),
+            film: FilmAdjustments(grainAmount: 0.24, grainSize: 1.1, halationAmount: 0.20, vignetteIntensity: 0.25)
+        )
+
+        let refinedJSON = """
+        {
+          "styleName": "日落暖金（微调）",
+          "explanation": "暗部提亮且颗粒减半",
+          "global": {
+            "exposure": -0.1,
+            "contrast": 1.08,
+            "shadows": 0.45
+          },
+          "film": {
+            "grainAmount": 0.12,
+            "grainSize": 1.1,
+            "halationAmount": 0.20,
+            "vignetteIntensity": 0.25
+          }
+        }
+        """
+
+        let (client, _) = makeMockClient { request, body in
+            capturedBody.set(body)
+            return try Self.makeChatCompletionResponse(content: refinedJSON, url: request.url!)
+        }
+
+        let history: [ChatTurnDTO] = [
+            ChatTurnDTO(role: .user, text: "调成温暖电影感"),
+            ChatTurnDTO(role: .assistant, text: "已生成日落暖金配方", resultingRecipe: baseline)
+        ]
+
+        let refined = try await client.refineColorRecipe(
+            currentRecipe: baseline,
+            conversationHistory: history,
+            userIntent: "暗部再亮一点，颗粒减半",
+            enableThinking: true
+        )
+
+        let bodyData = try XCTUnwrap(capturedBody.get())
+        let bodyString = try XCTUnwrap(String(data: bodyData, encoding: .utf8))
+
+        // Critical invariant: ZERO image_url or base64 image data resent in follow-up turn
+        XCTAssertFalse(bodyString.contains("image_url"))
+        XCTAssertFalse(bodyString.contains("data:image/jpeg;base64"))
+
+        let decodedReq = try JSONDecoder().decode(DeepSeekChatRequest.self, from: bodyData)
+        XCTAssertEqual(decodedReq.thinking, .enabled(effort: .low))
+        XCTAssertNil(decodedReq.temperature)
+        XCTAssertEqual(decodedReq.maxTokens, 1200)
+        XCTAssertEqual(decodedReq.responseFormat, .jsonObject)
+        // system + 2 history turns + final refinement user turn = 4 messages
+        XCTAssertEqual(decodedReq.messages.count, 4)
+        for msg in decodedReq.messages {
+            if case .parts = msg.content {
+                XCTFail("Multi-turn refinement must use text-only messages without image parts")
+            }
+        }
+        if case .text(let lastUserPrompt) = decodedReq.messages.last?.content {
+            XCTAssertTrue(lastUserPrompt.contains("暗部再亮一点，颗粒减半"))
+            XCTAssertTrue(lastUserPrompt.contains("0.24"))
+        } else {
+            XCTFail("Expected text content for refinement user message")
+        }
+
+        XCTAssertEqual(refined.global.shadows, 0.45, accuracy: 0.0001)
+        XCTAssertEqual(refined.film.grainAmount, 0.12, accuracy: 0.0001)
+    }
+
+    // MARK: - 4. Burst Selection Protocol & Validation
+
+    func testSelectBestBurstShotSendsAllFramesAndValidatesBounds() async throws {
+        let capturedBody = LockedBox<Data?>(nil)
+
+        // Deliberately return an out-of-range bestIndex (99) and an invalid ranking index (5)
+        // to verify `validated(shotCount: 3)` clamps cleanly.
+        let burstJSON = """
+        {
+          "bestIndex": 99,
+          "summary": "第 3 张最清晰自然",
+          "rankings": [
+            { "index": 2, "score": 94, "note": "眼神自然、焦点锐利" },
+            { "index": 0, "score": 78, "note": "略微闭眼" },
+            { "index": 1, "score": 71, "note": "手部动态模糊" },
+            { "index": 5, "score": 99, "note": "幻觉索引应被过滤" }
+          ]
+        }
+        """
+
+        let (client, _) = makeMockClient { request, body in
+            capturedBody.set(body)
+            return try Self.makeChatCompletionResponse(content: burstJSON, url: request.url!)
+        }
+
+        let img1 = try makeSyntheticPNGData(width: 1200, height: 800)
+        let img2 = try makeSyntheticPNGData(width: 1200, height: 800)
+        let img3 = try makeSyntheticPNGData(width: 1200, height: 800)
+
+        let result = try await client.selectBestBurstShot(
+            images: [img1, img2, img3],
+            userIntent: "选表情最自然的一张"
+        )
+
+        let bodyData = try XCTUnwrap(capturedBody.get())
+        let jsonObj = try XCTUnwrap(JSONSerialization.jsonObject(with: bodyData) as? [String: Any])
+        XCTAssertEqual(jsonObj["max_tokens"] as? Int, 800)
+        XCTAssertNil(jsonObj["temperature"])
+        let thinking = try XCTUnwrap(jsonObj["thinking"] as? [String: Any])
+        XCTAssertEqual(thinking["type"] as? String, "enabled")
+        XCTAssertEqual(thinking["reasoning_effort"] as? String, "low")
+
+        let decodedReq = try JSONDecoder().decode(DeepSeekChatRequest.self, from: bodyData)
+        guard case .parts(let parts) = decodedReq.messages[1].content else {
+            return XCTFail("Expected multimodal parts for burst selection")
+        }
+        let imageParts = parts.compactMap { part -> DeepSeekImageURL? in
+            if case .imageURL(let url) = part { return url }
+            return nil
+        }
+        XCTAssertEqual(imageParts.count, 3)
+        for imagePart in imageParts {
+            XCTAssertEqual(imagePart.detail, .low)
+            let dims = try XCTUnwrap(imageDimensions(fromJPEGDataURI: imagePart.url))
+            XCTAssertEqual(max(dims.0, dims.1), 512)
+        }
+
+        XCTAssertEqual(result.bestIndex, 2) // fell back to top valid ranking index
+        XCTAssertEqual(result.rankings.count, 3) // hallucinated index 5 filtered out
+        XCTAssertEqual(result.rankings.first?.index, 2)
+        XCTAssertEqual(result.rankings.first?.score, 94)
+    }
+
+    func testSelectBestBurstShotRejectsInvalidImageCount() async throws {
+        let (client, _) = makeMockClient { _, _ in
+            XCTFail("Network should not be invoked for invalid burst count")
+            throw URLError(.unknown)
+        }
+
+        let img = try makeSyntheticPNGData(width: 200, height: 200)
+
+        do {
+            _ = try await client.selectBestBurstShot(images: [img], userIntent: nil)
+            XCTFail("Expected invalidRequest for 1 image")
+        } catch let error as DeepSeekError {
+            guard case .invalidRequest = error else {
+                return XCTFail("Expected invalidRequest, got \(error)")
+            }
+        }
+
+        do {
+            _ = try await client.selectBestBurstShot(images: Array(repeating: img, count: 7), userIntent: nil)
+            XCTFail("Expected invalidRequest for 7 images")
+        } catch let error as DeepSeekError {
+            guard case .invalidRequest = error else {
+                return XCTFail("Expected invalidRequest, got \(error)")
+            }
+        }
+    }
+
+    // MARK: - 5. Markdown-Wrapped JSON & Sanitizer Recovery
+
+    func testMarkdownWrappedAndThinkPrefixedJSONRecovery() async throws {
+        let messyResponse = """
+        <think>Evaluating sunset exposure and composition...</think>
+        Here is your photography direction:
+        ```json
+        {
+          "sceneType": "golden_hour",
+          "compositionScore": 88,
+          "tip": "保留 {黄金分割} \\"暖光\\" 剪影",
+          "hardware": {
+            "mode": "autoWithBias",
+            "evBias": -0.3
+          }
+        }
+        ```
+        Hope this helps!
+        """
+
+        let (client, _) = makeMockClient { request, _ in
+            return try Self.makeChatCompletionResponse(content: messyResponse, url: request.url!)
+        }
+
+        let img = try makeSyntheticPNGData(width: 400, height: 300)
+        let decision = try await client.analyzeViewfinder(
+            imageData: img,
+            telemetry: .neutral,
+            capabilities: .iPhone16Main,
+            userIntent: nil
+        )
+
+        XCTAssertEqual(decision.sceneType, "golden_hour")
+        XCTAssertEqual(decision.compositionScore, 88)
+        XCTAssertEqual(decision.tip, #"保留 {黄金分割} "暖光" 剪影"#)
+        XCTAssertEqual(decision.hardware.evBias, -0.3)
+    }
+
+    func testJSONSanitizerRejectsMalformedAndEmptyStrings() {
+        XCTAssertThrowsError(try JSONSanitizer.extractJSONObjectString(from: "   \n  ")) { error in
+            XCTAssertEqual(error as? JSONSanitizerError, .emptyInput)
+        }
+        XCTAssertThrowsError(try JSONSanitizer.extractJSONObjectString(from: "No JSON here at all")) { error in
+            XCTAssertEqual(error as? JSONSanitizerError, .noJSONObjectFound)
+        }
+        XCTAssertThrowsError(try JSONSanitizer.extractJSONObjectString(from: #"{"unclosed": true"#)) { error in
+            XCTAssertEqual(error as? JSONSanitizerError, .unbalancedBraces)
+        }
+    }
+
+    // MARK: - 6. HTTP Error Mapping (401, 429, 500) & Missing API Key & testConnection
+
+    func testHTTPErrorMappingFor401And429And500() async throws {
+        let img = try makeSyntheticPNGData(width: 300, height: 200)
+
+        // 401 Unauthorized
+        let (client401, _) = makeMockClient { request, _ in
+            let body = #"{"error":{"message":"Invalid API key","type":"authentication_error","code":"invalid_api_key"}}"#.data(using: .utf8)!
+            let http = HTTPURLResponse(url: request.url!, statusCode: 401, httpVersion: nil, headerFields: nil)!
+            return (http, body)
+        }
+        do {
+            _ = try await client401.testConnection()
+            XCTFail("Expected unauthorized error")
+        } catch let error as DeepSeekError {
+            XCTAssertEqual(error, .unauthorized(message: "Invalid API key"))
+        }
+
+        // 429 Rate Limited with Retry-After header
+        let (client429, _) = makeMockClient { request, _ in
+            let body = #"{"error":{"message":"Rate limit reached","code":429}}"#.data(using: .utf8)!
+            let http = HTTPURLResponse(
+                url: request.url!,
+                statusCode: 429,
+                httpVersion: nil,
+                headerFields: ["Retry-After": "15"]
+            )!
+            return (http, body)
+        }
+        do {
+            _ = try await client429.analyzeViewfinder(
+                imageData: img,
+                telemetry: .neutral,
+                capabilities: .iPhone16Main,
+                userIntent: nil
+            )
+            XCTFail("Expected rateLimited error")
+        } catch let error as DeepSeekError {
+            XCTAssertEqual(error, .rateLimited(retryAfterSeconds: 15, message: "Rate limit reached"))
+        }
+
+        // 500 Server Error
+        let (client500, _) = makeMockClient { request, _ in
+            let body = #"{"error":{"message":"Upstream inference overloaded"}}"#.data(using: .utf8)!
+            let http = HTTPURLResponse(url: request.url!, statusCode: 500, httpVersion: nil, headerFields: nil)!
+            return (http, body)
+        }
+        do {
+            _ = try await client500.generateColorRecipe(
+                imageData: img,
+                telemetry: nil,
+                userIntent: nil,
+                enableThinking: false
+            )
+            XCTFail("Expected serverError")
+        } catch let error as DeepSeekError {
+            XCTAssertEqual(error, .serverError(statusCode: 500, message: "Upstream inference overloaded"))
+        }
+    }
+
+    func testMissingAPIKeyThrowsImmediatelyAndSecretStoreWorks() async throws {
+        let (emptyClient, _) = makeMockClient(apiKey: "   ") { _, _ in
+            XCTFail("Network should not be called when API key is missing")
+            throw URLError(.unknown)
+        }
+
+        do {
+            _ = try await emptyClient.testConnection()
+            XCTFail("Expected missingAPIKey")
+        } catch let error as DeepSeekError {
+            XCTAssertEqual(error, .missingAPIKey)
+        }
+
+        // Test SecretStoreProtocol injection + testConnection success
+        let host = "mock-\(UUID().uuidString.lowercased()).deepseek.test"
+        registeredHosts.append(host)
+        MockDeepSeekURLProtocol.registerHandler(for: host) { request, _ in
+            XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer sk-from-keychain")
+            return try Self.makeChatCompletionResponse(content: #"{"ok": true}"#, url: request.url!)
+        }
+
+        let store = InMemorySecretStore()
+        try store.saveDeepSeekAPIKey("sk-from-keychain")
+
+        let sessionConfig = URLSessionConfiguration.ephemeral
+        sessionConfig.protocolClasses = [MockDeepSeekURLProtocol.self]
+        let session = URLSession(configuration: sessionConfig)
+        let client = DeepSeekClient(
+            secretStore: store,
+            configuration: DeepSeekConfiguration(baseURL: URL(string: "https://\(host)")!),
+            session: session
+        )
+
+        let ok = try await client.testConnection()
+        XCTAssertTrue(ok)
+    }
+
+    // MARK: - 7. ImageEncoder Resizing & No-Upscale Tests
+
+    func testImageEncoderResizingDimensionsAndNoUpscaling() throws {
+        // Landscape 2000x1000 -> maxEdge 512 => 512x256
+        let landscapePNG = try makeSyntheticPNGData(width: 2000, height: 1000)
+        let landscapeResult = try ImageEncoder.encode(imageData: landscapePNG, preset: .viewfinder)
+        XCTAssertEqual(landscapeResult.width, 512)
+        XCTAssertEqual(landscapeResult.height, 256)
+        XCTAssertTrue(landscapeResult.dataURI.hasPrefix("data:image/jpeg;base64,"))
+        XCTAssertFalse(landscapeResult.jpegData.isEmpty)
+
+        // Portrait 1500x3000 -> maxEdge 1024 => 512x1024
+        let portraitPNG = try makeSyntheticPNGData(width: 1500, height: 3000)
+        let portraitResult = try ImageEncoder.encode(imageData: portraitPNG, preset: .darkroom)
+        XCTAssertEqual(portraitResult.width, 512)
+        XCTAssertEqual(portraitResult.height, 1024)
+
+        // Smaller than maxEdge (320x240) -> stays 320x240 (never upscales)
+        let smallPNG = try makeSyntheticPNGData(width: 320, height: 240)
+        let smallResult = try ImageEncoder.encode(imageData: smallPNG, preset: .viewfinder)
+        XCTAssertEqual(smallResult.width, 320)
+        XCTAssertEqual(smallResult.height, 240)
+
+        // Invalid data throws ImageEncoderError.invalidImageData
+        XCTAssertThrowsError(try ImageEncoder.encode(imageData: Data("not-an-image".utf8), preset: .viewfinder)) { error in
+            XCTAssertEqual(error as? ImageEncoderError, .invalidImageData)
+        }
+    }
+
+    // MARK: - 8. DirectorRequestCoordinator Preemption
+
+    func testDirectorRequestCoordinatorCancelsSupersededInFlightRequest() async throws {
+        let requestCount = LockedBox<Int>(0)
+
+        let (client, _) = makeMockClient { request, body in
+            let current = requestCount.get() + 1
+            requestCount.set(current)
+            let bodyText = String(data: body, encoding: .utf8) ?? ""
+
+            if bodyText.contains("FIRST_FRAME") {
+                // Slow first request that should be cancelled when second request arrives
+                try await Task.sleep(nanoseconds: 2_000_000_000)
+                return try Self.makeChatCompletionResponse(
+                    content: #"{"sceneType":"stale_first","compositionScore":10,"tip":"old"}"#,
+                    url: request.url!
+                )
+            } else {
+                // Fast second request
+                try await Task.sleep(nanoseconds: 20_000_000)
+                return try Self.makeChatCompletionResponse(
+                    content: #"{"sceneType":"fresh_second","compositionScore":95,"tip":"new"}"#,
+                    url: request.url!
+                )
+            }
+        }
+
+        let coordinator = DirectorRequestCoordinator(client: client)
+        let img = try makeSyntheticPNGData(width: 320, height: 240)
+
+        let firstTask = Task<DirectorDecision, Error> {
+            try await coordinator.requestAnalysis(
+                imageData: img,
+                telemetry: .neutral,
+                capabilities: .iPhone18ProMain,
+                userIntent: "FIRST_FRAME"
+            )
+        }
+
+        // Give the first request a moment to enter flight
+        try await Task.sleep(nanoseconds: 50_000_000)
+
+        let secondDecision = try await coordinator.requestAnalysis(
+            imageData: img,
+            telemetry: .neutral,
+            capabilities: .iPhone18ProMain,
+            userIntent: "SECOND_FRAME"
+        )
+
+        XCTAssertEqual(secondDecision.sceneType, "fresh_second")
+        XCTAssertEqual(secondDecision.compositionScore, 95)
+
+        do {
+            _ = try await firstTask.value
+            XCTFail("Expected first superseded viewfinder request to be cancelled")
+        } catch let error as DeepSeekError {
+            XCTAssertEqual(error, .cancelled)
+        } catch is CancellationError {
+            // Also acceptable if Swift Task cancellation surfaces directly
+        }
+    }
+
+    // MARK: - 9. Additional Production Edge Cases
+
+    func testConfigurationURLResolutionAndValidation() throws {
+        let defaultURL = try DeepSeekConfiguration().chatCompletionsURL()
+        XCTAssertEqual(defaultURL.absoluteString, "https://api.deepseek.com/chat/completions")
+
+        let trailingSlash = try DeepSeekConfiguration(
+            baseURL: URL(string: "https://api.deepseek.com/")!
+        ).chatCompletionsURL()
+        XCTAssertEqual(trailingSlash.absoluteString, "https://api.deepseek.com/chat/completions")
+
+        let v1Proxy = try DeepSeekConfiguration(
+            baseURL: URL(string: "https://proxy.example.com/v1/")!
+        ).chatCompletionsURL()
+        XCTAssertEqual(v1Proxy.absoluteString, "https://proxy.example.com/v1/chat/completions")
+
+        let alreadyFull = try DeepSeekConfiguration(
+            baseURL: URL(string: "https://api.deepseek.com/chat/completions")!
+        ).chatCompletionsURL()
+        XCTAssertEqual(alreadyFull.absoluteString, "https://api.deepseek.com/chat/completions")
+
+        let invalidScheme = DeepSeekConfiguration(baseURL: URL(string: "ftp://api.deepseek.com")!)
+        XCTAssertThrowsError(try invalidScheme.chatCompletionsURL()) { error in
+            guard case DeepSeekError.invalidBaseURL = error else {
+                return XCTFail("Expected invalidBaseURL, got \(error)")
+            }
+        }
+    }
+
+    func testJSONSanitizerHandlesBOMProseBracesAndEscapedBackslashes() throws {
+        let input = "\u{FEFF}Note {draft}: {\"tip\": \"end slash \\\\\", \"nested\": {\"ok\": true}} trailing"
+        let extracted = try JSONSanitizer.extractJSONObjectString(from: input)
+        XCTAssertEqual(extracted, #"{"tip": "end slash \\", "nested": {"ok": true}}"#)
+
+        let data = try JSONSanitizer.extractJSONObjectData(from: input)
+        let dict = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        XCTAssertEqual(dict["tip"] as? String, #"end slash \"#)
+    }
+
+    func testTimeoutEmptyResponseMalformedPayloadAndEmptyRefinementErrors() async throws {
+        let img = try makeSyntheticPNGData(width: 240, height: 180)
+
+        // Timeout mapping
+        let (timeoutClient, _) = makeMockClient { _, _ in
+            throw URLError(.timedOut)
+        }
+        do {
+            _ = try await timeoutClient.analyzeViewfinder(
+                imageData: img,
+                telemetry: .neutral,
+                capabilities: .iPhone16Main,
+                userIntent: nil
+            )
+            XCTFail("Expected timeout error")
+        } catch let error as DeepSeekError {
+            XCTAssertEqual(error, .timeout)
+        }
+
+        // Empty response content
+        let (emptyContentClient, _) = makeMockClient { request, _ in
+            return try Self.makeChatCompletionResponse(content: "   ", url: request.url!)
+        }
+        do {
+            _ = try await emptyContentClient.generateColorRecipe(
+                imageData: img,
+                telemetry: nil,
+                userIntent: nil,
+                enableThinking: false
+            )
+            XCTFail("Expected emptyResponse error")
+        } catch let error as DeepSeekError {
+            XCTAssertEqual(error, .emptyResponse)
+        }
+
+        // Non-JSON payload from model
+        let (garbageClient, _) = makeMockClient { request, _ in
+            return try Self.makeChatCompletionResponse(content: "Sorry, cannot help.", url: request.url!)
+        }
+        do {
+            _ = try await garbageClient.analyzeViewfinder(
+                imageData: img,
+                telemetry: .neutral,
+                capabilities: .iPhone16Main,
+                userIntent: nil
+            )
+            XCTFail("Expected invalidJSON error")
+        } catch let error as DeepSeekError {
+            guard case .invalidJSON = error else {
+                return XCTFail("Expected invalidJSON, got \(error)")
+            }
+        }
+
+        // Empty refinement instruction
+        do {
+            _ = try await garbageClient.refineColorRecipe(
+                currentRecipe: .identity,
+                conversationHistory: [],
+                userIntent: "   \n  ",
+                enableThinking: true
+            )
+            XCTFail("Expected invalidRequest for empty refinement intent")
+        } catch let error as DeepSeekError {
+            guard case .invalidRequest = error else {
+                return XCTFail("Expected invalidRequest, got \(error)")
+            }
+        }
+    }
+
+    func testImageEncoderAppliesEXIFOrientation() throws {
+        // Create 1600x800 image tagged with EXIF Orientation 6 (90° CW -> oriented 800x1600 portrait)
+        let colorSpace = CGColorSpace(name: CGColorSpace.sRGB)!
+        let bitmapInfo = CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.noneSkipLast.rawValue
+        let context = try XCTUnwrap(CGContext(
+            data: nil,
+            width: 1600,
+            height: 800,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: colorSpace,
+            bitmapInfo: bitmapInfo
+        ))
+        context.setFillColor(red: 0.2, green: 0.6, blue: 0.8, alpha: 1.0)
+        context.fill(CGRect(x: 0, y: 0, width: 1600, height: 800))
+        let cgImage = try XCTUnwrap(context.makeImage())
+
+        let orientedJPEG = NSMutableData()
+        let dest = try XCTUnwrap(CGImageDestinationCreateWithData(
+            orientedJPEG as CFMutableData,
+            UTType.jpeg.identifier as CFString,
+            1,
+            nil
+        ))
+        let props: [CFString: Any] = [
+            kCGImagePropertyOrientation: 6,
+            kCGImageDestinationLossyCompressionQuality: 0.9
+        ]
+        CGImageDestinationAddImage(dest, cgImage, props as CFDictionary)
+        XCTAssertTrue(CGImageDestinationFinalize(dest))
+
+        let encoded = try ImageEncoder.encode(imageData: orientedJPEG as Data, preset: .viewfinder)
+        XCTAssertEqual(encoded.width, 256)
+        XCTAssertEqual(encoded.height, 512)
+    }
+
+    func testRuntimeConfigurationAndAPIKeyUpdate() async throws {
+        let capturedAuth = LockedBox<String?>(nil)
+        let capturedModel = LockedBox<String?>(nil)
+
+        let (client, baseURL) = makeMockClient(apiKey: "sk-initial") { request, body in
+            capturedAuth.set(request.value(forHTTPHeaderField: "Authorization"))
+            if let obj = try? JSONSerialization.jsonObject(with: body) as? [String: Any] {
+                capturedModel.set(obj["model"] as? String)
+            }
+            return try Self.makeChatCompletionResponse(content: #"{"ok":true}"#, url: request.url!)
+        }
+
+        await client.updateAPIKey("sk-updated-live")
+        await client.updateConfiguration(DeepSeekConfiguration(baseURL: baseURL, model: "deepseek-flash-custom"))
+
+        let ok = try await client.testConnection()
+        XCTAssertTrue(ok)
+        XCTAssertEqual(capturedAuth.get(), "Bearer sk-updated-live")
+        XCTAssertEqual(capturedModel.get(), "deepseek-flash-custom")
+    }
+}

@@ -1,0 +1,361 @@
+import Foundation
+import XCTest
+@testable import LuminaCore
+
+final class ColorRecipeCodecTests: XCTestCase {
+
+    private let decoder = JSONDecoder()
+    private let encoder = JSONEncoder()
+
+    // MARK: - Protocol B: ColorRecipe Full & Tolerant Decoding
+
+    func testDecodeSpecColorRecipeProtocolBAndRoundTrip() throws {
+        let json = """
+        {
+          "styleName": "富士 Classic Chrome 蓝调",
+          "explanation": "压低高光霓虹保留色彩层次，阴影微冷，主体面部单独提亮 0.25 档",
+          "global": {
+            "exposure": -0.1,
+            "contrast": 1.08,
+            "highlights": -0.45,
+            "shadows": 0.30,
+            "blacks": -0.05,
+            "whites": 0.05,
+            "temperatureDelta": -280,
+            "tintDelta": 6,
+            "vibrance": 0.15,
+            "saturation": -0.05
+          },
+          "splitTone": {
+            "shadowHue": 208,
+            "shadowSaturation": 0.18,
+            "highlightHue": 40,
+            "highlightSaturation": 0.10,
+            "balance": 0.0
+          },
+          "film": {
+            "grainAmount": 0.16,
+            "grainSize": 1.1,
+            "halationAmount": 0.20,
+            "vignetteIntensity": 0.28
+          },
+          "local": {
+            "subjectExposure": 0.25,
+            "subjectWarmth": 120,
+            "backgroundExposure": -0.30,
+            "backgroundBlurRadius": 6.0,
+            "skyExposure": -0.35,
+            "skySaturation": 0.20
+          },
+          "geometry": {
+            "straightenDegrees": -1.4,
+            "aspectRatio": "16:9",
+            "cropCenterOffset": { "x": 0.0, "y": -0.04 },
+            "cropScale": 0.92
+          }
+        }
+        """
+
+        let recipe = try decoder.decode(ColorRecipe.self, from: Data(json.utf8))
+        XCTAssertEqual(recipe.styleName, "富士 Classic Chrome 蓝调")
+        XCTAssertEqual(recipe.global.exposure, -0.1, accuracy: 1e-6)
+        XCTAssertEqual(recipe.global.contrast, 1.08, accuracy: 1e-6)
+        XCTAssertEqual(recipe.global.temperatureDelta, -280, accuracy: 1e-6)
+        XCTAssertEqual(recipe.splitTone.shadowHue, 208, accuracy: 1e-6)
+        XCTAssertEqual(recipe.film.halationAmount, 0.20, accuracy: 1e-6)
+        XCTAssertEqual(recipe.local.backgroundBlurRadius, 6.0, accuracy: 1e-6)
+        XCTAssertEqual(recipe.geometry.straightenDegrees, -1.4, accuracy: 1e-6)
+        XCTAssertEqual(recipe.geometry.aspectRatio, .ratio16x9)
+        XCTAssertEqual(recipe.geometry.cropCenterOffset, NormalizedPoint(x: 0.0, y: -0.04))
+        XCTAssertEqual(recipe.geometry.cropScale, 0.92, accuracy: 1e-6)
+        XCTAssertFalse(recipe.isIdentity)
+
+        // Round-trip encode/decode fidelity
+        let encoded = try encoder.encode(recipe)
+        let roundTripped = try decoder.decode(ColorRecipe.self, from: encoded)
+        XCTAssertEqual(roundTripped, recipe)
+    }
+
+    func testTolerantDecodingOfEmptyAndPartialColorRecipeJSON() throws {
+        // Completely empty JSON object -> .identity
+        let emptyRecipe = try decoder.decode(ColorRecipe.self, from: Data("{}".utf8))
+        XCTAssertEqual(emptyRecipe, .identity)
+        XCTAssertTrue(emptyRecipe.isIdentity)
+
+        // Partial nested JSON with explicit nulls, string numbers, and unknown aspect ratio
+        let partialJSON = """
+        {
+          "styleName": "Soft Film",
+          "global": {
+            "exposure": "-0.35",
+            "contrast": null,
+            "shadows": 0.25
+          },
+          "splitTone": null,
+          "film": {
+            "grainAmount": 0.22
+          },
+          "geometry": {
+            "aspectRatio": "unknown_ratio",
+            "cropScale": null
+          }
+        }
+        """
+
+        let partial = try decoder.decode(ColorRecipe.self, from: Data(partialJSON.utf8))
+        XCTAssertEqual(partial.styleName, "Soft Film")
+        XCTAssertEqual(partial.explanation, "")
+        XCTAssertEqual(partial.global.exposure, -0.35, accuracy: 1e-6)
+        XCTAssertEqual(partial.global.contrast, 1.0, accuracy: 1e-6)
+        XCTAssertEqual(partial.global.shadows, 0.25, accuracy: 1e-6)
+        XCTAssertEqual(partial.global.highlights, 0.0, accuracy: 1e-6)
+        XCTAssertEqual(partial.splitTone, .identity)
+        XCTAssertEqual(partial.film.grainAmount, 0.22, accuracy: 1e-6)
+        XCTAssertEqual(partial.film.grainSize, 1.0, accuracy: 1e-6)
+        XCTAssertEqual(partial.local, .identity)
+        XCTAssertEqual(partial.geometry.aspectRatio, .original)
+        XCTAssertEqual(partial.geometry.cropScale, 1.0, accuracy: 1e-6)
+
+        // Aspect ratio alias tolerance
+        let aliasJSON = #"{"geometry": {"aspectRatio": "16 x 9"}}"#
+        let aliasRecipe = try decoder.decode(ColorRecipe.self, from: Data(aliasJSON.utf8))
+        XCTAssertEqual(aliasRecipe.geometry.aspectRatio, .ratio16x9)
+        XCTAssertEqual(aliasRecipe.geometry.aspectRatio.numericRatio ?? 0, 16.0 / 9.0, accuracy: 1e-6)
+    }
+
+    func testInvalidRootJSONThrowsDecodingError() {
+        XCTAssertThrowsError(try decoder.decode(ColorRecipe.self, from: Data("not-json".utf8)))
+        XCTAssertThrowsError(try decoder.decode(ColorRecipe.self, from: Data("[1, 2, 3]".utf8)))
+    }
+
+    func testExtremeAndNonFiniteColorRecipeValuesAreClamped() {
+        let extreme = ColorRecipe(
+            styleName: "   ",
+            explanation: "Extreme test",
+            global: GlobalAdjustments(
+                exposure: 99.0,
+                contrast: -5.0,
+                highlights: -10.0,
+                shadows: 10.0,
+                blacks: -9.0,
+                whites: 9.0,
+                temperatureDelta: 50_000.0,
+                tintDelta: -999.0,
+                vibrance: .nan,
+                saturation: .infinity
+            ),
+            splitTone: SplitToneAdjustments(
+                shadowHue: -45.0,
+                shadowSaturation: 5.0,
+                highlightHue: 720.0,
+                highlightSaturation: -2.0,
+                balance: 4.0
+            ),
+            film: FilmAdjustments(
+                grainAmount: 3.0,
+                grainSize: 0.01,
+                halationAmount: -1.0,
+                vignetteIntensity: 8.0
+            ),
+            local: LocalAdjustments(
+                subjectExposure: 12.0,
+                subjectWarmth: -9000.0,
+                backgroundExposure: -20.0,
+                backgroundBlurRadius: 500.0,
+                skyExposure: 15.0,
+                skySaturation: -5.0
+            ),
+            geometry: GeometryAdjustments(
+                straightenDegrees: 180.0,
+                aspectRatio: .ratio1x1,
+                cropCenterOffset: NormalizedPoint(x: 2.5, y: -3.0),
+                cropScale: 0.02
+            )
+        )
+
+        let clamped = extreme.clamped()
+        XCTAssertEqual(clamped.styleName, "Original")
+        XCTAssertEqual(clamped.global.exposure, 3.0)
+        XCTAssertEqual(clamped.global.contrast, 0.5)
+        XCTAssertEqual(clamped.global.highlights, -1.0)
+        XCTAssertEqual(clamped.global.shadows, 1.0)
+        XCTAssertEqual(clamped.global.blacks, -0.5)
+        XCTAssertEqual(clamped.global.whites, 0.5)
+        XCTAssertEqual(clamped.global.temperatureDelta, 3000.0)
+        XCTAssertEqual(clamped.global.tintDelta, -100.0)
+        XCTAssertEqual(clamped.global.vibrance, 0.0) // NaN -> safe fallback
+        XCTAssertEqual(clamped.global.saturation, 0.0) // Inf -> safe fallback
+
+        XCTAssertEqual(clamped.splitTone.shadowHue, 0.0)
+        XCTAssertEqual(clamped.splitTone.shadowSaturation, 1.0)
+        XCTAssertEqual(clamped.splitTone.highlightHue, 360.0)
+        XCTAssertEqual(clamped.splitTone.highlightSaturation, 0.0)
+        XCTAssertEqual(clamped.splitTone.balance, 1.0)
+
+        XCTAssertEqual(clamped.film.grainAmount, 1.0)
+        XCTAssertEqual(clamped.film.grainSize, 0.5)
+        XCTAssertEqual(clamped.film.halationAmount, 0.0)
+        XCTAssertEqual(clamped.film.vignetteIntensity, 1.0)
+
+        XCTAssertEqual(clamped.local.subjectExposure, 2.0)
+        XCTAssertEqual(clamped.local.subjectWarmth, -1500.0)
+        XCTAssertEqual(clamped.local.backgroundExposure, -2.5)
+        XCTAssertEqual(clamped.local.backgroundBlurRadius, 30.0)
+        XCTAssertEqual(clamped.local.skyExposure, 2.0)
+        XCTAssertEqual(clamped.local.skySaturation, -1.0)
+
+        XCTAssertEqual(clamped.geometry.straightenDegrees, 45.0)
+        XCTAssertEqual(clamped.geometry.aspectRatio, .ratio1x1)
+        XCTAssertEqual(clamped.geometry.cropCenterOffset, NormalizedPoint(x: 0.5, y: -0.5))
+        XCTAssertEqual(clamped.geometry.cropScale, 0.25)
+    }
+
+    // MARK: - Protocol A: DirectorDecision Decoding & Clamping
+
+    func testDecodeSpecDirectorDecisionProtocolA() throws {
+        let json = """
+        {
+          "sceneType": "sunset_portrait",
+          "compositionScore": 78,
+          "tip": "向右移半步避开背景路灯，机位略低更显修长",
+          "guideBox": { "x": 0.35, "y": 0.22, "w": 0.32, "h": 0.58 },
+          "hardware": {
+            "mode": "aperturePriority",
+            "zoomFactor": 2.0,
+            "evBias": -0.7,
+            "targetAperture": 1.8,
+            "targetShutterSeconds": null,
+            "targetISO": null,
+            "whiteBalanceKelvin": 6200,
+            "whiteBalanceTint": 5,
+            "focusPoint": { "x": 0.51, "y": 0.34 },
+            "focusLensPosition": null
+          },
+          "suggestedPresetName": "日落暖金胶片",
+          "livePreviewRecipe": null
+        }
+        """
+
+        let decision = try decoder.decode(DirectorDecision.self, from: Data(json.utf8))
+        XCTAssertEqual(decision.sceneType, "sunset_portrait")
+        XCTAssertEqual(decision.compositionScore, 78)
+        XCTAssertEqual(decision.guideBox, GuideBox(x: 0.35, y: 0.22, w: 0.32, h: 0.58))
+        XCTAssertEqual(decision.hardware.mode, .aperturePriority)
+        XCTAssertEqual(decision.hardware.zoomFactor, 2.0)
+        XCTAssertEqual(decision.hardware.evBias, -0.7)
+        XCTAssertEqual(decision.hardware.targetAperture, 1.8)
+        XCTAssertNil(decision.hardware.targetShutterSeconds)
+        XCTAssertNil(decision.hardware.targetISO)
+        XCTAssertEqual(decision.hardware.whiteBalanceKelvin, 6200)
+        XCTAssertEqual(decision.hardware.whiteBalanceTint, 5)
+        XCTAssertEqual(decision.hardware.focusPoint, NormalizedPoint(x: 0.51, y: 0.34))
+        XCTAssertEqual(decision.suggestedPresetName, "日落暖金胶片")
+        XCTAssertNil(decision.livePreviewRecipe)
+    }
+
+    func testTolerantDirectorDecisionDecodingAndClamping() throws {
+        let partialJSON = """
+        {
+          "compositionScore": 142.6,
+          "guideBox": { "x": 0.8, "y": 0.9, "width": 0.5, "height": 0.5 },
+          "hardware": {
+            "mode": "bogus_mode",
+            "evBias": 15.0
+          }
+        }
+        """
+        let decoded = try decoder.decode(DirectorDecision.self, from: Data(partialJSON.utf8)).clamped()
+        XCTAssertEqual(decoded.sceneType, "general")
+        XCTAssertEqual(decoded.compositionScore, 100)
+        XCTAssertEqual(decoded.hardware.mode, .autoWithBias)
+        XCTAssertEqual(decoded.hardware.evBias, 8.0)
+        XCTAssertEqual(decoded.guideBox?.x ?? -1, 0.8, accuracy: 1e-6)
+        XCTAssertEqual(decoded.guideBox?.w ?? -1, 0.2, accuracy: 1e-6)
+        XCTAssertEqual(decoded.guideBox?.y ?? -1, 0.9, accuracy: 1e-6)
+        XCTAssertEqual(decoded.guideBox?.h ?? -1, 0.1, accuracy: 1e-6)
+    }
+
+    // MARK: - Protocol C: BurstSelectionResult Decoding & Validation
+
+    func testDecodeAndValidateBurstSelectionResultProtocolC() throws {
+        let json = """
+        {
+          "bestIndex": 2,
+          "summary": "第 3 张眼神最自然、人物完全合焦，且背景行人最少",
+          "rankings": [
+            { "index": 2, "score": 92, "note": "主体清晰、表情放松、构图平衡" },
+            { "index": 0, "score": 76, "note": "人物略微闭眼" },
+            { "index": 1, "score": 71, "note": "手部轻微动态模糊" }
+          ]
+        }
+        """
+
+        let result = try decoder.decode(BurstSelectionResult.self, from: Data(json.utf8))
+        XCTAssertEqual(result.bestIndex, 2)
+        XCTAssertEqual(result.rankings.count, 3)
+        XCTAssertEqual(result.rankings[0].score, 92)
+
+        // Validation filters invalid shot indices and clamps out-of-range bestIndex
+        let dirtyJSON = """
+        {
+          "bestIndex": 99,
+          "summary": "Burst summary",
+          "rankings": [
+            { "index": 1, "score": 88, "note": "Sharp" },
+            { "index": 0, "score": 120, "note": "Top" },
+            { "index": 5, "score": 95, "note": "Ghost frame" }
+          ]
+        }
+        """
+        let validated = try decoder.decode(BurstSelectionResult.self, from: Data(dirtyJSON.utf8)).validated(shotCount: 3)
+        XCTAssertEqual(validated.rankings.count, 2)
+        XCTAssertEqual(validated.rankings[0].index, 0)
+        XCTAssertEqual(validated.rankings[0].score, 100)
+        XCTAssertEqual(validated.bestIndex, 0)
+    }
+
+    // MARK: - PresetModels & CapabilityProfile Round-Trip
+
+    func testPresetModelsAndCapabilitiesRoundTrip() throws {
+        let presets = UserPresetDTO.builtInPresets
+        XCTAssertGreaterThanOrEqual(presets.count, 4)
+
+        let project = PhotoProjectDTO(
+            phAssetLocalID: "ASSET-LOCAL-ID-1234",
+            telemetry: .neutral,
+            currentRecipe: presets[1].recipe,
+            recipeHistory: [.identity, presets[1].recipe],
+            chatHistory: [
+                ChatTurnDTO(role: .user, text: "暗部再亮一点，颗粒减半"),
+                ChatTurnDTO(role: .assistant, text: "已为你微调暗部和颗粒", resultingRecipe: presets[1].recipe)
+            ]
+        )
+
+        let encoded = try encoder.encode(project)
+        let decoded = try decoder.decode(PhotoProjectDTO.self, from: encoded)
+        XCTAssertEqual(decoded.phAssetLocalID, "ASSET-LOCAL-ID-1234")
+        XCTAssertEqual(decoded.chatHistory.count, 2)
+        XCTAssertEqual(decoded.currentRecipe, presets[1].recipe)
+
+        // Minimal spec JSON for CameraCapabilityProfile decodes with safe defaults
+        let minimalCapJSON = """
+        {
+          "deviceClass": "iPhone 18 Pro",
+          "availableZoomFactors": [0.5, 1.0, 2.0, 4.0, 8.0],
+          "minISO": 25,
+          "maxISO": 6400,
+          "minShutterSeconds": 0.0000125,
+          "maxShutterSeconds": 1.0,
+          "supportsVariableAperture": true,
+          "supportedApertureStops": [1.48, 1.8, 2.8, 4.0],
+          "fixedAperture": 1.48,
+          "supportsProRAW": true
+        }
+        """
+        let cap = try decoder.decode(CameraCapabilityProfile.self, from: Data(minimalCapJSON.utf8))
+        XCTAssertTrue(cap.supportsVariableAperture)
+        XCTAssertEqual(cap.supportedApertureStops, [1.48, 1.8, 2.8, 4.0])
+        XCTAssertEqual(cap.minExposureTargetBias, -8.0)
+        XCTAssertEqual(cap.maxWhiteBalanceGain, 4.0)
+    }
+}

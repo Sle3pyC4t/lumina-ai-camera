@@ -1,0 +1,773 @@
+import CoreGraphics
+import CoreImage
+import CoreVideo
+import Foundation
+import ImageIO
+import LuminaCore
+
+/// Native executable test suite covering `GradingEngine`, `FilmEffects`, `HistogramAnalyzer`,
+/// `VisionMaskEngine`, and `GuideBoxSmoother` on Metal GPU + Core Image + Accelerate + Vision.
+public enum GradingTestSuite {
+    public static func runAll(_ runner: inout TestRunner) async {
+        let engine = GradingEngine()
+        let histogramAnalyzer = HistogramAnalyzer(ciContext: engine.context)
+
+        // 1. Identity Passthrough
+        runner.run("GradingEngineTests.testIdentityRecipePassthrough") {
+            let cg = makeSolidCGImage(width: 128, height: 96, r: 120, g: 160, b: 200)
+            let input = CIImage(cgImage: cg)
+            let output = engine.renderPreview(ciImage: input, recipe: .identity)
+
+            try assertEqual(output.extent, input.extent)
+
+            let inStats = sampleRegionStats(engine: engine, of: input)
+            let outStats = sampleRegionStats(engine: engine, of: output)
+
+            try assertEqual(outStats.meanR, inStats.meanR, accuracy: 0.002)
+            try assertEqual(outStats.meanG, inStats.meanG, accuracy: 0.002)
+            try assertEqual(outStats.meanB, inStats.meanB, accuracy: 0.002)
+        }
+
+        // 2. Global Exposure Brightening & Darkening
+        runner.run("GradingEngineTests.testExposureBrighteningAndDarkening") {
+            let cg = makeSolidCGImage(width: 96, height: 96, r: 128, g: 128, b: 128)
+            let input = CIImage(cgImage: cg)
+            let baseStats = sampleRegionStats(engine: engine, of: input)
+
+            var brightRecipe = ColorRecipe.identity
+            brightRecipe.global.exposure = 1.2
+            let brightStats = sampleRegionStats(engine: engine, of: engine.renderPreview(ciImage: input, recipe: brightRecipe))
+
+            var darkRecipe = ColorRecipe.identity
+            darkRecipe.global.exposure = -1.2
+            let darkStats = sampleRegionStats(engine: engine, of: engine.renderPreview(ciImage: input, recipe: darkRecipe))
+
+            try assertGreaterThan(brightStats.meanLuma, baseStats.meanLuma + 0.15)
+            try assertLessThan(darkStats.meanLuma, baseStats.meanLuma - 0.15)
+        }
+
+        // 3. White Balance Warmth & Coolness
+        runner.run("GradingEngineTests.testWhiteBalanceWarmthAndCoolness") {
+            let cg = makeSolidCGImage(width: 64, height: 64, r: 140, g: 140, b: 140)
+            let input = CIImage(cgImage: cg)
+
+            var warmRecipe = ColorRecipe.identity
+            warmRecipe.global.temperatureDelta = 1500
+            let warmStats = sampleRegionStats(engine: engine, of: engine.renderPreview(ciImage: input, recipe: warmRecipe))
+            try assertGreaterThan(warmStats.meanR, warmStats.meanB + 0.04, "Positive temperatureDelta should warm image (R > B)")
+
+            var coolRecipe = ColorRecipe.identity
+            coolRecipe.global.temperatureDelta = -1500
+            let coolStats = sampleRegionStats(engine: engine, of: engine.renderPreview(ciImage: input, recipe: coolRecipe))
+            try assertGreaterThan(coolStats.meanB, coolStats.meanR + 0.04, "Negative temperatureDelta should cool image (B > R)")
+        }
+
+        // 4. Monochrome Saturation
+        runner.run("GradingEngineTests.testMonochromeSaturation") {
+            let cg = makeSolidCGImage(width: 64, height: 64, r: 220, g: 80, b: 60)
+            let input = CIImage(cgImage: cg)
+
+            var monoRecipe = ColorRecipe.identity
+            monoRecipe.global.saturation = -1.0
+            let stats = sampleRegionStats(engine: engine, of: engine.renderPreview(ciImage: input, recipe: monoRecipe))
+
+            try assertEqual(stats.meanR, stats.meanG, accuracy: 0.02)
+            try assertEqual(stats.meanG, stats.meanB, accuracy: 0.02)
+        }
+
+        // 5. Split Tone Cool Shadow / Warm Highlight Shift
+        runner.run("GradingEngineTests.testSplitToneShadowCoolAndHighlightWarmShift") {
+            let darkCG = makeSolidCGImage(width: 64, height: 64, r: 52, g: 52, b: 52)
+            let brightCG = makeSolidCGImage(width: 64, height: 64, r: 215, g: 215, b: 215)
+
+            var recipe = ColorRecipe.identity
+            recipe.splitTone = SplitToneAdjustments(
+                shadowHue: 220,
+                shadowSaturation: 0.75,
+                highlightHue: 40,
+                highlightSaturation: 0.75,
+                balance: 0.0
+            )
+
+            let darkStats = sampleRegionStats(engine: engine, of: engine.renderPreview(ciImage: CIImage(cgImage: darkCG), recipe: recipe))
+            try assertGreaterThan(darkStats.meanB, darkStats.meanR + 0.03, "Shadows hue 220 should shift toward blue (B > R)")
+
+            let brightStats = sampleRegionStats(engine: engine, of: engine.renderPreview(ciImage: CIImage(cgImage: brightCG), recipe: recipe))
+            try assertGreaterThan(brightStats.meanR, brightStats.meanB + 0.05, "Highlights hue 40 should shift toward gold (R > B)")
+        }
+
+        // 6. Geometry 16:9, 1:1 & Straighten Maximal Inscribed Crop
+        runner.run("GradingEngineTests.testGeometryAspectRatio16x9And1x1AndStraighten") {
+            let cg = makeSolidCGImage(width: 400, height: 300, r: 200, g: 180, b: 160)
+            let input = CIImage(cgImage: cg)
+
+            var recipe16x9 = ColorRecipe.identity
+            recipe16x9.geometry.aspectRatio = .ratio16x9
+            let out16x9 = engine.renderPreview(ciImage: input, recipe: recipe16x9)
+            try assertEqual(out16x9.extent.origin, .zero)
+            try assertEqual(Double(out16x9.extent.width / out16x9.extent.height), 16.0 / 9.0, accuracy: 0.02)
+            try assertEqual(Double(out16x9.extent.width), 400.0, accuracy: 1.0)
+            try assertEqual(Double(out16x9.extent.height), 225.0, accuracy: 1.0)
+
+            var recipe1x1 = ColorRecipe.identity
+            recipe1x1.geometry.aspectRatio = .ratio1x1
+            let out1x1 = engine.renderPreview(ciImage: input, recipe: recipe1x1)
+            try assertEqual(out1x1.extent.origin, .zero)
+            try assertEqual(Double(out1x1.extent.width), 300.0, accuracy: 1.0)
+            try assertEqual(Double(out1x1.extent.height), 300.0, accuracy: 1.0)
+
+            var straightened = ColorRecipe.identity
+            straightened.geometry = GeometryAdjustments(
+                straightenDegrees: -8.0,
+                aspectRatio: .ratio16x9,
+                cropCenterOffset: NormalizedPoint(x: 0.05, y: -0.04),
+                cropScale: 0.90
+            )
+            let outStraight = engine.renderPreview(ciImage: input, recipe: straightened)
+            try assertEqual(outStraight.extent.origin, .zero)
+            try assertLessThan(Double(outStraight.extent.width), 400.0)
+            try assertGreaterThan(Double(outStraight.extent.width), 200.0)
+            try assertEqual(Double(outStraight.extent.width / outStraight.extent.height), 16.0 / 9.0, accuracy: 0.03)
+
+            let stats = sampleRegionStats(engine: engine, of: outStraight)
+            try assertEqual(stats.minAlpha, 1.0, accuracy: 0.01)
+            try assertGreaterThan(stats.meanLuma, 0.55)
+        }
+
+        // 7. Film Grain Luminance Variance & Midtone Preservation
+        runner.run("GradingEngineTests.testFilmGrainAddsLuminanceVarianceWithoutCrash") {
+            let cg = makeSolidCGImage(width: 128, height: 128, r: 128, g: 128, b: 128)
+            let input = CIImage(cgImage: cg)
+            let baseStats = sampleRegionStats(engine: engine, of: input)
+            try assertLessThan(baseStats.lumaStdDev, 0.005)
+
+            var recipe = ColorRecipe.identity
+            recipe.film.grainAmount = 0.7
+            recipe.film.grainSize = 1.4
+            let out = engine.renderPreview(ciImage: input, recipe: recipe)
+            let outStats = sampleRegionStats(engine: engine, of: out)
+
+            try assertEqual(out.extent, input.extent)
+            try assertGreaterThan(outStats.lumaStdDev, 0.025)
+            try assertLessThan(outStats.lumaStdDev, 0.18)
+            try assertEqual(outStats.meanLuma, baseStats.meanLuma, accuracy: 0.04)
+        }
+
+        // 8. Film Curve Blacks/Whites & Error Handling
+        runner.run("GradingEngineTests.testFilmCurveBlacksWhitesAndErrorHandling") {
+            let darkCG = makeSolidCGImage(width: 64, height: 64, r: 45, g: 45, b: 45)
+            let darkCI = CIImage(cgImage: darkCG)
+            let baseDark = sampleRegionStats(engine: engine, of: darkCI)
+
+            var lifted = ColorRecipe.identity
+            lifted.global.blacks = 0.4
+            let liftedStats = sampleRegionStats(engine: engine, of: engine.renderPreview(ciImage: darkCI, recipe: lifted))
+            try assertGreaterThan(liftedStats.meanLuma, baseDark.meanLuma + 0.04)
+
+            var crushed = ColorRecipe.identity
+            crushed.global.blacks = -0.4
+            let crushedStats = sampleRegionStats(engine: engine, of: engine.renderPreview(ciImage: darkCI, recipe: crushed))
+            try assertLessThan(crushedStats.meanLuma, baseDark.meanLuma - 0.04)
+
+            let bogusData = Data("not-an-image".utf8)
+            try assertThrows(try engine.renderPhoto(imageData: bogusData, isRAW: true, recipe: .identity))
+            try assertThrows(try engine.renderPhoto(imageData: bogusData, isRAW: false, recipe: .identity))
+        }
+
+        // 9. Halation Warm Crimson Bloom
+        runner.run("GradingEngineTests.testHalationCreatesWarmRedBloomAroundBrightHighlight") {
+            let cg = makeBrightSquareOnDarkCGImage(width: 160, height: 160, squareSize: 40)
+            let input = CIImage(cgImage: cg)
+
+            let haloBand = CGRect(x: 102, y: 70, width: 12, height: 20)
+            let baseHalo = sampleRegionStats(engine: engine, of: input, rect: haloBand)
+
+            var recipe = ColorRecipe.identity
+            recipe.film.halationAmount = 0.85
+            let out = engine.renderPreview(ciImage: input, recipe: recipe)
+            let halationHalo = sampleRegionStats(engine: engine, of: out, rect: haloBand)
+
+            try assertEqual(out.extent, input.extent)
+            try assertGreaterThan(halationHalo.meanR, baseHalo.meanR + 0.04)
+            try assertGreaterThan(halationHalo.meanR, halationHalo.meanB + 0.03)
+
+            let farCornerBase = sampleRegionStats(engine: engine, of: input, rect: CGRect(x: 0, y: 0, width: 16, height: 16))
+            let farCornerOut = sampleRegionStats(engine: engine, of: out, rect: CGRect(x: 0, y: 0, width: 16, height: 16))
+            try assertEqual(farCornerOut.meanLuma, farCornerBase.meanLuma, accuracy: 0.02)
+        }
+
+        // 10. Optical Vignette
+        runner.run("GradingEngineTests.testVignetteDarkensCornersRelativeToCenter") {
+            let cg = makeSolidCGImage(width: 160, height: 160, r: 160, g: 160, b: 160)
+            let input = CIImage(cgImage: cg)
+
+            var recipe = ColorRecipe.identity
+            recipe.film.vignetteIntensity = 0.85
+            let out = engine.renderPreview(ciImage: input, recipe: recipe)
+
+            let centerStats = sampleRegionStats(engine: engine, of: out, rect: CGRect(x: 64, y: 64, width: 32, height: 32))
+            let cornerStats = sampleRegionStats(engine: engine, of: out, rect: CGRect(x: 0, y: 0, width: 20, height: 20))
+            try assertGreaterThan(centerStats.meanLuma, cornerStats.meanLuma + 0.08)
+        }
+
+        // 11. Local Semantic Mask Compositing + Geometry Alignment
+        runner.run("GradingEngineTests.testLocalMaskCompositingSubjectBackgroundAndSky") {
+            let cg = makeSolidCGImage(width: 160, height: 160, r: 128, g: 128, b: 128)
+            let input = CIImage(cgImage: cg)
+
+            let rawSubjectMask = makeLeftWhiteRightBlackMask(width: 160, height: 160)
+            let featheredSubject = VisionMaskEngine.featherMask(rawSubjectMask, toExtent: input.extent, radius: 2.0)
+            let skyMask = makeTopWhiteBottomBlackMask(width: 160, height: 160)
+            let masks = SemanticMasks(subjectMask: featheredSubject, skyMask: skyMask)
+
+            var recipe = ColorRecipe.identity
+            recipe.local.subjectExposure = 1.0
+            recipe.local.subjectWarmth = 1000
+            recipe.local.backgroundExposure = -1.0
+
+            let out = engine.renderPreview(ciImage: input, recipe: recipe, masks: masks)
+            let leftSubject = sampleRegionStats(engine: engine, of: out, rect: CGRect(x: 10, y: 40, width: 45, height: 80))
+            let rightBackground = sampleRegionStats(engine: engine, of: out, rect: CGRect(x: 105, y: 40, width: 45, height: 80))
+
+            try assertGreaterThan(leftSubject.meanLuma, rightBackground.meanLuma + 0.25)
+            try assertGreaterThan(leftSubject.meanR, leftSubject.meanB + 0.02)
+
+            var skyRecipe = ColorRecipe.identity
+            skyRecipe.local.skyExposure = -1.2
+            let skyOut = engine.renderPreview(ciImage: input, recipe: skyRecipe, masks: masks)
+            let topSky = sampleRegionStats(engine: engine, of: skyOut, rect: CGRect(x: 30, y: 110, width: 100, height: 40))
+            let bottomGround = sampleRegionStats(engine: engine, of: skyOut, rect: CGRect(x: 30, y: 10, width: 100, height: 40))
+            try assertLessThan(topSky.meanLuma, bottomGround.meanLuma - 0.15)
+
+            var croppedLocal = ColorRecipe.identity
+            croppedLocal.geometry.aspectRatio = .ratio16x9
+            croppedLocal.geometry.straightenDegrees = -3.0
+            croppedLocal.local.subjectExposure = 1.0
+            croppedLocal.local.backgroundExposure = -1.0
+            let croppedOut = engine.renderPreview(ciImage: input, recipe: croppedLocal, masks: masks)
+            let w = croppedOut.extent.width
+            let h = croppedOut.extent.height
+            let croppedLeft = sampleRegionStats(engine: engine, of: croppedOut, rect: CGRect(x: 6, y: h * 0.25, width: w * 0.30, height: h * 0.50))
+            let croppedRight = sampleRegionStats(engine: engine, of: croppedOut, rect: CGRect(x: w * 0.65, y: h * 0.25, width: w * 0.30, height: h * 0.50))
+            try assertGreaterThan(croppedLeft.meanLuma, croppedRight.meanLuma + 0.20)
+        }
+
+        // 12. Virtual Bokeh (CIMaskedVariableBlur)
+        runner.run("GradingEngineTests.testVirtualBokehBlursBackgroundWhileKeepingSubjectSharp") {
+            let checkerboard = makeCheckerboardCGImage(width: 160, height: 160, tileSize: 4)
+            let input = CIImage(cgImage: checkerboard)
+
+            let subjectMask = makeLeftWhiteRightBlackMask(width: 160, height: 160)
+            let masks = SemanticMasks(subjectMask: subjectMask)
+
+            var recipe = ColorRecipe.identity
+            recipe.local.backgroundBlurRadius = 10.0
+
+            let out = engine.renderPreview(ciImage: input, recipe: recipe, masks: masks)
+            let subjectRegion = sampleRegionStats(engine: engine, of: out, rect: CGRect(x: 12, y: 20, width: 48, height: 120))
+            let blurredBackground = sampleRegionStats(engine: engine, of: out, rect: CGRect(x: 100, y: 20, width: 48, height: 120))
+
+            try assertGreaterThan(subjectRegion.lumaStdDev, 0.25)
+            try assertLessThan(blurredBackground.lumaStdDev, 0.12)
+            try assertGreaterThan(subjectRegion.lumaStdDev, blurredBackground.lumaStdDev * 2.5)
+
+            let depthMap = VisionMaskEngine.invertMask(subjectMask, extent: input.extent)
+            let virtualBokehRadius = GradingEngine.virtualBlurRadius(forTargetAperture: 1.4, physicalAperture: 2.8)
+            try assertGreaterThan(virtualBokehRadius, 4.0)
+
+            let virtualOut = engine.renderPreview(
+                ciImage: input,
+                recipe: .identity,
+                masks: nil,
+                depthMap: depthMap,
+                virtualApertureBlurRadius: virtualBokehRadius
+            )
+            let virtualBg = sampleRegionStats(engine: engine, of: virtualOut, rect: CGRect(x: 100, y: 20, width: 48, height: 120))
+            try assertLessThan(virtualBg.lumaStdDev, 0.15)
+        }
+
+        // 13. Full-Res Photo Render, JPEG/HEIC/PNG Export, Display P3 & EXIF Preservation
+        runner.run("GradingEngineTests.testPhotoRenderAndExportPreservesMetadataAndDisplayP3") {
+            let cg = makeHorizontalGradientCGImage(width: 160, height: 120)
+            let sourceCI = CIImage(cgImage: cg)
+
+            let fakeMetadata: [String: Any] = [
+                kCGImagePropertyTIFFDictionary as String: [
+                    kCGImagePropertyTIFFMake as String: "Apple",
+                    kCGImagePropertyTIFFModel as String: "iPhone 18 Pro",
+                ],
+                kCGImagePropertyExifDictionary as String: [
+                    kCGImagePropertyExifISOSpeedRatings as String: [100],
+                    kCGImagePropertyExifFNumber as String: 1.8,
+                ],
+            ]
+            let inputJPEG = try engine.exportData(
+                from: sourceCI,
+                format: .jpeg,
+                compressionQuality: 0.95,
+                metadata: fakeMetadata
+            )
+
+            var recipe = ColorRecipe.identity
+            recipe.global.exposure = 0.25
+            recipe.splitTone = SplitToneAdjustments(shadowHue: 210, shadowSaturation: 0.2, highlightHue: 38, highlightSaturation: 0.15)
+            recipe.geometry.aspectRatio = .ratio16x9
+
+            let exportedJPEG = try engine.renderAndExport(
+                imageData: inputJPEG,
+                isRAW: false,
+                recipe: recipe,
+                format: .jpeg,
+                compressionQuality: 0.92,
+                preserveMetadata: true
+            )
+            try assertGreaterThan(exportedJPEG.count, 500)
+
+            let jpegSource = try assertNotNil(CGImageSourceCreateWithData(exportedJPEG as CFData, nil))
+            let props = try assertNotNil(CGImageSourceCopyPropertiesAtIndex(jpegSource, 0, nil) as? [String: Any])
+            let tiff = try assertNotNil(props[kCGImagePropertyTIFFDictionary as String] as? [String: Any])
+            try assertEqual(tiff[kCGImagePropertyTIFFModel as String] as? String, "iPhone 18 Pro")
+
+            let decodedCG = try assertNotNil(CGImageSourceCreateImageAtIndex(jpegSource, 0, nil))
+            try assertEqual(decodedCG.width, 160)
+            try assertEqual(decodedCG.height, 90)
+            try assertEqual(decodedCG.colorSpace?.name as String?, CGColorSpace.displayP3 as String)
+
+            let renderedCI = try engine.renderPhoto(imageData: inputJPEG, isRAW: false, recipe: recipe)
+            let exportedPNG = try engine.exportData(from: renderedCI, format: .png)
+            try assertGreaterThan(exportedPNG.count, 500)
+
+            let exportedHEIC = try engine.exportData(from: renderedCI, format: .heic, compressionQuality: 0.90)
+            try assertGreaterThan(exportedHEIC.count, 200)
+
+            let previewFromData = engine.renderPreview(ciImage: CIImage(data: inputJPEG)!, recipe: recipe)
+            let previewStats = sampleRegionStats(engine: engine, of: previewFromData)
+            let photoStats = sampleRegionStats(engine: engine, of: renderedCI)
+            try assertEqual(previewStats.meanLuma, photoStats.meanLuma, accuracy: 0.01)
+        }
+
+        // 14. HistogramAnalyzer (Dark / Bright / Mid / Gradient / CVPixelBuffer)
+        runner.run("GradingEngineTests.testHistogramAnalyzerOnDarkBrightMidAndGradient") {
+            let darkCG = makeSolidCGImage(width: 256, height: 192, r: 2, g: 2, b: 2)
+            let darkStats = histogramAnalyzer.analyze(cgImage: darkCG)
+            try assertGreaterThan(darkStats.shadowClipPct, 99.0)
+            try assertEqual(darkStats.highlightClipPct, 0.0, accuracy: 0.01)
+            try assertLessThan(darkStats.meanLuma, 0.02)
+            try assertLessThanOrEqual(darkStats.sampledPixelCount, 128 * 128)
+
+            let brightCG = makeSolidCGImage(width: 256, height: 192, r: 254, g: 254, b: 254)
+            let brightStats = histogramAnalyzer.analyze(cgImage: brightCG)
+            try assertGreaterThan(brightStats.highlightClipPct, 99.0)
+            try assertEqual(brightStats.shadowClipPct, 0.0, accuracy: 0.01)
+            try assertGreaterThan(brightStats.meanLuma, 0.98)
+
+            let midCG = makeSolidCGImage(width: 200, height: 200, r: 128, g: 128, b: 128)
+            let midStats = histogramAnalyzer.analyze(cgImage: midCG)
+            try assertEqual(midStats.highlightClipPct, 0.0, accuracy: 0.01)
+            try assertEqual(midStats.shadowClipPct, 0.0, accuracy: 0.01)
+            try assertEqual(midStats.meanLuma, 0.502, accuracy: 0.02)
+
+            let gradCG = makeHorizontalGradientCGImage(width: 300, height: 100)
+            let gradStats = histogramAnalyzer.analyze(cgImage: gradCG)
+            try assertEqual(gradStats.meanLuma, 0.50, accuracy: 0.03)
+            try assertGreaterThan(gradStats.highlightClipPct, 0.5)
+            try assertLessThan(gradStats.highlightClipPct, 5.0)
+            try assertGreaterThan(gradStats.shadowClipPct, 0.5)
+            try assertLessThan(gradStats.shadowClipPct, 5.0)
+            try assertEqual(gradStats.lumaBins.count, HistogramAnalyzer.defaultBinCount)
+            let binSum = gradStats.lumaBins.reduce(0, +)
+            try assertEqual(binSum, 1.0, accuracy: 0.001)
+
+            let pixelBuffer = try makePixelBuffer(width: 192, height: 108, r: 255, g: 255, b: 255)
+            let pbStats = histogramAnalyzer.analyze(pixelBuffer: pixelBuffer)
+            try assertGreaterThan(pbStats.highlightClipPct, 99.0)
+            try assertGreaterThan(pbStats.meanLuma, 0.98)
+        }
+
+        // 15. GuideBoxSmoother EMA Convergence, Deadzone & Snap
+        runner.run("GradingEngineTests.testGuideBoxSmootherEMAConvergenceAndJitterDeadzone") {
+            var smoother = GuideBoxSmoother(
+                configuration: GuideBoxSmoother.Configuration(
+                    alpha: 0.30,
+                    jitterDeadzone: 0.01,
+                    snapThreshold: 0.40,
+                    acquireFrameCount: 1,
+                    lossCooldownSeconds: 0.5,
+                    reappearCooldownSeconds: 0.2
+                )
+            )
+
+            let initial = CGRect(x: 0.20, y: 0.20, width: 0.30, height: 0.40)
+            let first = smoother.update(target: initial, timestamp: 1.0)
+            try assertEqual(first, initial)
+            try assertEqual(smoother.state, .visible)
+
+            let tinyJitter = CGRect(x: 0.205, y: 0.204, width: 0.304, height: 0.396)
+            let afterJitter = smoother.update(target: tinyJitter, timestamp: 1.1)
+            try assertEqual(afterJitter, initial)
+
+            let target = CGRect(x: 0.35, y: 0.25, width: 0.32, height: 0.42)
+            var prevDist = abs(Double(initial.origin.x - target.origin.x))
+            var latest = initial
+            for step in 1...15 {
+                latest = try assertNotNil(smoother.update(target: target, timestamp: 1.2 + Double(step) * 0.1))
+                let dist = abs(Double(latest.origin.x - target.origin.x))
+                try assertLessThanOrEqual(dist, prevDist + 1e-6)
+                prevDist = dist
+            }
+            try assertEqual(Double(latest.origin.x), Double(target.origin.x), accuracy: 0.015)
+            try assertEqual(Double(latest.origin.y), Double(target.origin.y), accuracy: 0.015)
+
+            let farTarget = CGRect(x: 0.80, y: 0.10, width: 0.15, height: 0.20)
+            let snapped = try assertNotNil(smoother.update(target: farTarget, timestamp: 5.0))
+            try assertEqual(Double(snapped.origin.x), 0.80, accuracy: 1e-6)
+        }
+
+        // 16. GuideBoxSmoother Hysteresis & Cooldown State Machine
+        runner.run("GradingEngineTests.testGuideBoxSmootherHysteresisAndCooldownStateMachine") {
+            var smoother = GuideBoxSmoother(
+                configuration: GuideBoxSmoother.Configuration(
+                    alpha: 0.5,
+                    jitterDeadzone: 0.005,
+                    snapThreshold: 0.4,
+                    acquireFrameCount: 2,
+                    lossCooldownSeconds: 0.6,
+                    reappearCooldownSeconds: 0.3
+                )
+            )
+
+            let box = GuideBox(x: 0.3, y: 0.2, w: 0.3, h: 0.5)
+
+            try assertNil(smoother.update(guideBox: box, timestamp: 10.0))
+            try assertEqual(smoother.state, .acquiring(frames: 1))
+            try assertFalse(smoother.isVisible)
+
+            try assertNotNil(smoother.update(guideBox: box, timestamp: 10.1))
+            try assertEqual(smoother.state, .visible)
+            try assertTrue(smoother.isVisible)
+
+            try assertNotNil(smoother.update(guideBox: nil, timestamp: 10.2))
+            try assertEqual(smoother.state, .holding(lostAt: 10.2))
+            try assertNotNil(smoother.update(guideBox: nil, timestamp: 10.5))
+            try assertTrue(smoother.isVisible)
+
+            try assertNil(smoother.update(guideBox: nil, timestamp: 10.85))
+            try assertEqual(smoother.state, .hidden)
+            try assertFalse(smoother.isVisible)
+
+            try assertNil(smoother.update(guideBox: box, timestamp: 11.0))
+            try assertEqual(smoother.state, .hidden)
+
+            try assertNil(smoother.update(guideBox: box, timestamp: 11.2))
+            try assertEqual(smoother.state, .acquiring(frames: 1))
+            try assertNotNil(smoother.update(guideBox: box, timestamp: 11.3))
+            try assertEqual(smoother.state, .visible)
+        }
+
+        // 17. VisionMaskEngine Feathering, Inversion & Safe Execution
+        runner.run("GradingEngineTests.testVisionMaskEngineFeatheringInversionAndSafeExecution") {
+            let mask = makeLeftWhiteRightBlackMask(width: 80, height: 60)
+            let targetExtent = CGRect(x: 0, y: 0, width: 160, height: 120)
+
+            let feathered = VisionMaskEngine.featherMask(mask, toExtent: targetExtent, radius: 4.0)
+            try assertEqual(feathered.extent, targetExtent)
+
+            let seam = sampleRegionStats(engine: engine, of: feathered, rect: CGRect(x: 78, y: 40, width: 4, height: 40))
+            try assertGreaterThan(seam.meanLuma, 0.20)
+            try assertLessThan(seam.meanLuma, 0.80)
+
+            let inverted = VisionMaskEngine.invertMask(feathered, extent: targetExtent)
+            let leftInv = sampleRegionStats(engine: engine, of: inverted, rect: CGRect(x: 5, y: 20, width: 30, height: 80))
+            let rightInv = sampleRegionStats(engine: engine, of: inverted, rect: CGRect(x: 125, y: 20, width: 30, height: 80))
+            try assertLessThan(leftInv.meanLuma, 0.05)
+            try assertGreaterThan(rightInv.meanLuma, 0.95)
+
+            let visionEngine = VisionMaskEngine(ciContext: engine.context)
+            let blank = CIImage(cgImage: makeSolidCGImage(width: 128, height: 128, r: 100, g: 100, b: 100))
+            let masks = visionEngine.extractMasks(from: blank)
+            if let subject = masks.subjectMask {
+                try assertEqual(subject.extent, blank.extent)
+            }
+        }
+    }
+
+    // MARK: - Synthetic Fixture Helpers
+
+    private static func makeSolidCGImage(
+        width: Int,
+        height: Int,
+        r: UInt8,
+        g: UInt8,
+        b: UInt8,
+        a: UInt8 = 255
+    ) -> CGImage {
+        let colorSpace = CGColorSpace(name: CGColorSpace.displayP3) ?? CGColorSpaceCreateDeviceRGB()
+        var pixels = [UInt8](repeating: 0, count: width * height * 4)
+        for i in stride(from: 0, to: pixels.count, by: 4) {
+            pixels[i] = r
+            pixels[i + 1] = g
+            pixels[i + 2] = b
+            pixels[i + 3] = a
+        }
+        let provider = CGDataProvider(data: Data(pixels) as CFData)!
+        return CGImage(
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bitsPerPixel: 32,
+            bytesPerRow: width * 4,
+            space: colorSpace,
+            bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
+            provider: provider,
+            decode: nil,
+            shouldInterpolate: true,
+            intent: .defaultIntent
+        )!
+    }
+
+    private static func makeHorizontalGradientCGImage(width: Int, height: Int) -> CGImage {
+        let colorSpace = CGColorSpace(name: CGColorSpace.displayP3) ?? CGColorSpaceCreateDeviceRGB()
+        var pixels = [UInt8](repeating: 0, count: width * height * 4)
+        for y in 0..<height {
+            for x in 0..<width {
+                let v = UInt8(min(255, max(0, Int((Double(x) / Double(max(1, width - 1)) * 255.0).rounded()))))
+                let idx = (y * width + x) * 4
+                pixels[idx] = v
+                pixels[idx + 1] = v
+                pixels[idx + 2] = v
+                pixels[idx + 3] = 255
+            }
+        }
+        let provider = CGDataProvider(data: Data(pixels) as CFData)!
+        return CGImage(
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bitsPerPixel: 32,
+            bytesPerRow: width * 4,
+            space: colorSpace,
+            bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
+            provider: provider,
+            decode: nil,
+            shouldInterpolate: true,
+            intent: .defaultIntent
+        )!
+    }
+
+    private static func makeCheckerboardCGImage(width: Int, height: Int, tileSize: Int = 4) -> CGImage {
+        let colorSpace = CGColorSpace(name: CGColorSpace.displayP3) ?? CGColorSpaceCreateDeviceRGB()
+        var pixels = [UInt8](repeating: 0, count: width * height * 4)
+        for y in 0..<height {
+            for x in 0..<width {
+                let isLight = ((x / tileSize) + (y / tileSize)) % 2 == 0
+                let v: UInt8 = isLight ? 235 : 20
+                let idx = (y * width + x) * 4
+                pixels[idx] = v
+                pixels[idx + 1] = v
+                pixels[idx + 2] = v
+                pixels[idx + 3] = 255
+            }
+        }
+        let provider = CGDataProvider(data: Data(pixels) as CFData)!
+        return CGImage(
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bitsPerPixel: 32,
+            bytesPerRow: width * 4,
+            space: colorSpace,
+            bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
+            provider: provider,
+            decode: nil,
+            shouldInterpolate: true,
+            intent: .defaultIntent
+        )!
+    }
+
+    private static func makeBrightSquareOnDarkCGImage(width: Int, height: Int, squareSize: Int) -> CGImage {
+        let colorSpace = CGColorSpace(name: CGColorSpace.displayP3) ?? CGColorSpaceCreateDeviceRGB()
+        var pixels = [UInt8](repeating: 0, count: width * height * 4)
+        let minX = (width - squareSize) / 2
+        let maxX = minX + squareSize
+        let minY = (height - squareSize) / 2
+        let maxY = minY + squareSize
+
+        for y in 0..<height {
+            for x in 0..<width {
+                let inside = x >= minX && x < maxX && y >= minY && y < maxY
+                let v: UInt8 = inside ? 255 : 12
+                let idx = (y * width + x) * 4
+                pixels[idx] = v
+                pixels[idx + 1] = v
+                pixels[idx + 2] = v
+                pixels[idx + 3] = 255
+            }
+        }
+        let provider = CGDataProvider(data: Data(pixels) as CFData)!
+        return CGImage(
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bitsPerPixel: 32,
+            bytesPerRow: width * 4,
+            space: colorSpace,
+            bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
+            provider: provider,
+            decode: nil,
+            shouldInterpolate: true,
+            intent: .defaultIntent
+        )!
+    }
+
+    private static func makeLeftWhiteRightBlackMask(width: Int, height: Int) -> CIImage {
+        let colorSpace = CGColorSpace(name: CGColorSpace.displayP3) ?? CGColorSpaceCreateDeviceRGB()
+        var pixels = [UInt8](repeating: 0, count: width * height * 4)
+        let midX = width / 2
+        for y in 0..<height {
+            for x in 0..<width {
+                let v: UInt8 = x < midX ? 255 : 0
+                let idx = (y * width + x) * 4
+                pixels[idx] = v
+                pixels[idx + 1] = v
+                pixels[idx + 2] = v
+                pixels[idx + 3] = 255
+            }
+        }
+        let provider = CGDataProvider(data: Data(pixels) as CFData)!
+        let cg = CGImage(
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bitsPerPixel: 32,
+            bytesPerRow: width * 4,
+            space: colorSpace,
+            bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
+            provider: provider,
+            decode: nil,
+            shouldInterpolate: true,
+            intent: .defaultIntent
+        )!
+        return CIImage(cgImage: cg)
+    }
+
+    private static func makeTopWhiteBottomBlackMask(width: Int, height: Int) -> CIImage {
+        let colorSpace = CGColorSpace(name: CGColorSpace.displayP3) ?? CGColorSpaceCreateDeviceRGB()
+        var pixels = [UInt8](repeating: 0, count: width * height * 4)
+        let midY = height / 2
+        for y in 0..<height {
+            for x in 0..<width {
+                let v: UInt8 = y < midY ? 255 : 0
+                let idx = (y * width + x) * 4
+                pixels[idx] = v
+                pixels[idx + 1] = v
+                pixels[idx + 2] = v
+                pixels[idx + 3] = 255
+            }
+        }
+        let provider = CGDataProvider(data: Data(pixels) as CFData)!
+        let cg = CGImage(
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bitsPerPixel: 32,
+            bytesPerRow: width * 4,
+            space: colorSpace,
+            bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
+            provider: provider,
+            decode: nil,
+            shouldInterpolate: true,
+            intent: .defaultIntent
+        )!
+        return CIImage(cgImage: cg)
+    }
+
+    private static func makePixelBuffer(width: Int, height: Int, r: UInt8, g: UInt8, b: UInt8) throws -> CVPixelBuffer {
+        var buffer: CVPixelBuffer?
+        let status = CVPixelBufferCreate(
+            kCFAllocatorDefault,
+            width,
+            height,
+            kCVPixelFormatType_32BGRA,
+            nil,
+            &buffer
+        )
+        try assertEqual(status, kCVReturnSuccess)
+        let pixelBuffer = try assertNotNil(buffer)
+        CVPixelBufferLockBaseAddress(pixelBuffer, [])
+        defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, []) }
+        let base = CVPixelBufferGetBaseAddress(pixelBuffer)!.assumingMemoryBound(to: UInt8.self)
+        let bytesPerRow = CVPixelBufferGetBytesPerRow(pixelBuffer)
+        for y in 0..<height {
+            let row = base.advanced(by: y * bytesPerRow)
+            for x in 0..<width {
+                let p = row.advanced(by: x * 4)
+                p[0] = b
+                p[1] = g
+                p[2] = r
+                p[3] = 255
+            }
+        }
+        return pixelBuffer
+    }
+
+    private static func sampleRegionStats(
+        engine: GradingEngine,
+        of image: CIImage,
+        rect: CGRect? = nil
+    ) -> (meanR: Float, meanG: Float, meanB: Float, meanLuma: Float, lumaStdDev: Float, minAlpha: Float) {
+        let bounds = (rect ?? image.extent).integral
+        let w = max(1, Int(bounds.width))
+        let h = max(1, Int(bounds.height))
+        var rgba = [Float](repeating: 0, count: w * h * 4)
+        rgba.withUnsafeMutableBytes { raw in
+            engine.context.render(
+                image,
+                toBitmap: raw.baseAddress!,
+                rowBytes: w * 4 * MemoryLayout<Float>.stride,
+                bounds: bounds,
+                format: .RGBAf,
+                colorSpace: engine.outputColorSpace
+            )
+        }
+
+        let count = w * h
+        var sumR: Double = 0
+        var sumG: Double = 0
+        var sumB: Double = 0
+        var sumL: Double = 0
+        var lumas = [Double](repeating: 0, count: count)
+        var minA: Float = 1.0
+
+        for i in 0..<count {
+            let r = Double(rgba[i * 4])
+            let g = Double(rgba[i * 4 + 1])
+            let b = Double(rgba[i * 4 + 2])
+            let a = rgba[i * 4 + 3]
+            let l = 0.22897456 * r + 0.69173852 * g + 0.07928691 * b
+            sumR += r
+            sumG += g
+            sumB += b
+            sumL += l
+            lumas[i] = l
+            if a < minA { minA = a }
+        }
+
+        let n = Double(count)
+        let meanL = sumL / n
+        var sqDiffSum: Double = 0
+        for l in lumas {
+            let d = l - meanL
+            sqDiffSum += d * d
+        }
+        let stdDev = sqrt(sqDiffSum / n)
+
+        return (
+            meanR: Float(sumR / n),
+            meanG: Float(sumG / n),
+            meanB: Float(sumB / n),
+            meanLuma: Float(meanL),
+            lumaStdDev: Float(stdDev),
+            minAlpha: minA
+        )
+    }
+}

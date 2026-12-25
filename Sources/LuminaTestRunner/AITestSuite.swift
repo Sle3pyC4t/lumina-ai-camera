@@ -1,0 +1,974 @@
+import CoreGraphics
+import Foundation
+import ImageIO
+import LuminaCore
+import UniformTypeIdentifiers
+
+// MARK: - Thread-Safe Mock URLProtocol for AITestSuite
+
+private final class AIMockHandlerRegistry: @unchecked Sendable {
+    typealias Handler = @Sendable (URLRequest, Data) async throws -> (HTTPURLResponse, Data)
+
+    static let shared = AIMockHandlerRegistry()
+
+    private let lock = NSLock()
+    private var handlers: [String: Handler] = [:]
+
+    func register(host: String, handler: @escaping Handler) {
+        lock.lock()
+        handlers[host] = handler
+        lock.unlock()
+    }
+
+    func unregister(host: String) {
+        lock.lock()
+        handlers.removeValue(forKey: host)
+        lock.unlock()
+    }
+
+    func handler(for host: String?) -> Handler? {
+        guard let host else { return nil }
+        lock.lock()
+        defer { lock.unlock() }
+        return handlers[host]
+    }
+}
+
+private final class AIMockURLProtocol: URLProtocol, @unchecked Sendable {
+    typealias Handler = AIMockHandlerRegistry.Handler
+
+    static func registerHandler(for host: String, handler: @escaping Handler) {
+        AIMockHandlerRegistry.shared.register(host: host, handler: handler)
+    }
+
+    static func unregisterHandler(for host: String) {
+        AIMockHandlerRegistry.shared.unregister(host: host)
+    }
+
+    private let taskLock = NSLock()
+    private var activeTask: Task<Void, Never>?
+
+    override class func canInit(with request: URLRequest) -> Bool {
+        true
+    }
+
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest {
+        request
+    }
+
+    override func startLoading() {
+        let capturedRequest = request
+        let bodyData = Self.extractBodyData(from: capturedRequest)
+        guard let handler = AIMockHandlerRegistry.shared.handler(for: capturedRequest.url?.host) else {
+            client?.urlProtocol(self, didFailWithError: URLError(.cannotFindHost))
+            return
+        }
+
+        let task = Task { [weak self] in
+            guard let self else { return }
+            do {
+                let (response, data) = try await handler(capturedRequest, bodyData)
+                if Task.isCancelled {
+                    self.client?.urlProtocol(self, didFailWithError: URLError(.cancelled))
+                    return
+                }
+                self.client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+                self.client?.urlProtocol(self, didLoad: data)
+                self.client?.urlProtocolDidFinishLoading(self)
+            } catch is CancellationError {
+                self.client?.urlProtocol(self, didFailWithError: URLError(.cancelled))
+            } catch {
+                self.client?.urlProtocol(self, didFailWithError: error)
+            }
+        }
+        taskLock.lock()
+        activeTask = task
+        taskLock.unlock()
+    }
+
+    override func stopLoading() {
+        taskLock.lock()
+        let task = activeTask
+        activeTask = nil
+        taskLock.unlock()
+        task?.cancel()
+    }
+
+    private static func extractBodyData(from request: URLRequest) -> Data {
+        if let body = request.httpBody {
+            return body
+        }
+        guard let stream = request.httpBodyStream else {
+            return Data()
+        }
+        stream.open()
+        defer { stream.close() }
+
+        var data = Data()
+        let bufferSize = 4096
+        let buffer = UnsafeMutablePointer<UInt8>.allocate(capacity: bufferSize)
+        defer { buffer.deallocate() }
+
+        while stream.hasBytesAvailable {
+            let readCount = stream.read(buffer, maxLength: bufferSize)
+            if readCount > 0 {
+                data.append(buffer, count: readCount)
+            } else {
+                break
+            }
+        }
+        return data
+    }
+}
+
+private final class AILockedBox<Value>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var storage: Value
+
+    init(_ initial: Value) {
+        self.storage = initial
+    }
+
+    func set(_ value: Value) {
+        lock.lock()
+        storage = value
+        lock.unlock()
+    }
+
+    func get() -> Value {
+        lock.lock()
+        defer { lock.unlock() }
+        return storage
+    }
+}
+
+// MARK: - AITestSuite
+
+/// Native Swift executable test suite mirroring `Tests/LuminaCoreTests/DeepSeekClientTests.swift`.
+public enum AITestSuite {
+    public static func runAll(_ runner: inout TestRunner) async {
+        print("\n--- DeepSeekClient / AI Engine Tests ---")
+
+        await runner.runAsync("DeepSeekClientTests.analyzeViewfinderSendsExactPayloadAndClampsDecision") {
+            let capturedRequest = AILockedBox<URLRequest?>(nil)
+            let capturedBody = AILockedBox<Data?>(nil)
+
+            let rawModelJSON = """
+            {
+              "sceneType": "sunset_portrait",
+              "compositionScore": 142,
+              "tip": "向右移半步避开背景路灯，机位略低更显修长",
+              "guideBox": { "x": 0.80, "y": -0.20, "w": 0.50, "h": 0.60 },
+              "hardware": {
+                "mode": "aperturePriority",
+                "zoomFactor": 2.0,
+                "evBias": -0.7,
+                "targetAperture": 1.8,
+                "targetShutterSeconds": null,
+                "targetISO": null,
+                "whiteBalanceKelvin": 6200,
+                "whiteBalanceTint": 5,
+                "focusPoint": { "x": 0.51, "y": 1.25 },
+                "focusLensPosition": null
+              },
+              "suggestedPresetName": "日落暖金胶片",
+              "livePreviewRecipe": null
+            }
+            """
+
+            let (client, host, _) = makeMockClient { request, body in
+                capturedRequest.set(request)
+                capturedBody.set(body)
+                return try makeChatCompletionResponse(content: rawModelJSON, url: request.url!)
+            }
+            defer { AIMockURLProtocol.unregisterHandler(for: host) }
+
+            let inputImage = try makeSyntheticPNGData(width: 2000, height: 1000)
+            let telemetry = CameraTelemetry(
+                iso: 125,
+                shutterSeconds: 1.0 / 250.0,
+                aperture: 1.48,
+                evBias: 0.0,
+                exposureTargetOffset: 0.1,
+                zoomFactor: 1.0,
+                equivalentFocalLengthMM: 24,
+                kelvin: 5400,
+                tint: 0,
+                focusLensPosition: 0.65,
+                highlightClipPct: 12.5,
+                shadowClipPct: 1.2,
+                meanLuma: 0.58
+            )
+
+            let decision = try await client.analyzeViewfinder(
+                imageData: inputImage,
+                telemetry: telemetry,
+                capabilities: .iPhone18ProMain,
+                userIntent: "把晚霞拍金黄一点"
+            )
+
+            let req = try assertNotNil(capturedRequest.get())
+            try assertEqual(req.httpMethod, "POST")
+            try assertTrue(req.url?.path.hasSuffix("/chat/completions") == true)
+            try assertEqual(req.value(forHTTPHeaderField: "Authorization"), "Bearer sk-test-lumina-key")
+            try assertEqual(req.value(forHTTPHeaderField: "Content-Type"), "application/json")
+
+            let bodyData = try assertNotNil(capturedBody.get())
+            let jsonObj = try assertNotNil(JSONSerialization.jsonObject(with: bodyData) as? [String: Any])
+            try assertEqual(jsonObj["model"] as? String, "deepseek-flash")
+            try assertEqual(jsonObj["max_tokens"] as? Int, 450)
+            try assertEqual(try assertNotNil(jsonObj["temperature"] as? Double), 0.1, accuracy: 0.0001)
+
+            let thinking = try assertNotNil(jsonObj["thinking"] as? [String: Any])
+            try assertEqual(thinking["type"] as? String, "disabled")
+            try assertNil(thinking["reasoning_effort"])
+
+            let responseFormat = try assertNotNil(jsonObj["response_format"] as? [String: Any])
+            try assertEqual(responseFormat["type"] as? String, "json_object")
+
+            let decodedReq = try JSONDecoder().decode(DeepSeekChatRequest.self, from: bodyData)
+            try assertEqual(decodedReq.messages.count, 2)
+            guard case .parts(let parts) = decodedReq.messages[1].content else {
+                try fail("Expected multimodal parts for viewfinder user message")
+            }
+            try assertEqual(parts.count, 2)
+            if case .text(let promptText) = parts[0] {
+                try assertTrue(promptText.contains("把晚霞拍金黄一点"))
+                try assertTrue(promptText.contains("1.48"))
+                try assertTrue(promptText.contains("12.5"))
+            } else {
+                try fail("Expected text part first")
+            }
+
+            if case .imageURL(let imageURL) = parts[1] {
+                try assertEqual(imageURL.detail, .low)
+                try assertTrue(imageURL.url.hasPrefix("data:image/jpeg;base64,"))
+                let dims = try assertNotNil(imageDimensions(fromJPEGDataURI: imageURL.url))
+                try assertEqual(dims.0, 512)
+                try assertEqual(dims.1, 256)
+            } else {
+                try fail("Expected image_url part second")
+            }
+
+            try assertEqual(decision.sceneType, "sunset_portrait")
+            try assertEqual(decision.compositionScore, 100)
+            try assertEqual(decision.hardware.mode, .aperturePriority)
+            try assertEqual(decision.hardware.zoomFactor, 2.0)
+            try assertEqual(decision.hardware.evBias, -0.7)
+            try assertEqual(decision.hardware.targetAperture, 1.8)
+            try assertEqual(decision.hardware.whiteBalanceKelvin, 6200)
+            try assertEqual(decision.hardware.focusPoint, NormalizedPoint(x: 0.51, y: 1.0))
+            let guideBox = try assertNotNil(decision.guideBox)
+            try assertEqual(guideBox.x, 0.80, accuracy: 0.0001)
+            try assertEqual(guideBox.y, 0.0, accuracy: 0.0001)
+            try assertEqual(guideBox.w, 0.20, accuracy: 0.0001)
+            let usage = await client.lastUsage
+            try assertEqual(usage?.totalTokens, 460)
+        }
+
+        await runner.runAsync("DeepSeekClientTests.generateColorRecipeWithThinkingEnabledOmitsTemperatureAndUses1024px") {
+            let capturedBody = AILockedBox<Data?>(nil)
+            let recipeJSON = """
+            {
+              "styleName": "富士 Classic Chrome 蓝调",
+              "explanation": "压低高光霓虹保留色彩层次",
+              "global": {
+                "exposure": 9.5,
+                "contrast": 1.08,
+                "highlights": -0.45,
+                "shadows": 0.30,
+                "temperatureDelta": -280
+              },
+              "geometry": {
+                "straightenDegrees": -1.4,
+                "aspectRatio": "16:9",
+                "cropCenterOffset": { "x": 0.0, "y": -0.04 },
+                "cropScale": 0.05
+              }
+            }
+            """
+
+            let (client, host, _) = makeMockClient(pathPrefix: "/v1") { request, body in
+                capturedBody.set(body)
+                try assertEqual(request.url?.path, "/v1/chat/completions")
+                return try makeChatCompletionResponse(
+                    content: recipeJSON,
+                    reasoningContent: "Checking highlight clipping...",
+                    url: request.url!
+                )
+            }
+            defer { AIMockURLProtocol.unregisterHandler(for: host) }
+
+            let inputImage = try makeSyntheticPNGData(width: 1500, height: 3000)
+            let recipe = try await client.generateColorRecipe(
+                imageData: inputImage,
+                telemetry: .neutral,
+                userIntent: "电影感胶片色调",
+                enableThinking: true
+            )
+
+            let bodyData = try assertNotNil(capturedBody.get())
+            let jsonObj = try assertNotNil(JSONSerialization.jsonObject(with: bodyData) as? [String: Any])
+            try assertEqual(jsonObj["model"] as? String, "deepseek-flash")
+            try assertEqual(jsonObj["max_tokens"] as? Int, 1200)
+            try assertNil(jsonObj["temperature"], "temperature must be omitted when thinking is enabled")
+
+            let thinking = try assertNotNil(jsonObj["thinking"] as? [String: Any])
+            try assertEqual(thinking["type"] as? String, "enabled")
+            try assertEqual(thinking["reasoning_effort"] as? String, "low")
+
+            let decodedReq = try JSONDecoder().decode(DeepSeekChatRequest.self, from: bodyData)
+            guard case .parts(let parts) = decodedReq.messages[1].content,
+                  case .imageURL(let imageURL) = parts[1] else {
+                try fail("Expected multimodal image part")
+            }
+            try assertEqual(imageURL.detail, .auto)
+            let dims = try assertNotNil(imageDimensions(fromJPEGDataURI: imageURL.url))
+            try assertEqual(dims.0, 512)
+            try assertEqual(dims.1, 1024)
+
+            try assertEqual(recipe.global.exposure, 3.0, accuracy: 0.0001)
+            try assertEqual(recipe.geometry.aspectRatio, .ratio16x9)
+            try assertEqual(recipe.geometry.cropScale, 0.25, accuracy: 0.0001)
+            let reasoning = await client.lastReasoningContent
+            try assertEqual(reasoning, "Checking highlight clipping...")
+        }
+
+        await runner.runAsync("DeepSeekClientTests.generateColorRecipeWithThinkingDisabledSetsFastModeAndTemp") {
+            let capturedBody = AILockedBox<Data?>(nil)
+            let (client, host, _) = makeMockClient { request, body in
+                capturedBody.set(body)
+                return try makeChatCompletionResponse(
+                    content: #"{"styleName":"Fast Clean","global":{"contrast":1.05}}"#,
+                    url: request.url!
+                )
+            }
+            defer { AIMockURLProtocol.unregisterHandler(for: host) }
+
+            let inputImage = try makeSyntheticPNGData(width: 600, height: 400)
+            let recipe = try await client.generateColorRecipe(
+                imageData: inputImage,
+                telemetry: nil,
+                userIntent: nil,
+                enableThinking: false
+            )
+
+            let bodyData = try assertNotNil(capturedBody.get())
+            let jsonObj = try assertNotNil(JSONSerialization.jsonObject(with: bodyData) as? [String: Any])
+            let thinking = try assertNotNil(jsonObj["thinking"] as? [String: Any])
+            try assertEqual(thinking["type"] as? String, "disabled")
+            try assertNil(thinking["reasoning_effort"])
+            try assertEqual(try assertNotNil(jsonObj["temperature"] as? Double), 0.2, accuracy: 0.0001)
+            try assertEqual(recipe.global.contrast, 1.05, accuracy: 0.0001)
+            try assertEqual(recipe.splitTone, .identity)
+        }
+
+        await runner.runAsync("DeepSeekClientTests.refineColorRecipeDoesNotResendImageAndPreservesHistory") {
+            let capturedBody = AILockedBox<Data?>(nil)
+            let baseline = ColorRecipe(
+                styleName: "日落暖金",
+                explanation: "暖金高光",
+                global: GlobalAdjustments(exposure: -0.1, contrast: 1.08, shadows: 0.20),
+                film: FilmAdjustments(grainAmount: 0.24, grainSize: 1.1, halationAmount: 0.20, vignetteIntensity: 0.25)
+            )
+            let refinedJSON = """
+            {
+              "styleName": "日落暖金（微调）",
+              "explanation": "暗部提亮且颗粒减半",
+              "global": { "exposure": -0.1, "contrast": 1.08, "shadows": 0.45 },
+              "film": { "grainAmount": 0.12, "grainSize": 1.1, "halationAmount": 0.20, "vignetteIntensity": 0.25 }
+            }
+            """
+
+            let (client, host, _) = makeMockClient { request, body in
+                capturedBody.set(body)
+                return try makeChatCompletionResponse(content: refinedJSON, url: request.url!)
+            }
+            defer { AIMockURLProtocol.unregisterHandler(for: host) }
+
+            let history: [ChatTurnDTO] = [
+                ChatTurnDTO(role: .user, text: "调成温暖电影感"),
+                ChatTurnDTO(role: .assistant, text: "已生成日落暖金配方", resultingRecipe: baseline)
+            ]
+
+            let refined = try await client.refineColorRecipe(
+                currentRecipe: baseline,
+                conversationHistory: history,
+                userIntent: "暗部再亮一点，颗粒减半",
+                enableThinking: true
+            )
+
+            let bodyData = try assertNotNil(capturedBody.get())
+            let bodyString = try assertNotNil(String(data: bodyData, encoding: .utf8))
+            try assertFalse(bodyString.contains("image_url"))
+            try assertFalse(bodyString.contains("data:image/jpeg;base64"))
+
+            let decodedReq = try JSONDecoder().decode(DeepSeekChatRequest.self, from: bodyData)
+            try assertEqual(decodedReq.thinking, .enabled(effort: .low))
+            try assertNil(decodedReq.temperature)
+            try assertEqual(decodedReq.maxTokens, 1200)
+            try assertEqual(decodedReq.messages.count, 4)
+            for msg in decodedReq.messages {
+                if case .parts = msg.content {
+                    try fail("Multi-turn refinement must not include multimodal image parts")
+                }
+            }
+            try assertEqual(refined.global.shadows, 0.45, accuracy: 0.0001)
+            try assertEqual(refined.film.grainAmount, 0.12, accuracy: 0.0001)
+        }
+
+        await runner.runAsync("DeepSeekClientTests.selectBestBurstShotSendsAllFramesAndValidatesBounds") {
+            let capturedBody = AILockedBox<Data?>(nil)
+            let burstJSON = """
+            {
+              "bestIndex": 99,
+              "summary": "第 3 张最清晰自然",
+              "rankings": [
+                { "index": 2, "score": 94, "note": "眼神自然、焦点锐利" },
+                { "index": 0, "score": 78, "note": "略微闭眼" },
+                { "index": 1, "score": 71, "note": "手部动态模糊" },
+                { "index": 5, "score": 99, "note": "幻觉索引应被过滤" }
+              ]
+            }
+            """
+
+            let (client, host, _) = makeMockClient { request, body in
+                capturedBody.set(body)
+                return try makeChatCompletionResponse(content: burstJSON, url: request.url!)
+            }
+            defer { AIMockURLProtocol.unregisterHandler(for: host) }
+
+            let img = try makeSyntheticPNGData(width: 1200, height: 800)
+            let result = try await client.selectBestBurstShot(
+                images: [img, img, img],
+                userIntent: "选表情最自然的一张"
+            )
+
+            let bodyData = try assertNotNil(capturedBody.get())
+            let jsonObj = try assertNotNil(JSONSerialization.jsonObject(with: bodyData) as? [String: Any])
+            try assertEqual(jsonObj["max_tokens"] as? Int, 800)
+            try assertNil(jsonObj["temperature"])
+
+            let decodedReq = try JSONDecoder().decode(DeepSeekChatRequest.self, from: bodyData)
+            guard case .parts(let parts) = decodedReq.messages[1].content else {
+                try fail("Expected multimodal parts for burst selection")
+            }
+            let imageParts = parts.compactMap { part -> DeepSeekImageURL? in
+                if case .imageURL(let url) = part { return url }
+                return nil
+            }
+            try assertEqual(imageParts.count, 3)
+            for imagePart in imageParts {
+                try assertEqual(imagePart.detail, .low)
+                let dims = try assertNotNil(imageDimensions(fromJPEGDataURI: imagePart.url))
+                try assertEqual(max(dims.0, dims.1), 512)
+            }
+
+            try assertEqual(result.bestIndex, 2)
+            try assertEqual(result.rankings.count, 3)
+            try assertEqual(result.rankings.first?.index, 2)
+            try assertEqual(result.rankings.first?.score, 94)
+        }
+
+        await runner.runAsync("DeepSeekClientTests.selectBestBurstShotRejectsInvalidImageCount") {
+            let (client, host, _) = makeMockClient { _, _ in
+                try fail("Network should not be invoked for invalid burst count")
+            }
+            defer { AIMockURLProtocol.unregisterHandler(for: host) }
+
+            let img = try makeSyntheticPNGData(width: 200, height: 200)
+            try await assertThrowsAsync {
+                _ = try await client.selectBestBurstShot(images: [img], userIntent: nil)
+            } errorHandler: { error in
+                guard case DeepSeekError.invalidRequest = error else {
+                    try fail("Expected invalidRequest, got \(error)")
+                }
+            }
+            try await assertThrowsAsync {
+                _ = try await client.selectBestBurstShot(images: Array(repeating: img, count: 7), userIntent: nil)
+            } errorHandler: { error in
+                guard case DeepSeekError.invalidRequest = error else {
+                    try fail("Expected invalidRequest, got \(error)")
+                }
+            }
+        }
+
+        await runner.runAsync("DeepSeekClientTests.markdownWrappedAndThinkPrefixedJSONRecovery") {
+            let messyResponse = """
+            <think>Evaluating sunset exposure and composition...</think>
+            Here is your photography direction:
+            ```json
+            {
+              "sceneType": "golden_hour",
+              "compositionScore": 88,
+              "tip": "保留 {黄金分割} \\"暖光\\" 剪影",
+              "hardware": { "mode": "autoWithBias", "evBias": -0.3 }
+            }
+            ```
+            Hope this helps!
+            """
+
+            let (client, host, _) = makeMockClient { request, _ in
+                return try makeChatCompletionResponse(content: messyResponse, url: request.url!)
+            }
+            defer { AIMockURLProtocol.unregisterHandler(for: host) }
+
+            let img = try makeSyntheticPNGData(width: 400, height: 300)
+            let decision = try await client.analyzeViewfinder(
+                imageData: img,
+                telemetry: .neutral,
+                capabilities: .iPhone16Main,
+                userIntent: nil
+            )
+
+            try assertEqual(decision.sceneType, "golden_hour")
+            try assertEqual(decision.compositionScore, 88)
+            try assertEqual(decision.tip, #"保留 {黄金分割} "暖光" 剪影"#)
+            try assertEqual(decision.hardware.evBias, -0.3)
+        }
+
+        runner.run("DeepSeekClientTests.jsonSanitizerRejectsMalformedAndEmptyStrings") {
+            try assertThrows(try JSONSanitizer.extractJSONObjectString(from: "   \n  ")) { error in
+                try assertEqual(error as? JSONSanitizerError, .emptyInput)
+            }
+            try assertThrows(try JSONSanitizer.extractJSONObjectString(from: "No JSON here at all")) { error in
+                try assertEqual(error as? JSONSanitizerError, .noJSONObjectFound)
+            }
+            try assertThrows(try JSONSanitizer.extractJSONObjectString(from: #"{"unclosed": true"#)) { error in
+                try assertEqual(error as? JSONSanitizerError, .unbalancedBraces)
+            }
+        }
+
+        await runner.runAsync("DeepSeekClientTests.httpErrorMapping401And429And500") {
+            let img = try makeSyntheticPNGData(width: 300, height: 200)
+
+            let (client401, host401, _) = makeMockClient { request, _ in
+                let body = #"{"error":{"message":"Invalid API key","code":"invalid_api_key"}}"#.data(using: .utf8)!
+                let http = HTTPURLResponse(url: request.url!, statusCode: 401, httpVersion: nil, headerFields: nil)!
+                return (http, body)
+            }
+            defer { AIMockURLProtocol.unregisterHandler(for: host401) }
+            try await assertThrowsAsync {
+                _ = try await client401.testConnection()
+            } errorHandler: { error in
+                try assertEqual(error as? DeepSeekError, .unauthorized(message: "Invalid API key"))
+            }
+
+            let (client429, host429, _) = makeMockClient { request, _ in
+                let body = #"{"error":{"message":"Rate limit reached","code":429}}"#.data(using: .utf8)!
+                let http = HTTPURLResponse(
+                    url: request.url!,
+                    statusCode: 429,
+                    httpVersion: nil,
+                    headerFields: ["Retry-After": "15"]
+                )!
+                return (http, body)
+            }
+            defer { AIMockURLProtocol.unregisterHandler(for: host429) }
+            try await assertThrowsAsync {
+                _ = try await client429.analyzeViewfinder(
+                    imageData: img,
+                    telemetry: .neutral,
+                    capabilities: .iPhone16Main,
+                    userIntent: nil
+                )
+            } errorHandler: { error in
+                try assertEqual(error as? DeepSeekError, .rateLimited(retryAfterSeconds: 15, message: "Rate limit reached"))
+            }
+
+            let (client500, host500, _) = makeMockClient { request, _ in
+                let body = #"{"error":{"message":"Upstream inference overloaded"}}"#.data(using: .utf8)!
+                let http = HTTPURLResponse(url: request.url!, statusCode: 500, httpVersion: nil, headerFields: nil)!
+                return (http, body)
+            }
+            defer { AIMockURLProtocol.unregisterHandler(for: host500) }
+            try await assertThrowsAsync {
+                _ = try await client500.generateColorRecipe(
+                    imageData: img,
+                    telemetry: nil,
+                    userIntent: nil,
+                    enableThinking: false
+                )
+            } errorHandler: { error in
+                try assertEqual(error as? DeepSeekError, .serverError(statusCode: 500, message: "Upstream inference overloaded"))
+            }
+        }
+
+        await runner.runAsync("DeepSeekClientTests.missingAPIKeyThrowsAndSecretStoreWorks") {
+            let (emptyClient, emptyHost, _) = makeMockClient(apiKey: "   ") { _, _ in
+                try fail("Network should not be invoked when API key is missing")
+            }
+            defer { AIMockURLProtocol.unregisterHandler(for: emptyHost) }
+
+            try await assertThrowsAsync {
+                _ = try await emptyClient.testConnection()
+            } errorHandler: { error in
+                try assertEqual(error as? DeepSeekError, .missingAPIKey)
+            }
+
+            let host = "mock-\(UUID().uuidString.lowercased()).deepseek.test"
+            AIMockURLProtocol.registerHandler(for: host) { request, _ in
+                try assertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer sk-from-keychain")
+                return try makeChatCompletionResponse(content: #"{"ok": true}"#, url: request.url!)
+            }
+            defer { AIMockURLProtocol.unregisterHandler(for: host) }
+
+            let store = InMemorySecretStore()
+            try store.saveDeepSeekAPIKey("sk-from-keychain")
+            let sessionConfig = URLSessionConfiguration.ephemeral
+            sessionConfig.protocolClasses = [AIMockURLProtocol.self]
+            let client = DeepSeekClient(
+                secretStore: store,
+                configuration: DeepSeekConfiguration(baseURL: URL(string: "https://\(host)")!),
+                session: URLSession(configuration: sessionConfig)
+            )
+            let ok = try await client.testConnection()
+            try assertTrue(ok)
+        }
+
+        runner.run("DeepSeekClientTests.imageEncoderResizingDimensionsAndNoUpscaling") {
+            let landscapePNG = try makeSyntheticPNGData(width: 2000, height: 1000)
+            let landscapeResult = try ImageEncoder.encode(imageData: landscapePNG, preset: .viewfinder)
+            try assertEqual(landscapeResult.width, 512)
+            try assertEqual(landscapeResult.height, 256)
+            try assertTrue(landscapeResult.dataURI.hasPrefix("data:image/jpeg;base64,"))
+            try assertFalse(landscapeResult.jpegData.isEmpty)
+
+            let portraitPNG = try makeSyntheticPNGData(width: 1500, height: 3000)
+            let portraitResult = try ImageEncoder.encode(imageData: portraitPNG, preset: .darkroom)
+            try assertEqual(portraitResult.width, 512)
+            try assertEqual(portraitResult.height, 1024)
+
+            let smallPNG = try makeSyntheticPNGData(width: 320, height: 240)
+            let smallResult = try ImageEncoder.encode(imageData: smallPNG, preset: .viewfinder)
+            try assertEqual(smallResult.width, 320)
+            try assertEqual(smallResult.height, 240)
+
+            try assertThrows(try ImageEncoder.encode(imageData: Data("not-an-image".utf8), preset: .viewfinder)) { error in
+                try assertEqual(error as? ImageEncoderError, .invalidImageData)
+            }
+        }
+
+        await runner.runAsync("DeepSeekClientTests.directorRequestCoordinatorCancelsSupersededRequest") {
+            let (client, host, _) = makeMockClient { request, body in
+                let bodyText = String(data: body, encoding: .utf8) ?? ""
+                if bodyText.contains("FIRST_FRAME") {
+                    try await Task.sleep(nanoseconds: 2_000_000_000)
+                    return try makeChatCompletionResponse(
+                        content: #"{"sceneType":"stale_first","compositionScore":10,"tip":"old"}"#,
+                        url: request.url!
+                    )
+                } else {
+                    try await Task.sleep(nanoseconds: 20_000_000)
+                    return try makeChatCompletionResponse(
+                        content: #"{"sceneType":"fresh_second","compositionScore":95,"tip":"new"}"#,
+                        url: request.url!
+                    )
+                }
+            }
+            defer { AIMockURLProtocol.unregisterHandler(for: host) }
+
+            let coordinator = DirectorRequestCoordinator(client: client)
+            let img = try makeSyntheticPNGData(width: 320, height: 240)
+
+            let firstTask = Task<DirectorDecision, Error> {
+                try await coordinator.requestAnalysis(
+                    imageData: img,
+                    telemetry: .neutral,
+                    capabilities: .iPhone18ProMain,
+                    userIntent: "FIRST_FRAME"
+                )
+            }
+
+            try await Task.sleep(nanoseconds: 50_000_000)
+
+            let secondDecision = try await coordinator.requestAnalysis(
+                imageData: img,
+                telemetry: .neutral,
+                capabilities: .iPhone18ProMain,
+                userIntent: "SECOND_FRAME"
+            )
+
+            try assertEqual(secondDecision.sceneType, "fresh_second")
+            try assertEqual(secondDecision.compositionScore, 95)
+
+            do {
+                _ = try await firstTask.value
+                try fail("Expected first superseded request to be cancelled")
+            } catch let error as DeepSeekError {
+                try assertEqual(error, .cancelled)
+            } catch is CancellationError {
+                // Acceptable
+            }
+        }
+
+        runner.run("DeepSeekClientTests.configurationURLResolutionAndValidation") {
+            try assertEqual(
+                try DeepSeekConfiguration().chatCompletionsURL().absoluteString,
+                "https://api.deepseek.com/chat/completions"
+            )
+            try assertEqual(
+                try DeepSeekConfiguration(baseURL: URL(string: "https://api.deepseek.com/")!).chatCompletionsURL().absoluteString,
+                "https://api.deepseek.com/chat/completions"
+            )
+            try assertEqual(
+                try DeepSeekConfiguration(baseURL: URL(string: "https://proxy.example.com/v1/")!).chatCompletionsURL().absoluteString,
+                "https://proxy.example.com/v1/chat/completions"
+            )
+            try assertEqual(
+                try DeepSeekConfiguration(baseURL: URL(string: "https://api.deepseek.com/chat/completions")!).chatCompletionsURL().absoluteString,
+                "https://api.deepseek.com/chat/completions"
+            )
+            let invalidScheme = DeepSeekConfiguration(baseURL: URL(string: "ftp://api.deepseek.com")!)
+            try assertThrows(try invalidScheme.chatCompletionsURL()) { error in
+                guard case DeepSeekError.invalidBaseURL = error else {
+                    try fail("Expected invalidBaseURL, got \(error)")
+                }
+            }
+        }
+
+        runner.run("DeepSeekClientTests.jsonSanitizerHandlesBOMProseBracesAndEscapedBackslashes") {
+            let input = "\u{FEFF}Note {draft}: {\"tip\": \"end slash \\\\\", \"nested\": {\"ok\": true}} trailing"
+            let extracted = try JSONSanitizer.extractJSONObjectString(from: input)
+            try assertEqual(extracted, #"{"tip": "end slash \\", "nested": {"ok": true}}"#)
+
+            let data = try JSONSanitizer.extractJSONObjectData(from: input)
+            let dict = try assertNotNil(JSONSerialization.jsonObject(with: data) as? [String: Any])
+            try assertEqual(dict["tip"] as? String, #"end slash \"#)
+        }
+
+        await runner.runAsync("DeepSeekClientTests.timeoutEmptyResponseMalformedPayloadAndEmptyRefinementErrors") {
+            let img = try makeSyntheticPNGData(width: 240, height: 180)
+
+            let (timeoutClient, timeoutHost, _) = makeMockClient { _, _ in
+                throw URLError(.timedOut)
+            }
+            defer { AIMockURLProtocol.unregisterHandler(for: timeoutHost) }
+            try await assertThrowsAsync {
+                _ = try await timeoutClient.analyzeViewfinder(
+                    imageData: img,
+                    telemetry: .neutral,
+                    capabilities: .iPhone16Main,
+                    userIntent: nil
+                )
+            } errorHandler: { error in
+                try assertEqual(error as? DeepSeekError, .timeout)
+            }
+
+            let (emptyClient, emptyHost, _) = makeMockClient { request, _ in
+                return try makeChatCompletionResponse(content: "   ", url: request.url!)
+            }
+            defer { AIMockURLProtocol.unregisterHandler(for: emptyHost) }
+            try await assertThrowsAsync {
+                _ = try await emptyClient.generateColorRecipe(
+                    imageData: img,
+                    telemetry: nil,
+                    userIntent: nil,
+                    enableThinking: false
+                )
+            } errorHandler: { error in
+                try assertEqual(error as? DeepSeekError, .emptyResponse)
+            }
+
+            let (garbageClient, garbageHost, _) = makeMockClient { request, _ in
+                return try makeChatCompletionResponse(content: "Sorry, cannot help.", url: request.url!)
+            }
+            defer { AIMockURLProtocol.unregisterHandler(for: garbageHost) }
+            try await assertThrowsAsync {
+                _ = try await garbageClient.analyzeViewfinder(
+                    imageData: img,
+                    telemetry: .neutral,
+                    capabilities: .iPhone16Main,
+                    userIntent: nil
+                )
+            } errorHandler: { error in
+                guard case DeepSeekError.invalidJSON = error else {
+                    try fail("Expected invalidJSON, got \(error)")
+                }
+            }
+
+            try await assertThrowsAsync {
+                _ = try await garbageClient.refineColorRecipe(
+                    currentRecipe: .identity,
+                    conversationHistory: [],
+                    userIntent: "   \n  ",
+                    enableThinking: true
+                )
+            } errorHandler: { error in
+                guard case DeepSeekError.invalidRequest = error else {
+                    try fail("Expected invalidRequest, got \(error)")
+                }
+            }
+        }
+
+        runner.run("DeepSeekClientTests.imageEncoderAppliesEXIFOrientation") {
+            let colorSpace = CGColorSpace(name: CGColorSpace.sRGB)!
+            let bitmapInfo = CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.noneSkipLast.rawValue
+            let context = try assertNotNil(CGContext(
+                data: nil,
+                width: 1600,
+                height: 800,
+                bitsPerComponent: 8,
+                bytesPerRow: 0,
+                space: colorSpace,
+                bitmapInfo: bitmapInfo
+            ))
+            context.setFillColor(red: 0.2, green: 0.6, blue: 0.8, alpha: 1.0)
+            context.fill(CGRect(x: 0, y: 0, width: 1600, height: 800))
+            let cgImage = try assertNotNil(context.makeImage())
+
+            let orientedJPEG = NSMutableData()
+            let dest = try assertNotNil(CGImageDestinationCreateWithData(
+                orientedJPEG as CFMutableData,
+                UTType.jpeg.identifier as CFString,
+                1,
+                nil
+            ))
+            let props: [CFString: Any] = [
+                kCGImagePropertyOrientation: 6,
+                kCGImageDestinationLossyCompressionQuality: 0.9
+            ]
+            CGImageDestinationAddImage(dest, cgImage, props as CFDictionary)
+            try assertTrue(CGImageDestinationFinalize(dest))
+
+            let encoded = try ImageEncoder.encode(imageData: orientedJPEG as Data, preset: .viewfinder)
+            try assertEqual(encoded.width, 256)
+            try assertEqual(encoded.height, 512)
+        }
+
+        await runner.runAsync("DeepSeekClientTests.runtimeConfigurationAndAPIKeyUpdate") {
+            let capturedAuth = AILockedBox<String?>(nil)
+            let capturedModel = AILockedBox<String?>(nil)
+
+            let (client, host, baseURL) = makeMockClient(apiKey: "sk-initial") { request, body in
+                capturedAuth.set(request.value(forHTTPHeaderField: "Authorization"))
+                if let obj = try? JSONSerialization.jsonObject(with: body) as? [String: Any] {
+                    capturedModel.set(obj["model"] as? String)
+                }
+                return try makeChatCompletionResponse(content: #"{"ok":true}"#, url: request.url!)
+            }
+            defer { AIMockURLProtocol.unregisterHandler(for: host) }
+
+            await client.updateAPIKey("sk-updated-live")
+            await client.updateConfiguration(DeepSeekConfiguration(baseURL: baseURL, model: "deepseek-flash-custom"))
+
+            let ok = try await client.testConnection()
+            try assertTrue(ok)
+            try assertEqual(capturedAuth.get(), "Bearer sk-updated-live")
+            try assertEqual(capturedModel.get(), "deepseek-flash-custom")
+        }
+    }
+
+    // MARK: - Helpers
+
+    private static func makeMockClient(
+        apiKey: String? = "sk-test-lumina-key",
+        pathPrefix: String = "",
+        handler: @escaping AIMockURLProtocol.Handler
+    ) -> (DeepSeekClient, String, URL) {
+        let host = "mock-\(UUID().uuidString.lowercased()).deepseek.test"
+        AIMockURLProtocol.registerHandler(for: host, handler: handler)
+
+        let baseURL = URL(string: "https://\(host)\(pathPrefix)")!
+        let sessionConfig = URLSessionConfiguration.ephemeral
+        sessionConfig.protocolClasses = [AIMockURLProtocol.self]
+        let session = URLSession(configuration: sessionConfig)
+
+        let config = DeepSeekConfiguration(
+            baseURL: baseURL,
+            model: DeepSeekConfiguration.defaultModel
+        )
+        let client = DeepSeekClient(
+            apiKey: apiKey,
+            configuration: config,
+            session: session
+        )
+        return (client, host, baseURL)
+    }
+
+    private static func makeChatCompletionResponse(
+        content: String,
+        reasoningContent: String? = nil,
+        statusCode: Int = 200,
+        url: URL
+    ) throws -> (HTTPURLResponse, Data) {
+        let chatResponse = DeepSeekChatResponse(
+            id: "chatcmpl-test-1",
+            object: "chat.completion",
+            created: 1_735_084_800,
+            model: "deepseek-flash",
+            choices: [
+                .init(
+                    index: 0,
+                    message: .init(
+                        role: "assistant",
+                        content: content,
+                        reasoningContent: reasoningContent
+                    ),
+                    finishReason: "stop"
+                )
+            ],
+            usage: .init(promptTokens: 320, completionTokens: 140, totalTokens: 460)
+        )
+        let data = try JSONEncoder().encode(chatResponse)
+        let http = HTTPURLResponse(
+            url: url,
+            statusCode: statusCode,
+            httpVersion: "HTTP/1.1",
+            headerFields: ["Content-Type": "application/json"]
+        )!
+        return (http, data)
+    }
+
+    private static func makeSyntheticPNGData(width: Int, height: Int) throws -> Data {
+        let colorSpace = CGColorSpace(name: CGColorSpace.sRGB)!
+        let bitmapInfo = CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue
+        guard let context = CGContext(
+            data: nil,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: colorSpace,
+            bitmapInfo: bitmapInfo
+        ) else {
+            throw ImageEncoderError.resizeFailed
+        }
+
+        context.setFillColor(red: 0.85, green: 0.45, blue: 0.20, alpha: 1.0)
+        context.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        context.setFillColor(red: 0.15, green: 0.35, blue: 0.75, alpha: 1.0)
+        context.fill(CGRect(x: width / 4, y: height / 4, width: width / 2, height: height / 2))
+
+        guard let cgImage = context.makeImage() else {
+            throw ImageEncoderError.resizeFailed
+        }
+
+        let output = NSMutableData()
+        guard let dest = CGImageDestinationCreateWithData(
+            output as CFMutableData,
+            UTType.png.identifier as CFString,
+            1,
+            nil
+        ) else {
+            throw ImageEncoderError.jpegEncodingFailed
+        }
+        CGImageDestinationAddImage(dest, cgImage, nil)
+        guard CGImageDestinationFinalize(dest) else {
+            throw ImageEncoderError.jpegEncodingFailed
+        }
+        return output as Data
+    }
+
+    private static func imageDimensions(fromJPEGDataURI uri: String) -> (Int, Int)? {
+        let prefix = "data:image/jpeg;base64,"
+        guard uri.hasPrefix(prefix) else { return nil }
+        let base64 = String(uri.dropFirst(prefix.count))
+        guard let data = Data(base64Encoded: base64),
+              let source = CGImageSourceCreateWithData(data as CFData, nil),
+              let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
+            return nil
+        }
+        return (image.width, image.height)
+    }
+}

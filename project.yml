@@ -1,0 +1,67 @@
+name: LuminaCamera
+options:
+  bundleIdPrefix: com.lumina
+  deploymentTarget:
+    iOS: "18.0"
+  xcodeVersion: "16.0"
+  createIntermediateGroups: true
+  groupSortPosition: top
+
+packages:
+  LuminaCore:
+    path: .
+
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    SWIFT_STRICT_CONCURRENCY: complete
+    IPHONEOS_DEPLOYMENT_TARGET: "18.0"
+    TARGETED_DEVICE_FAMILY: "1"
+    SUPPORTS_MACCATALYST: NO
+    ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+    ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+    CODE_SIGN_STYLE: Automatic
+    ENABLE_USER_SCRIPT_SANDBOXING: YES
+    GENERATE_INFOPLIST_FILE: NO
+    MARKETING_VERSION: "1.0.0"
+    CURRENT_PROJECT_VERSION: "1"
+
+targets:
+  LuminaCamera:
+    type: application
+    platform: iOS
+    deploymentTarget: "18.0"
+    info:
+      path: iOSApp/Resources/Info.plist
+    sources:
+      - path: iOSApp
+        excludes:
+          - "**/*.md"
+    dependencies:
+      - package: LuminaCore
+        product: LuminaCore
+      - sdk: AVFoundation.framework
+      - sdk: AVKit.framework
+      - sdk: CoreHaptics.framework
+      - sdk: CoreImage.framework
+      - sdk: Metal.framework
+      - sdk: MetalKit.framework
+      - sdk: Photos.framework
+      - sdk: PhotosUI.framework
+      - sdk: Security.framework
+      - sdk: Speech.framework
+      - sdk: SwiftData.framework
+      - sdk: Vision.framework
+    settings:
+      base:
+        PRODUCT_NAME: LuminaCamera
+        PRODUCT_BUNDLE_IDENTIFIER: com.lumina.camera
+        INFOPLIST_FILE: iOSApp/Resources/Info.plist
+        DEVELOPMENT_ASSET_PATHS: ""
+        LD_RUNPATH_SEARCH_PATHS:
+          - "$(inherited)"
+          - "@executable_path/Frameworks"
+        SWIFT_EMIT_LOC_STRINGS: YES
+    scheme:
+      testTargets: []
+      gatherCoverageData: false
