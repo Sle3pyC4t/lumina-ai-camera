@@ -746,8 +746,17 @@ public enum CoreTestSuite {
 
             for dir in MoveDirection.allCases {
                 try assertFalse(dir.defaultShortLabel.isEmpty)
-                try assertLessThanOrEqual(dir.defaultShortLabel.count, 4)
+                try assertLessThanOrEqual(dir.defaultShortLabel.count, 6)
             }
+            try assertEqual(MoveDirection.zoomIn.defaultShortLabel, "切2倍更干净")
+            try assertEqual(MoveDirection.zoomOut.defaultShortLabel, "换广角")
+            try assertEqual(MoveDirection.zoomIn.formattedShortLabel(recommendedZoomFactor: 4.0), "切4倍更干净")
+            try assertEqual(MoveDirection.zoomIn.formattedShortLabel(recommendedZoomFactor: 2.0), "切2倍更干净")
+            try assertEqual(MoveDirection.zoomIn.formattedShortLabel(recommendedZoomFactor: nil), "切2倍更干净")
+            try assertEqual(MoveDirection.zoomOut.formattedShortLabel(recommendedZoomFactor: 0.5), "切0.5倍广角")
+            try assertEqual(MoveDirection.zoomOut.formattedShortLabel(recommendedZoomFactor: 1.0), "切1倍")
+            try assertEqual(MoveDirection.zoomOut.formattedShortLabel(recommendedZoomFactor: nil), "换广角")
+            try assertEqual(MoveDirection.left.formattedShortLabel(recommendedZoomFactor: 2.0), "往左移")
 
             let legacyAligned = try decoder.decode(
                 DirectorDecision.self,
@@ -757,11 +766,42 @@ public enum CoreTestSuite {
             try assertEqual(legacyAligned.guidance?.isAligned, true)
             try assertEqual(legacyAligned.guidance?.shortLabel, "完美")
 
-            let legacyUnaligned = try decoder.decode(
+            let legacyBelow88 = try decoder.decode(
                 DirectorDecision.self,
-                from: Data(#"{"sceneType":"street","compositionScore":72,"tip":"调整一下"}"#.utf8)
+                from: Data(#"{"sceneType":"street","compositionScore":87,"tip":"不错"}"#.utf8)
             )
-            try assertNil(legacyUnaligned.guidance)
+            try assertNil(legacyBelow88.guidance)
+
+            let legacyWithDefects = try decoder.decode(
+                DirectorDecision.self,
+                from: Data(#"{"sceneType":"street","compositionScore":95,"defects":["左侧有窗框遮挡"],"reasonShort":"避开左侧窗框"}"#.utf8)
+            )
+            try assertEqual(legacyWithDefects.defects, ["左侧有窗框遮挡"])
+            try assertEqual(legacyWithDefects.reasonShort, "避开左侧窗框")
+            try assertNil(legacyWithDefects.guidance)
+
+            let zoomJSON = """
+            {
+              "defects": ["边缘有窗框杂物"],
+              "reasonShort": "切2倍画面更干净",
+              "compositionScore": 62,
+              "guidance": {
+                "direction": "zoomIn",
+                "amount": "medium",
+                "recommendedZoomFactor": 2.0,
+                "shortLabel": "切2倍更干净",
+                "isAligned": false
+              }
+            }
+            """
+            let zoomDecision = try decoder.decode(DirectorDecision.self, from: Data(zoomJSON.utf8)).clamped()
+            try assertEqual(zoomDecision.defects, ["边缘有窗框杂物"])
+            try assertEqual(zoomDecision.reasonShort, "切2倍画面更干净")
+            try assertEqual(zoomDecision.guidance?.direction, .zoomIn)
+            try assertEqual(zoomDecision.guidance?.recommendedZoomFactor, 2.0)
+
+            let clampedZoom = SpatialGuidance(direction: .zoomIn, recommendedZoomFactor: 50.0).clamped()
+            try assertEqual(clampedZoom.recommendedZoomFactor, 10.0)
         }
 
         runner.run("Core.ColorRecipe.testInterpolatedAndIgnoringGeometry") {
@@ -791,7 +831,9 @@ public enum CoreTestSuite {
                     grainAmount: 0.20,
                     grainSize: 1.40,
                     halationAmount: 0.30,
-                    vignetteIntensity: 0.40
+                    vignetteIntensity: 0.40,
+                    lutID: "cinestill_800t",
+                    lutIntensity: 0.90
                 ),
                 local: LocalAdjustments(
                     subjectExposure: 0.40,
@@ -830,9 +872,16 @@ public enum CoreTestSuite {
             try assertEqual(half.film.grainSize, 1.20, accuracy: 1e-9)
             try assertEqual(half.film.halationAmount, 0.15, accuracy: 1e-9)
             try assertEqual(half.film.vignetteIntensity, 0.20, accuracy: 1e-9)
+            try assertEqual(half.film.lutID, "cinestill_800t")
+            try assertEqual(half.film.lutIntensity, 0.45, accuracy: 1e-9)
             try assertEqual(half.local.subjectExposure, 0.20, accuracy: 1e-9)
             try assertEqual(half.local.backgroundBlurRadius, 5.0, accuracy: 1e-9)
             try assertEqual(half.geometry, styled.geometry)
+
+            let zeroLUTRecipe = ColorRecipe(film: FilmAdjustments(lutID: "fuji_classic_chrome", lutIntensity: 0.0))
+            try assertTrue(zeroLUTRecipe.film.isIdentity)
+            try assertTrue(zeroLUTRecipe.isIdentity)
+            try assertNil(styled.interpolated(strength: 0.0).film.lutID)
 
             let noGeo = styled.ignoringGeometry()
             try assertEqual(noGeo.geometry, .identity)
@@ -848,10 +897,26 @@ public enum CoreTestSuite {
             try assertEqual(presets.count, 6)
             try assertEqual(
                 presets.map(\.name),
-                ["原图", "清透人像", "美食增香", "温柔日落", "复古胶片", "高级黑白"]
+                ["原图", "富士经典", "柯达暖调", "理光街头", "港风青橙", "徕卡黑白"]
+            )
+            try assertEqual(
+                presets.map { $0.recipe.film.lutID },
+                [nil, "fuji_classic_chrome", "kodak_portra_400", "ricoh_positive", "cinestill_800t", "leica_monochrom"]
             )
             try assertEqual(presets[0].id, UserPresetDTO.originalPresetID)
             try assertEqual(presets[0].recipe, .identity)
+            try assertTrue(presets[0].recipe.isIdentity)
+            try assertEqual(presets[2].recipe.film.halationAmount, 0.10, accuracy: 1e-6)
+            try assertEqual(presets[4].recipe.film.halationAmount, 0.24, accuracy: 1e-6)
+            try assertEqual(presets[5].recipe.film.lutIntensity, 1.0, accuracy: 1e-6)
+            for lutPreset in presets.dropFirst() {
+                try assertEqual(lutPreset.recipe.global.contrast, 1.0, accuracy: 1e-6)
+                try assertEqual(lutPreset.recipe.global.blacks, 0.0, accuracy: 1e-6)
+                try assertEqual(lutPreset.recipe.global.whites, 0.0, accuracy: 1e-6)
+                try assertTrue((-0.06...0.0).contains(lutPreset.recipe.global.highlights))
+                try assertLessThanOrEqual(lutPreset.recipe.film.vignetteIntensity, 0.14)
+                try assertTrue((0.08...0.16).contains(lutPreset.recipe.film.grainAmount))
+            }
             try assertEqual(Set(presets.map(\.id)).count, 6)
             for i in 1..<presets.count {
                 try assertLessThan(presets[i - 1].createdAt, presets[i].createdAt)
@@ -1040,6 +1105,174 @@ public enum CoreTestSuite {
             try assertEqual(d0.liveDirection, .closer)
             let dExpire = machine.update(orientation: anchor, now: 215.1)
             try assertTrue(dExpire.shouldAutoDismiss)
+        }
+
+        runner.run("Core.GuidanceStateMachine.testVerifyOnAlignAndZoomStyles") {
+            var machine = GuidanceStateMachine()
+            let anchor = PortraitCameraOrientation(pitchDegrees: 0, rollDegrees: 0, headingDegrees: 0)
+
+            let zoomIn = SpatialGuidance(direction: .zoomIn, amount: .medium, shortLabel: "切2倍更干净", isAligned: false, recommendedZoomFactor: 2.0)
+            let z0 = machine.setTarget(zoomIn, anchor: anchor, now: 0.0)
+            try assertEqual(z0.visualStyle, .distance)
+            try assertEqual(z0.liveDirection, .zoomIn)
+            try assertFalse(z0.needsVisualVerification)
+
+            let zoomOut = SpatialGuidance(direction: .zoomOut, amount: .medium, shortLabel: "换广角", isAligned: false, recommendedZoomFactor: 0.5)
+            let z1 = machine.setTarget(zoomOut, anchor: anchor, now: 1.0)
+            try assertEqual(z1.visualStyle, .distance)
+            try assertEqual(z1.liveDirection, .zoomOut)
+
+            let panRight = SpatialGuidance(
+                direction: .right,
+                amount: .medium,
+                pitchDeltaDegrees: 0,
+                rollDeltaDegrees: 0,
+                yawDeltaDegrees: 14.0,
+                shortLabel: "往右移",
+                isAligned: false
+            )
+            let s0 = machine.setTarget(panRight, anchor: anchor, now: 10.0, requiresVisualVerification: true)
+            try assertFalse(s0.isAligned)
+            try assertFalse(s0.needsVisualVerification)
+
+            let alignedOrientation = PortraitCameraOrientation(pitchDegrees: 0, rollDegrees: 0, headingDegrees: 13.0)
+            let sEnter = machine.update(orientation: alignedOrientation, now: 10.20)
+            try assertFalse(sEnter.isAligned)
+            try assertFalse(sEnter.needsVisualVerification)
+
+            let sTrigger = machine.update(orientation: alignedOrientation, now: 10.33)
+            try assertTrue(sTrigger.needsVisualVerification)
+            try assertFalse(sTrigger.isAligned)
+            try assertFalse(sTrigger.justLockedIn)
+
+            let sWaiting = machine.update(orientation: alignedOrientation, now: 11.0)
+            try assertFalse(sWaiting.needsVisualVerification)
+            try assertFalse(sWaiting.isAligned)
+            try assertFalse(sWaiting.shouldAutoDismiss)
+
+            let sConfirmed = machine.confirmVisualVerificationAligned(shortLabel: "完美")
+            try assertTrue(sConfirmed.isAligned)
+            try assertTrue(sConfirmed.justLockedIn)
+            try assertFalse(sConfirmed.needsVisualVerification)
+            try assertEqual(sConfirmed.visualStyle, .aligned)
+            try assertEqual(sConfirmed.liveDirection, .holdStill)
+            try assertEqual(sConfirmed.liveShortLabel, "完美")
+
+            let sSteady = machine.update(orientation: alignedOrientation, now: 11.1)
+            try assertTrue(sSteady.isAligned)
+            try assertFalse(sSteady.justLockedIn)
+            try assertFalse(sSteady.needsVisualVerification)
+
+            // Post-confirm: drifting out and back re-locks without infinite re-verification
+            let driftedOut = PortraitCameraOrientation(pitchDegrees: 0, rollDegrees: 0, headingDegrees: 5.0)
+            let sOut = machine.update(orientation: driftedOut, now: 11.5)
+            try assertFalse(sOut.isAligned)
+            _ = machine.update(orientation: alignedOrientation, now: 11.7)
+            let sRelocked = machine.update(orientation: alignedOrientation, now: 11.85)
+            try assertTrue(sRelocked.isAligned)
+            try assertTrue(sRelocked.justLockedIn)
+            try assertFalse(sRelocked.needsVisualVerification)
+        }
+
+        runner.run("Core.MotionMath.testFrontCameraOrientationAndVerificationAbortGuards") {
+            let upright = RotationMatrix3x3.rotationX(degrees: 90.0)
+
+            let tiltBack = RotationMatrix3x3.rotationX(degrees: 102.0)
+            let gTiltBack = GravityVector3(x: -tiltBack.m31, y: -tiltBack.m32, z: -tiltBack.m33)
+            let rearBack = MotionMath.extractOrientation(rotationMatrix: tiltBack, gravity: gTiltBack, isFrontCamera: false)
+            let frontBack = MotionMath.extractOrientation(rotationMatrix: tiltBack, gravity: gTiltBack, isFrontCamera: true)
+            try assertEqual(rearBack.pitchDegrees, 12.0, accuracy: 1e-6)
+            try assertEqual(frontBack.pitchDegrees, -12.0, accuracy: 1e-6)
+
+            let frontPanRight = RotationMatrix3x3.rotationZ(degrees: 15.0) * upright
+            let gPanRight = GravityVector3(x: -frontPanRight.m31, y: -frontPanRight.m32, z: -frontPanRight.m33)
+            let oFrontRight = MotionMath.extractOrientation(rotationMatrix: frontPanRight, gravity: gPanRight, isFrontCamera: true)
+            try assertEqual(oFrontRight.headingDegrees, 15.0, accuracy: 1e-6)
+
+            let rollCW = upright * RotationMatrix3x3.rotationZ(degrees: -10.0)
+            let gRollCW = GravityVector3(x: -rollCW.m31, y: -rollCW.m32, z: -rollCW.m33)
+            let oFrontRoll = MotionMath.extractOrientation(rotationMatrix: rollCW, gravity: gRollCW, isFrontCamera: true)
+            try assertEqual(oFrontRoll.rollDegrees, -10.0, accuracy: 1e-6)
+
+            var machine = GuidanceStateMachine()
+            let anchor = PortraitCameraOrientation(pitchDegrees: 0, rollDegrees: 0, headingDegrees: 0)
+            let panRight = SpatialGuidance(direction: .right, amount: .medium, yawDeltaDegrees: 14.0, shortLabel: "往右移", isAligned: false)
+            _ = machine.setTarget(panRight, anchor: anchor, now: 0.0, requiresVisualVerification: true)
+            let atTarget = PortraitCameraOrientation(pitchDegrees: 0, rollDegrees: 0, headingDegrees: 13.5)
+            _ = machine.update(orientation: atTarget, now: 0.1)
+            let trig = machine.update(orientation: atTarget, now: 0.25)
+            try assertTrue(trig.needsVisualVerification)
+
+            machine.cancelVisualVerification()
+            try assertTrue(machine.hasActiveGuidance)
+            let resumed = machine.update(orientation: anchor, now: 0.35)
+            try assertTrue(resumed.hasActiveGuidance)
+            try assertFalse(resumed.shouldAutoDismiss)
+
+            _ = machine.update(orientation: atTarget, now: 1.0)
+            let trig2 = machine.update(orientation: atTarget, now: 1.15)
+            try assertTrue(trig2.needsVisualVerification)
+            let abortDrift = machine.update(orientation: anchor, now: 1.25)
+            try assertTrue(abortDrift.shouldAutoDismiss)
+            try assertFalse(machine.hasActiveGuidance)
+
+            _ = machine.setTarget(panRight, anchor: anchor, now: 5.0, requiresVisualVerification: true)
+            _ = machine.update(orientation: atTarget, now: 5.1)
+            _ = machine.update(orientation: atTarget, now: 5.25)
+            let loweredPhone = PortraitCameraOrientation(pitchDegrees: -70, rollDegrees: 0, headingDegrees: 13.5, isUprightForHorizon: false)
+            let abortLowered = machine.update(orientation: loweredPhone, now: 5.35)
+            try assertTrue(abortLowered.shouldAutoDismiss)
+            try assertFalse(machine.hasActiveGuidance)
+
+            _ = machine.setTarget(panRight, anchor: anchor, now: 10.0, requiresVisualVerification: true)
+            _ = machine.update(orientation: atTarget, now: 10.1)
+            _ = machine.update(orientation: atTarget, now: 10.25)
+            let stillWaiting = machine.update(orientation: atTarget, now: 14.0)
+            try assertFalse(stillWaiting.shouldAutoDismiss)
+            let abortTimeout = machine.update(orientation: atTarget, now: 14.30)
+            try assertTrue(abortTimeout.shouldAutoDismiss)
+            try assertFalse(machine.hasActiveGuidance)
+        }
+
+        runner.run("Core.MotionMath.testLandscapeAndPortraitInterfaceOrientationRollAndHeading") {
+            let upright = RotationMatrix3x3.rotationX(degrees: 90.0)
+
+            func sample(
+                _ orientation: CameraInterfaceOrientation,
+                baseZDeg: Double,
+                tiltCWDeg: Double,
+                panRightDeg: Double = 0.0
+            ) -> PortraitCameraOrientation {
+                let m = RotationMatrix3x3.rotationZ(degrees: -panRightDeg)
+                    * upright
+                    * RotationMatrix3x3.rotationZ(degrees: baseZDeg - tiltCWDeg)
+                let g = GravityVector3(x: -m.m31, y: -m.m32, z: -m.m33)
+                return MotionMath.extractOrientation(
+                    rotationMatrix: m,
+                    gravity: g,
+                    interfaceOrientation: orientation
+                )
+            }
+
+            try assertEqual(sample(.portrait, baseZDeg: 0, tiltCWDeg: 0).rollDegrees, 0.0, accuracy: 1e-6)
+            try assertEqual(sample(.portrait, baseZDeg: 0, tiltCWDeg: 10).rollDegrees, 10.0, accuracy: 1e-6)
+            try assertEqual(sample(.portrait, baseZDeg: 0, tiltCWDeg: -10).rollDegrees, -10.0, accuracy: 1e-6)
+
+            let lrLevel = sample(.landscapeRight, baseZDeg: 90, tiltCWDeg: 0, panRightDeg: 15)
+            try assertEqual(lrLevel.rollDegrees, 0.0, accuracy: 1e-6)
+            try assertEqual(lrLevel.headingDegrees, 15.0, accuracy: 1e-6)
+            try assertEqual(lrLevel.pitchDegrees, 0.0, accuracy: 1e-6)
+            try assertTrue(lrLevel.isUprightForHorizon)
+            try assertEqual(sample(.landscapeRight, baseZDeg: 90, tiltCWDeg: 10, panRightDeg: 15).rollDegrees, 10.0, accuracy: 1e-6)
+            try assertEqual(sample(.landscapeRight, baseZDeg: 90, tiltCWDeg: -10, panRightDeg: 15).rollDegrees, -10.0, accuracy: 1e-6)
+
+            let llLevel = sample(.landscapeLeft, baseZDeg: -90, tiltCWDeg: 0, panRightDeg: -20)
+            try assertEqual(llLevel.rollDegrees, 0.0, accuracy: 1e-6)
+            try assertEqual(llLevel.headingDegrees, -20.0, accuracy: 1e-6)
+            try assertEqual(llLevel.pitchDegrees, 0.0, accuracy: 1e-6)
+            try assertTrue(llLevel.isUprightForHorizon)
+            try assertEqual(sample(.landscapeLeft, baseZDeg: -90, tiltCWDeg: 10, panRightDeg: -20).rollDegrees, 10.0, accuracy: 1e-6)
+            try assertEqual(sample(.landscapeLeft, baseZDeg: -90, tiltCWDeg: -10, panRightDeg: -20).rollDegrees, -10.0, accuracy: 1e-6)
         }
     }
 }

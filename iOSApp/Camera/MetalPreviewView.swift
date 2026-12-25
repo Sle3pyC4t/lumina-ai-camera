@@ -161,7 +161,11 @@ public final class MetalPreviewRenderer: NSObject, MTKViewDelegate, @unchecked S
         stateLock.lock()
         state.latestPixelBuffer = pixelBuffer
         if width > 0 && height > 0 {
-            state.lastSourceSize = CGSize(width: width, height: height)
+            let nextSize = CGSize(width: width, height: height)
+            if state.lastSourceSize != nextSize {
+                state.lastSourceSize = nextSize
+                state.stateDirty = true
+            }
         }
         state.frameSequence &+= 1
         stateLock.unlock()
@@ -496,6 +500,11 @@ public struct MetalPreviewView: UIViewRepresentable {
     public var isPaused: Bool
     /// Receives exact normalized `[0, 1]` sensor-image tap coordinates (accounting for `.aspectFill` crop).
     public var onTapToFocus: ((CGPoint) -> Void)?
+    /// Receives exact normalized `[0, 1]` sensor-image coordinates on a 0.45s long press to lock AE/AF.
+    public var onLongPressLockAEAF: ((CGPoint) -> Void)?
+    /// Receives normalized vertical drag delta (`dy / viewHeight`; negative = drag up = brighter EV)
+    /// from single-finger vertical drag without conflicting with pinch-to-zoom.
+    public var onVerticalExposureDrag: ((CGFloat) -> Void)?
     /// Receives incremental pinch scale deltas (`1.0` = no change) on every gesture update.
     public var onPinchZoomScaleDelta: ((CGFloat) -> Void)?
     /// Invoked when a pinch-to-zoom gesture finishes or cancels.
@@ -506,6 +515,8 @@ public struct MetalPreviewView: UIViewRepresentable {
         contentMode: PreviewContentMode = .aspectFill,
         isPaused: Bool = false,
         onTapToFocus: ((CGPoint) -> Void)? = nil,
+        onLongPressLockAEAF: ((CGPoint) -> Void)? = nil,
+        onVerticalExposureDrag: ((CGFloat) -> Void)? = nil,
         onPinchZoomScaleDelta: ((CGFloat) -> Void)? = nil,
         onPinchZoomEnded: (() -> Void)? = nil
     ) {
@@ -513,18 +524,22 @@ public struct MetalPreviewView: UIViewRepresentable {
         self.contentMode = contentMode
         self.isPaused = isPaused
         self.onTapToFocus = onTapToFocus
+        self.onLongPressLockAEAF = onLongPressLockAEAF
+        self.onVerticalExposureDrag = onVerticalExposureDrag
         self.onPinchZoomScaleDelta = onPinchZoomScaleDelta
         self.onPinchZoomEnded = onPinchZoomEnded
     }
 
     /// Convenience initializer binding directly to `CameraEngine`'s preview renderer and default
-    /// tap-to-focus / pinch-to-zoom handlers.
+    /// tap-to-focus / long-press AE/AF lock / pinch-to-zoom handlers.
     @MainActor
     public init(
         cameraEngine: CameraEngine,
         contentMode: PreviewContentMode = .aspectFill,
         isPaused: Bool = false,
         onTapToFocus: ((CGPoint) -> Void)? = nil,
+        onLongPressLockAEAF: ((CGPoint) -> Void)? = nil,
+        onVerticalExposureDrag: ((CGFloat) -> Void)? = nil,
         onPinchZoomScaleDelta: ((CGFloat) -> Void)? = nil,
         onPinchZoomEnded: (() -> Void)? = nil
     ) {
@@ -537,6 +552,13 @@ public struct MetalPreviewView: UIViewRepresentable {
             }
             onTapToFocus?(point)
         }
+        self.onLongPressLockAEAF = { [weak cameraEngine] point in
+            Task { @MainActor in
+                cameraEngine?.lockAEAF(atNormalizedPoint: point)
+            }
+            onLongPressLockAEAF?(point)
+        }
+        self.onVerticalExposureDrag = onVerticalExposureDrag
         self.onPinchZoomScaleDelta = { [weak cameraEngine] delta in
             Task { @MainActor in
                 cameraEngine?.applyPinchZoomDelta(delta)
@@ -565,11 +587,32 @@ public struct MetalPreviewView: UIViewRepresentable {
         tapRecognizer.numberOfTapsRequired = 1
         mtkView.addGestureRecognizer(tapRecognizer)
 
+        let longPressRecognizer = UILongPressGestureRecognizer(
+            target: context.coordinator,
+            action: #selector(Coordinator.handleLongPress(_:))
+        )
+        longPressRecognizer.minimumPressDuration = 0.45
+        longPressRecognizer.allowableMovement = 14.0
+        mtkView.addGestureRecognizer(longPressRecognizer)
+        tapRecognizer.require(toFail: longPressRecognizer)
+
+        let panRecognizer = UIPanGestureRecognizer(
+            target: context.coordinator,
+            action: #selector(Coordinator.handleVerticalPan(_:))
+        )
+        panRecognizer.minimumNumberOfTouches = 1
+        panRecognizer.maximumNumberOfTouches = 1
+        panRecognizer.delegate = context.coordinator
+        mtkView.addGestureRecognizer(panRecognizer)
+        context.coordinator.verticalPanRecognizer = panRecognizer
+
         let pinchRecognizer = UIPinchGestureRecognizer(
             target: context.coordinator,
             action: #selector(Coordinator.handlePinch(_:))
         )
+        pinchRecognizer.delegate = context.coordinator
         mtkView.addGestureRecognizer(pinchRecognizer)
+        context.coordinator.pinchRecognizer = pinchRecognizer
 
         return mtkView
     }
@@ -590,8 +633,10 @@ public struct MetalPreviewView: UIViewRepresentable {
     // MARK: - Gesture Coordinator
 
     @MainActor
-    public final class Coordinator: NSObject {
+    public final class Coordinator: NSObject, UIGestureRecognizerDelegate {
         var parent: MetalPreviewView
+        weak var verticalPanRecognizer: UIPanGestureRecognizer?
+        weak var pinchRecognizer: UIPinchGestureRecognizer?
 
         init(parent: MetalPreviewView) {
             self.parent = parent
@@ -613,6 +658,34 @@ public struct MetalPreviewView: UIViewRepresentable {
             parent.onTapToFocus?(normalizedPoint)
         }
 
+        @objc func handleLongPress(_ recognizer: UILongPressGestureRecognizer) {
+            guard recognizer.state == .began,
+                  let view = recognizer.view,
+                  view.bounds.width > 0,
+                  view.bounds.height > 0 else {
+                return
+            }
+            let location = recognizer.location(in: view)
+            let normalizedPoint = parent.renderer.viewPointToNormalizedImagePoint(
+                location,
+                in: view.bounds.size
+            )
+            parent.onLongPressLockAEAF?(normalizedPoint)
+        }
+
+        @objc func handleVerticalPan(_ recognizer: UIPanGestureRecognizer) {
+            guard recognizer.state == .changed,
+                  let view = recognizer.view,
+                  view.bounds.height > 0 else {
+                return
+            }
+            let translation = recognizer.translation(in: view)
+            recognizer.setTranslation(.zero, in: view)
+            guard translation.y.isFinite, abs(translation.y) > 0.25 else { return }
+            let normalizedDeltaY = translation.y / view.bounds.height
+            parent.onVerticalExposureDrag?(normalizedDeltaY)
+        }
+
         @objc func handlePinch(_ recognizer: UIPinchGestureRecognizer) {
             switch recognizer.state {
             case .changed:
@@ -626,6 +699,31 @@ public struct MetalPreviewView: UIViewRepresentable {
             default:
                 break
             }
+        }
+
+        public func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+            if gestureRecognizer === verticalPanRecognizer,
+               let pan = gestureRecognizer as? UIPanGestureRecognizer,
+               let view = pan.view {
+                guard parent.onVerticalExposureDrag != nil, pan.numberOfTouches == 1 else {
+                    return false
+                }
+                let velocity = pan.velocity(in: view)
+                return abs(velocity.y) > abs(velocity.x) * 1.4
+            }
+            return true
+        }
+
+        public func gestureRecognizer(
+            _ gestureRecognizer: UIGestureRecognizer,
+            shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
+        ) -> Bool {
+            // Never let two-finger pinch-zoom collide with single-finger vertical EV drag.
+            if (gestureRecognizer === verticalPanRecognizer && otherGestureRecognizer === pinchRecognizer)
+                || (gestureRecognizer === pinchRecognizer && otherGestureRecognizer === verticalPanRecognizer) {
+                return false
+            }
+            return false
         }
     }
 }

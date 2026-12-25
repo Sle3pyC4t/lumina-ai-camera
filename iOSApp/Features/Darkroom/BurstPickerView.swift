@@ -2,10 +2,11 @@ import LuminaCore
 import SwiftUI
 @preconcurrency import UIKit
 
-/// Multi-photo burst selector with plain-Chinese consumer UX:
-/// - Syncs `AppSettings` before calling DeepSeek (fixes P2-5).
-/// - Uses upright pre-baked `CapturedPhoto.previewCGImage` (fixes P1-4).
-/// - Plain-Chinese copy (no model name leak), collapsible preference chip, and discard confirmation alert.
+/// Multi-photo burst selector with responsive Portrait & Landscape layouts:
+/// - Syncs `AppSettings` before calling DeepSeek (P2-5).
+/// - Uses upright pre-baked `CapturedPhoto.previewCGImage` (P1-4).
+/// - Landscape side-by-side layout (56% preview / 44% critique + strip + footer) so preview is never crushed.
+/// - Safe export handling: NEVER dismisses or discards burst photos when saving fails (with 1-tap Settings recovery).
 @MainActor
 public struct BurstPickerView: View {
     public let frames: [CapturedPhoto]
@@ -24,6 +25,7 @@ public struct BurstPickerView: View {
     @State private var showPreferenceField: Bool = false
     @State private var userPreferenceNote: String = ""
     @State private var showDiscardConfirmation: Bool = false
+    @State private var showPhotosPermissionAlert: Bool = false
     @State private var errorMessage: String?
     @State private var decodedThumbnails: [UUID: UIImage] = [:]
 
@@ -49,18 +51,47 @@ public struct BurstPickerView: View {
 
     public var body: some View {
         NavigationStack {
-            VStack(spacing: 0) {
+            GeometryReader { proxy in
+                let isLandscape = proxy.size.width > proxy.size.height
                 if boundedFrames.isEmpty {
                     ContentUnavailableView(
                         "暂无连拍照片",
                         systemImage: "square.stack.3d.down.right",
                         description: Text("按住快门即可连拍一组照片，AI 会自动帮你挑出最好看的一张。")
                     )
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else if isLandscape {
+                    HStack(spacing: 0) {
+                        mainPreviewArea
+                            .frame(width: max(260, proxy.size.width * 0.56))
+
+                        Rectangle()
+                            .fill(Color.white.opacity(0.12))
+                            .frame(width: 0.8)
+
+                        VStack(spacing: 0) {
+                            ScrollView {
+                                aiCritiqueCard
+                            }
+                            .frame(maxHeight: .infinity)
+
+                            Divider().overlay(Color.white.opacity(0.10))
+
+                            filmstripSelector(compact: true)
+                            actionFooter
+                        }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .background(Color(white: 0.06))
+                    }
+                    .frame(width: proxy.size.width, height: proxy.size.height)
                 } else {
-                    mainPreviewArea
-                    aiCritiqueCard
-                    filmstripSelector
-                    actionFooter
+                    VStack(spacing: 0) {
+                        mainPreviewArea
+                        aiCritiqueCard
+                        filmstripSelector(compact: false)
+                        actionFooter
+                    }
+                    .frame(width: proxy.size.width, height: proxy.size.height)
                 }
             }
             .background(Color.black.ignoresSafeArea())
@@ -94,6 +125,16 @@ public struct BurstPickerView: View {
                     dismiss()
                 }
                 Button("取消", role: .cancel) {}
+            }
+            .alert("需要相册保存权限", isPresented: $showPhotosPermissionAlert) {
+                Button("去系统设置") {
+                    if let url = URL(string: UIApplication.openSettingsURLString) {
+                        UIApplication.shared.open(url)
+                    }
+                }
+                Button("取消", role: .cancel) {}
+            } message: {
+                Text("未获得系统相册写入权限，连拍照片已保留，请在「设置 → Lumina → 照片」中允许添加后重试保存。")
             }
             .task {
                 await decodeAllThumbnails()
@@ -131,7 +172,7 @@ public struct BurstPickerView: View {
                     .foregroundStyle(.white)
                     .padding(.horizontal, 10)
                     .padding(.vertical, 5)
-                    .background(.black.opacity(0.65), in: Capsule())
+                    .background(.black.opacity(0.68), in: Capsule())
 
                 if isAIBest {
                     Label("最推荐这张", systemImage: "crown.fill")
@@ -186,7 +227,7 @@ public struct BurstPickerView: View {
                 } else if !settings.hasAPIKey {
                     Image(systemName: "hand.tap")
                         .foregroundStyle(.secondary)
-                    Text("滑动下方缩略图，挑出你最满意的一张。")
+                    Text("滑动缩略图，挑出你最满意的一张。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -202,11 +243,24 @@ public struct BurstPickerView: View {
                         Text(showPreferenceField ? "收起" : "补充偏好")
                             .font(.caption2.weight(.semibold))
                             .foregroundStyle(Color("AccentColor"))
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 5)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
                             .background(Color.white.opacity(0.08), in: Capsule())
+                            .frame(minHeight: 36)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                }
+            }
+
+            if let errorMessage, selectionResult != nil {
+                HStack(spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.caption2)
+                        .foregroundStyle(.orange)
+                    Text(errorMessage)
+                        .font(.caption2)
+                        .foregroundStyle(.orange)
                 }
             }
 
@@ -243,8 +297,11 @@ public struct BurstPickerView: View {
 
     // MARK: - Filmstrip Thumbnails
 
-    private var filmstripSelector: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
+    private func filmstripSelector(compact: Bool) -> some View {
+        let thumbW: CGFloat = compact ? 58 : 72
+        let thumbH: CGFloat = compact ? 70 : 92
+
+        return ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 10) {
                 ForEach(Array(boundedFrames.enumerated()), id: \.element.id) { index, frame in
                     let isSelected = selectedIndex == index
@@ -265,7 +322,7 @@ public struct BurstPickerView: View {
                                     Color(white: 0.18)
                                 }
                             }
-                            .frame(width: 72, height: 92)
+                            .frame(width: thumbW, height: thumbH)
                             .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                             .overlay(
                                 RoundedRectangle(cornerRadius: 10, style: .continuous)
@@ -300,7 +357,7 @@ public struct BurstPickerView: View {
                 }
             }
             .padding(.horizontal, 14)
-            .padding(.vertical, 10)
+            .padding(.vertical, compact ? 8 : 10)
         }
         .background(Color(white: 0.06))
     }
@@ -311,6 +368,15 @@ public struct BurstPickerView: View {
         let bestIdx = selectionResult?.bestIndex ?? selectedIndex
         let safeSelected = min(max(selectedIndex, 0), boundedFrames.count - 1)
         let safeBest = min(max(bestIdx, 0), boundedFrames.count - 1)
+        let primaryTitle: String = {
+            guard selectionResult != nil else {
+                return "就留这张 (#\(safeSelected + 1))"
+            }
+            if safeSelected == safeBest {
+                return "就留这张（推荐 #\(safeBest + 1)）"
+            }
+            return "留推荐 #\(safeBest + 1)"
+        }()
 
         return HStack(spacing: 10) {
             if selectionResult != nil && safeSelected != safeBest {
@@ -336,8 +402,10 @@ public struct BurstPickerView: View {
                     } else {
                         Image(systemName: "checkmark.circle.fill")
                     }
-                    Text(selectionResult != nil ? "就留这张（推荐 #\(safeBest + 1)）" : "就留这张 (#\(safeSelected + 1))")
+                    Text(primaryTitle)
                         .font(.subheadline.weight(.bold))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
                 }
                 .foregroundStyle(.black)
                 .frame(maxWidth: .infinity)
@@ -348,7 +416,7 @@ public struct BurstPickerView: View {
             .disabled(isSaving)
         }
         .padding(.horizontal, 14)
-        .padding(.vertical, 12)
+        .padding(.vertical, 10)
         .background(Color(white: 0.06))
     }
 
@@ -362,7 +430,6 @@ public struct BurstPickerView: View {
         if let cached = decodedThumbnails[frame.id] {
             return cached
         }
-        // CapturedPhoto.previewCGImage is pre-baked upright by CameraEngine (P1-4 fix).
         if let cg = frame.previewCGImage {
             return UIImage(cgImage: cg)
         }
@@ -391,7 +458,6 @@ public struct BurstPickerView: View {
         errorMessage = nil
         defer { isAnalyzing = false }
 
-        // P2-5 fix: always synchronize AppSettings before invoking DeepSeekClient
         await settings.syncClient(deepSeekClient)
 
         let imageDatas = boundedFrames.map(\.imageData)
@@ -418,15 +484,18 @@ public struct BurstPickerView: View {
         errorMessage = nil
         defer { isSaving = false }
 
-        var savedLocalID: String?
         do {
             let exported = try await photoExporter.saveCapturedPhoto(winner)
-            savedLocalID = exported.phAssetLocalID
+            onKeepWinner(winner, exported.phAssetLocalID)
+            dismiss()
+        } catch let exportError as PhotoExportError {
+            if case .photoLibraryUnauthorized = exportError {
+                showPhotosPermissionAlert = true
+            }
+            errorMessage = exportError.localizedDescription
+            // Never call onKeepWinner or dismiss() on export failure — preserves all burst photos safely!
         } catch {
             errorMessage = error.localizedDescription
         }
-
-        onKeepWinner(winner, savedLocalID)
-        dismiss()
     }
 }

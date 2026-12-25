@@ -278,7 +278,7 @@ public struct SplitToneAdjustments: Codable, Equatable, Hashable, Sendable {
 
 // MARK: - FilmAdjustments
 
-/// Analog film grain, halation bloom, and optical vignette parameters.
+/// Analog film grain, halation bloom, optical vignette, and 3D Color LUT emulation parameters.
 public struct FilmAdjustments: Codable, Equatable, Hashable, Sendable {
     /// Film grain intensity (`0.0 ... 1.0`, neutral `0.0`).
     public var grainAmount: Double
@@ -288,6 +288,10 @@ public struct FilmAdjustments: Codable, Equatable, Hashable, Sendable {
     public var halationAmount: Double
     /// Optical corner darkening intensity (`0.0 ... 1.0`, neutral `0.0`).
     public var vignetteIntensity: Double
+    /// Optional 3D film color LUT identifier (e.g. `"fuji_classic_chrome"`, `"kodak_portra_400"`, `"ricoh_positive"`, `"cinestill_800t"`, `"leica_monochrom"`).
+    public var lutID: String?
+    /// Blend intensity for the active 3D LUT (`0.0 ... 1.0`, default `1.0`).
+    public var lutIntensity: Double
 
     public static let identity = FilmAdjustments()
 
@@ -295,16 +299,21 @@ public struct FilmAdjustments: Codable, Equatable, Hashable, Sendable {
         grainAmount: Double = 0.0,
         grainSize: Double = 1.0,
         halationAmount: Double = 0.0,
-        vignetteIntensity: Double = 0.0
+        vignetteIntensity: Double = 0.0,
+        lutID: String? = nil,
+        lutIntensity: Double = 1.0
     ) {
         self.grainAmount = grainAmount
         self.grainSize = grainSize
         self.halationAmount = halationAmount
         self.vignetteIntensity = vignetteIntensity
+        let trimmed = lutID?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.lutID = (trimmed?.isEmpty == false) ? trimmed : nil
+        self.lutIntensity = lutIntensity
     }
 
     private enum CodingKeys: String, CodingKey {
-        case grainAmount, grainSize, halationAmount, vignetteIntensity
+        case grainAmount, grainSize, halationAmount, vignetteIntensity, lutID, lutIntensity
     }
 
     public init(from decoder: Decoder) throws {
@@ -313,27 +322,48 @@ public struct FilmAdjustments: Codable, Equatable, Hashable, Sendable {
         self.grainSize = c.decodeLossyDouble(forKey: .grainSize) ?? 1.0
         self.halationAmount = c.decodeLossyDouble(forKey: .halationAmount) ?? 0.0
         self.vignetteIntensity = c.decodeLossyDouble(forKey: .vignetteIntensity) ?? 0.0
+        let rawLutID = (try? c.decodeIfPresent(String.self, forKey: .lutID))?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.lutID = (rawLutID?.isEmpty == false) ? rawLutID : nil
+        self.lutIntensity = c.decodeLossyDouble(forKey: .lutIntensity) ?? 1.0
+    }
+
+    /// True when no grain, halation, vignette, or active 3D LUT modifies the image.
+    public var isIdentity: Bool {
+        grainAmount == 0.0
+            && grainSize == 1.0
+            && halationAmount == 0.0
+            && vignetteIntensity == 0.0
+            && (lutID == nil || lutIntensity == 0.0)
     }
 
     public func clamped() -> FilmAdjustments {
-        FilmAdjustments(
+        let trimmed = lutID?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return FilmAdjustments(
             grainAmount: clampFinite(grainAmount, to: 0.0...1.0, fallback: 0.0),
             grainSize: clampFinite(grainSize, to: 0.5...3.0, fallback: 1.0),
             halationAmount: clampFinite(halationAmount, to: 0.0...1.0, fallback: 0.0),
-            vignetteIntensity: clampFinite(vignetteIntensity, to: 0.0...1.0, fallback: 0.0)
+            vignetteIntensity: clampFinite(vignetteIntensity, to: 0.0...1.0, fallback: 0.0),
+            lutID: (trimmed?.isEmpty == false) ? trimmed : nil,
+            lutIntensity: clampFinite(lutIntensity, to: 0.0...1.0, fallback: 1.0)
         )
     }
 
-    /// Linearly blends film grain, halation, and vignette from `.identity` (`0`) to `self` (`1`).
+    /// Linearly blends film grain, halation, vignette, and 3D LUT intensity from `.identity` (`0`) to `self` (`1`).
+    /// Keeps `lutID` intact for `strength > 0` and clears `lutID = nil` when `strength <= 0`.
     public func interpolated(strength: Double) -> FilmAdjustments {
         let t = clampFinite(strength, to: 0.0...1.0, fallback: 0.0)
         if t <= 0.0 { return .identity }
         if t >= 1.0 { return self }
+        let scaledLUTIntensity = (lutID == nil)
+            ? 1.0
+            : clampFinite(lutIntensity, to: 0.0...1.0, fallback: 1.0) * t
         return FilmAdjustments(
             grainAmount: grainAmount * t,
             grainSize: 1.0 + (grainSize - 1.0) * t,
             halationAmount: halationAmount * t,
-            vignetteIntensity: vignetteIntensity * t
+            vignetteIntensity: vignetteIntensity * t,
+            lutID: lutID,
+            lutIntensity: scaledLUTIntensity
         )
     }
 }
@@ -532,7 +562,7 @@ public struct ColorRecipe: Codable, Equatable, Hashable, Sendable {
     public var isIdentity: Bool {
         global == .identity
             && splitTone == .identity
-            && film == .identity
+            && film.isIdentity
             && local == .identity
             && geometry == .identity
     }

@@ -111,13 +111,15 @@ public enum MoveDirection: String, Codable, CaseIterable, Equatable, Hashable, S
     case down
     case closer
     case back
+    case zoomIn
+    case zoomOut
     case tiltUp
     case tiltDown
     case levelLeft
     case levelRight
     case holdStill
 
-    /// Concise everyday plain-Chinese label (2–4 chars, zero photography jargon).
+    /// Concise everyday plain-Chinese label (2–6 chars, zero photography jargon).
     public var defaultShortLabel: String {
         switch self {
         case .left: return "往左移"
@@ -126,10 +128,33 @@ public enum MoveDirection: String, Codable, CaseIterable, Equatable, Hashable, S
         case .down: return "蹲低点"
         case .closer: return "凑近点"
         case .back: return "退后点"
+        case .zoomIn: return "切2倍更干净"
+        case .zoomOut: return "换广角"
         case .tiltUp: return "抬高镜头"
         case .tiltDown: return "压低镜头"
         case .levelLeft, .levelRight: return "拿正一点"
         case .holdStill: return "完美"
+        }
+    }
+
+    /// Formats a context-accurate plain-Chinese cue incorporating actual recommended zoom factor
+    /// (e.g. `.zoomIn` + `4.0` -> `"切4倍更干净"`, `.zoomOut` + `0.5` -> `"切0.5倍广角"`, `.zoomOut` + `1.0` -> `"切1倍"`).
+    public func formattedShortLabel(recommendedZoomFactor: Double?) -> String {
+        guard let zoom = recommendedZoomFactor, zoom.isFinite, zoom > 0 else {
+            return defaultShortLabel
+        }
+        let roundedInt = zoom.rounded()
+        let zoomText = abs(zoom - roundedInt) < 0.05
+            ? "\(Int(roundedInt))"
+            : String(format: "%.1f", zoom)
+
+        switch self {
+        case .zoomIn:
+            return "切\(zoomText)倍更干净"
+        case .zoomOut:
+            return zoom < 1.0 ? "切\(zoomText)倍广角" : "切\(zoomText)倍"
+        default:
+            return defaultShortLabel
         }
     }
 
@@ -157,10 +182,14 @@ public enum MoveDirection: String, Codable, CaseIterable, Equatable, Hashable, S
             self = .up
         case "down", "movedown", "lower":
             self = .down
-        case "closer", "forward", "stepin", "zoomin":
+        case "closer", "forward", "stepin":
             self = .closer
-        case "back", "backward", "stepback", "away", "zoomout":
+        case "back", "backward", "stepback", "away":
             self = .back
+        case "zoomin", "zoom", "2x", "telephoto", "tighter":
+            self = .zoomIn
+        case "zoomout", "wide", "ultrawide", "0.5x", "wider":
+            self = .zoomOut
         case "tiltup", "pitchup", "lookup":
             self = .tiltUp
         case "tiltdown", "pitchdown", "lookdown":
@@ -223,10 +252,12 @@ public struct SpatialGuidance: Codable, Equatable, Hashable, Sendable {
     public var rollDeltaDegrees: Double
     /// Required yaw adjustment in degrees (`-30...30`, `+` pan right, `-` pan left).
     public var yawDeltaDegrees: Double
-    /// Concise plain-Chinese instruction (2–4 chars), falling back to `direction.defaultShortLabel`.
+    /// Concise plain-Chinese instruction (2–5 chars), falling back to `direction.defaultShortLabel`.
     public var shortLabel: String
     /// True when framing is already aligned and ready to shoot.
     public var isAligned: Bool
+    /// Optional optical zoom factor recommended when `direction` is `.zoomIn` or `.zoomOut` (e.g. `2.0`, `0.5`).
+    public var recommendedZoomFactor: Double?
 
     /// Canonical aligned guidance state (`holdStill` / `none` / `"完美"` / `isAligned: true`).
     public static let aligned = SpatialGuidance(
@@ -238,7 +269,8 @@ public struct SpatialGuidance: Codable, Equatable, Hashable, Sendable {
         rollDeltaDegrees: 0.0,
         yawDeltaDegrees: 0.0,
         shortLabel: MoveDirection.holdStill.defaultShortLabel,
-        isAligned: true
+        isAligned: true,
+        recommendedZoomFactor: nil
     )
 
     public init(
@@ -250,7 +282,8 @@ public struct SpatialGuidance: Codable, Equatable, Hashable, Sendable {
         rollDeltaDegrees: Double = 0.0,
         yawDeltaDegrees: Double = 0.0,
         shortLabel: String = "",
-        isAligned: Bool = false
+        isAligned: Bool = false,
+        recommendedZoomFactor: Double? = nil
     ) {
         self.direction = direction
         self.amount = amount
@@ -262,6 +295,7 @@ public struct SpatialGuidance: Codable, Equatable, Hashable, Sendable {
         let trimmed = shortLabel.trimmingCharacters(in: .whitespacesAndNewlines)
         self.shortLabel = trimmed.isEmpty ? direction.defaultShortLabel : trimmed
         self.isAligned = isAligned
+        self.recommendedZoomFactor = recommendedZoomFactor
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -274,6 +308,7 @@ public struct SpatialGuidance: Codable, Equatable, Hashable, Sendable {
         case yawDeltaDegrees
         case shortLabel
         case isAligned
+        case recommendedZoomFactor
     }
 
     public init(from decoder: Decoder) throws {
@@ -288,6 +323,7 @@ public struct SpatialGuidance: Codable, Equatable, Hashable, Sendable {
         let yaw = c.decodeLossyDouble(forKey: .yawDeltaDegrees) ?? 0.0
         let rawLabel = (try? c.decodeIfPresent(String.self, forKey: .shortLabel))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let decodedAligned = (try? c.decodeIfPresent(Bool.self, forKey: .isAligned)) ?? (decodedDirection == .holdStill && decodedAmount == .none)
+        let decodedZoom = c.decodeLossyDouble(forKey: .recommendedZoomFactor)
 
         self.direction = decodedDirection
         self.amount = decodedAmount
@@ -298,11 +334,16 @@ public struct SpatialGuidance: Codable, Equatable, Hashable, Sendable {
         self.yawDeltaDegrees = yaw
         self.shortLabel = rawLabel.isEmpty ? decodedDirection.defaultShortLabel : rawLabel
         self.isAligned = decodedAligned
+        self.recommendedZoomFactor = decodedZoom.flatMap { ($0.isFinite && $0 > 0) ? $0 : nil }
     }
 
-    /// Clamps angular deltas to `-30...30°`, points to `[0, 1]`, and guarantees a non-empty plain-Chinese label.
+    /// Clamps angular deltas to `-30...30°`, points to `[0, 1]`, zoom to `0.5...10.0`, and guarantees a non-empty plain-Chinese label.
     public func clamped() -> SpatialGuidance {
         let trimmed = shortLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+        let clampedZoom = recommendedZoomFactor.flatMap { value -> Double? in
+            guard value.isFinite, value > 0 else { return nil }
+            return clampFinite(value, to: 0.5...10.0, fallback: 1.0)
+        }
         return SpatialGuidance(
             direction: direction,
             amount: amount,
@@ -312,7 +353,8 @@ public struct SpatialGuidance: Codable, Equatable, Hashable, Sendable {
             rollDeltaDegrees: clampFinite(rollDeltaDegrees, to: -30.0...30.0, fallback: 0.0),
             yawDeltaDegrees: clampFinite(yawDeltaDegrees, to: -30.0...30.0, fallback: 0.0),
             shortLabel: trimmed.isEmpty ? direction.defaultShortLabel : trimmed,
-            isAligned: isAligned
+            isAligned: isAligned,
+            recommendedZoomFactor: clampedZoom
         )
     }
 }
@@ -448,6 +490,10 @@ public struct DirectorDecision: Codable, Equatable, Hashable, Sendable {
     public var suggestedPresetName: String?
     public var livePreviewRecipe: ColorRecipe?
     public var guidance: SpatialGuidance?
+    /// Concrete plain-Chinese visual flaws spotted in the current frame (e.g. `["左侧有窗框遮挡"]`).
+    public var defects: [String]
+    /// Concise human reason (`<= 10` Chinese chars, e.g. `"避开左侧窗框"`) shown under the directional cue.
+    public var reasonShort: String?
 
     public init(
         sceneType: String = "general",
@@ -457,7 +503,9 @@ public struct DirectorDecision: Codable, Equatable, Hashable, Sendable {
         hardware: HardwareControlCommand = .automatic,
         suggestedPresetName: String? = nil,
         livePreviewRecipe: ColorRecipe? = nil,
-        guidance: SpatialGuidance? = nil
+        guidance: SpatialGuidance? = nil,
+        defects: [String] = [],
+        reasonShort: String? = nil
     ) {
         self.sceneType = sceneType
         self.compositionScore = compositionScore
@@ -467,6 +515,8 @@ public struct DirectorDecision: Codable, Equatable, Hashable, Sendable {
         self.suggestedPresetName = suggestedPresetName
         self.livePreviewRecipe = livePreviewRecipe
         self.guidance = guidance
+        self.defects = defects
+        self.reasonShort = reasonShort
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -478,6 +528,8 @@ public struct DirectorDecision: Codable, Equatable, Hashable, Sendable {
         case suggestedPresetName
         case livePreviewRecipe
         case guidance
+        case defects
+        case reasonShort
     }
 
     public init(from decoder: Decoder) throws {
@@ -491,10 +543,19 @@ public struct DirectorDecision: Codable, Equatable, Hashable, Sendable {
         self.suggestedPresetName = try? c.decodeIfPresent(String.self, forKey: .suggestedPresetName)
         self.livePreviewRecipe = try? c.decodeIfPresent(ColorRecipe.self, forKey: .livePreviewRecipe)
 
+        let rawDefects = (try? c.decodeIfPresent([String].self, forKey: .defects)) ?? []
+        let cleanedDefects = rawDefects
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        self.defects = cleanedDefects
+
+        let rawReason = (try? c.decodeIfPresent(String.self, forKey: .reasonShort))?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.reasonShort = (rawReason?.isEmpty == false) ? rawReason : nil
+
         let decodedGuidance = try? c.decodeIfPresent(SpatialGuidance.self, forKey: .guidance)
         if let decodedGuidance {
             self.guidance = decodedGuidance
-        } else if clampedScore >= 85 {
+        } else if cleanedDefects.isEmpty && clampedScore >= 88 {
             self.guidance = .aligned
         } else {
             self.guidance = nil
@@ -509,7 +570,11 @@ public struct DirectorDecision: Codable, Equatable, Hashable, Sendable {
     }
 
     public func clamped() -> DirectorDecision {
-        DirectorDecision(
+        let cleanedDefects = defects
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        let cleanedReason = reasonShort?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return DirectorDecision(
             sceneType: sceneType.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "general" : sceneType,
             compositionScore: min(max(compositionScore, 0), 100),
             tip: tip,
@@ -517,7 +582,9 @@ public struct DirectorDecision: Codable, Equatable, Hashable, Sendable {
             hardware: hardware.clamped(),
             suggestedPresetName: suggestedPresetName,
             livePreviewRecipe: livePreviewRecipe?.clamped(),
-            guidance: guidance?.clamped()
+            guidance: guidance?.clamped(),
+            defects: cleanedDefects,
+            reasonShort: (cleanedReason?.isEmpty == false) ? cleanedReason : nil
         )
     }
 }

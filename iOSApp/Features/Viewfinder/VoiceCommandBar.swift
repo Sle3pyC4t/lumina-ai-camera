@@ -1,31 +1,33 @@
 import LuminaCore
 import SwiftUI
 
-/// Clean, idiot-proof hold-to-talk voice overlay bound to `SpeechCommandRecognizer`.
-/// Shows live waveform bars, language switch (`中文 / EN`), live spoken transcript,
-/// and instant submit to DeepSeek with zero technical CPU/engine jargon.
+/// Clean, idiot-proof voice overlay bound to `SpeechCommandRecognizer`.
+/// Adapts cleanly between Viewfinder hold-to-talk (`isPushToTalk: true`) and Darkroom tap-to-toggle (`isPushToTalk: false`).
 @MainActor
 public struct VoiceCommandBar: View {
     @ObservedObject public var recognizer: SpeechCommandRecognizer
     public let placeholder: String
+    public let isPushToTalk: Bool
     public let onCancel: () -> Void
     public let onSubmit: (String) -> Void
 
     public init(
         recognizer: SpeechCommandRecognizer,
         placeholder: String = "说说想怎么拍，比如：拉近一点、暖一点",
+        isPushToTalk: Bool = true,
         onCancel: @escaping () -> Void,
         onSubmit: @escaping (String) -> Void
     ) {
         self.recognizer = recognizer
         self.placeholder = placeholder
+        self.isPushToTalk = isPushToTalk
         self.onCancel = onCancel
         self.onSubmit = onSubmit
     }
 
     public var body: some View {
         VStack(spacing: 10) {
-            // Header row: status + language toggle
+            // Header row: status + language badge/toggle
             HStack(spacing: 8) {
                 Circle()
                     .fill(recognizer.isListening ? Color.red : Color("AccentColor"))
@@ -33,26 +35,40 @@ public struct VoiceCommandBar: View {
                     .scaleEffect(recognizer.isListening ? (1.0 + CGFloat(recognizer.audioLevel) * 0.45) : 1.0)
                     .animation(.easeOut(duration: 0.12), value: recognizer.audioLevel)
 
-                Text(recognizer.isListening ? "正在听你说，松手就执行…" : "语音指挥")
+                Text(statusPromptText)
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.white)
+                    .lineLimit(1)
 
                 Spacer()
 
-                Button {
-                    let next: SpeechLocaleOption = recognizer.selectedLocale == .chineseSimplified
-                        ? .englishUS
-                        : .chineseSimplified
-                    recognizer.setLocale(next)
-                } label: {
+                if isPushToTalk {
+                    // During hold-to-talk the user's thumb is busy holding the button — show calm indicator only.
                     Text(recognizer.selectedLocale.displayName)
                         .font(.caption2.weight(.semibold))
-                        .foregroundStyle(.white.opacity(0.85))
+                        .foregroundStyle(.white.opacity(0.68))
                         .padding(.horizontal, 8)
                         .padding(.vertical, 4)
-                        .background(Color.white.opacity(0.12), in: Capsule())
+                        .background(Color.white.opacity(0.08), in: Capsule())
+                } else {
+                    Button {
+                        let next: SpeechLocaleOption = recognizer.selectedLocale == .chineseSimplified
+                            ? .englishUS
+                            : .chineseSimplified
+                        recognizer.setLocale(next)
+                    } label: {
+                        Text(recognizer.selectedLocale.displayName)
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.white.opacity(0.88))
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(Color.white.opacity(0.14), in: Capsule())
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("切换语音识别语言")
                 }
-                .buttonStyle(.plain)
             }
 
             // Audio level equalizer bars
@@ -78,44 +94,50 @@ public struct VoiceCommandBar: View {
                     .multilineTextAlignment(.center)
             }
 
-            // Action row
-            HStack(spacing: 12) {
-                Button {
-                    recognizer.cancelListening()
-                    onCancel()
-                } label: {
-                    Label("取消", systemImage: "xmark")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.white.opacity(0.8))
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 7)
-                        .background(Color.white.opacity(0.12), in: Capsule())
-                }
-                .buttonStyle(.plain)
-
-                if !recognizer.transcript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            // Action row (44pt HIG targets; shown when user can tap buttons cleanly)
+            if !isPushToTalk || !recognizer.isListening {
+                HStack(spacing: 12) {
                     Button {
-                        Task {
-                            let finalText = await recognizer.stopListening()
-                            if !finalText.isEmpty {
-                                onSubmit(finalText)
-                            }
-                        }
+                        recognizer.cancelListening()
+                        onCancel()
                     } label: {
-                        Label("立即执行", systemImage: "paperplane.fill")
-                            .font(.caption.weight(.bold))
-                            .foregroundStyle(.black)
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 7)
-                            .background(Color("AccentColor"), in: Capsule())
+                        Label("取消", systemImage: "xmark")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.white.opacity(0.85))
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 10)
+                            .background(Color.white.opacity(0.12), in: Capsule())
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+
+                    if !recognizer.transcript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        Button {
+                            Task {
+                                let finalText = await recognizer.stopListening()
+                                if !finalText.isEmpty {
+                                    onSubmit(finalText)
+                                }
+                            }
+                        } label: {
+                            Label("立即执行", systemImage: "paperplane.fill")
+                                .font(.caption.weight(.bold))
+                                .foregroundStyle(.black)
+                                .padding(.horizontal, 16)
+                                .padding(.vertical, 10)
+                                .background(Color("AccentColor"), in: Capsule())
+                                .frame(minWidth: 44, minHeight: 44)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
                 }
             }
         }
         .padding(.horizontal, 16)
-        .padding(.vertical, 14)
-        .background(.black.opacity(0.82), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .padding(.vertical, 12)
+        .background(.black.opacity(0.84), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
         .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 20, style: .continuous)
@@ -125,6 +147,13 @@ public struct VoiceCommandBar: View {
                 )
         )
         .shadow(color: .black.opacity(0.45), radius: 14, y: 6)
+    }
+
+    private var statusPromptText: String {
+        if !recognizer.isListening {
+            return "语音指挥"
+        }
+        return isPushToTalk ? "正在听你说，松手就执行…" : "正在听你说，说完点「立即执行」"
     }
 
     private var displayTranscript: String {
@@ -158,6 +187,9 @@ private struct VoiceLevelWaveform: View {
 
 /// Single tap triggers 1-shot AI visual guidance + silent Autopilot tuning (`sparkles` icon + `"帮我拍"`).
 /// Press-and-hold (0.24s) activates live push-to-talk voice command and submits on release.
+///
+/// Uses `@GestureState` so system interruptions (iOS Mic permission dialog, Control Center, Home swipe,
+/// or screen rotation) can NEVER freeze the button or leave the microphone open.
 @MainActor
 public struct VoiceDirectorButton: View {
     public let isAnalyzing: Bool
@@ -166,9 +198,11 @@ public struct VoiceDirectorButton: View {
     public let onSingleTapDirector: () -> Void
     public let onHoldStartListening: () -> Void
     public let onHoldEndListening: () -> Void
+    public let onHoldCancelListening: (() -> Void)?
 
-    @State private var isPressing = false
-    @State private var didEnterHoldMode = false
+    @GestureState private var isFingerDown: Bool = false
+    @State private var didEnterHoldMode: Bool = false
+    @State private var handledNormalEnd: Bool = false
     @State private var holdActivationTask: Task<Void, Never>?
 
     public init(
@@ -177,7 +211,8 @@ public struct VoiceDirectorButton: View {
         audioLevel: Float,
         onSingleTapDirector: @escaping () -> Void,
         onHoldStartListening: @escaping () -> Void,
-        onHoldEndListening: @escaping () -> Void
+        onHoldEndListening: @escaping () -> Void,
+        onHoldCancelListening: (() -> Void)? = nil
     ) {
         self.isAnalyzing = isAnalyzing
         self.isListening = isListening
@@ -185,6 +220,7 @@ public struct VoiceDirectorButton: View {
         self.onSingleTapDirector = onSingleTapDirector
         self.onHoldStartListening = onHoldStartListening
         self.onHoldEndListening = onHoldEndListening
+        self.onHoldCancelListening = onHoldCancelListening
     }
 
     public var body: some View {
@@ -222,41 +258,71 @@ public struct VoiceDirectorButton: View {
             }
         }
         .frame(width: 64, height: 64)
-        .scaleEffect(isPressing ? 0.93 : 1.0)
-        .animation(.spring(response: 0.2, dampingFraction: 0.72), value: isPressing)
+        .scaleEffect(isFingerDown ? 0.93 : 1.0)
+        .animation(.spring(response: 0.2, dampingFraction: 0.72), value: isFingerDown)
         .contentShape(Circle())
         .gesture(
             DragGesture(minimumDistance: 0)
-                .onChanged { _ in
-                    guard !isPressing else { return }
-                    isPressing = true
-                    didEnterHoldMode = false
-                    holdActivationTask?.cancel()
-                    holdActivationTask = Task { @MainActor in
-                        try? await Task.sleep(nanoseconds: 240_000_000)
-                        guard !Task.isCancelled, isPressing else { return }
-                        didEnterHoldMode = true
-                        onHoldStartListening()
-                    }
+                .updating($isFingerDown) { _, state, _ in
+                    state = true
                 }
-                .onEnded { _ in
+                .onEnded { value in
+                    handledNormalEnd = true
                     holdActivationTask?.cancel()
                     holdActivationTask = nil
                     let wasHolding = didEnterHoldMode
-                    isPressing = false
                     didEnterHoldMode = false
 
                     if wasHolding {
                         onHoldEndListening()
                     } else {
-                        onSingleTapDirector()
+                        // Ignore accidental release dragged far outside the button bounds
+                        let dx = value.location.x - 32.0
+                        let dy = value.location.y - 32.0
+                        if hypot(dx, dy) <= 48.0 {
+                            onSingleTapDirector()
+                        }
                     }
                 }
         )
+        .onChange(of: isFingerDown) { _, isDown in
+            if isDown {
+                handledNormalEnd = false
+                didEnterHoldMode = false
+                holdActivationTask?.cancel()
+                holdActivationTask = Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: 240_000_000)
+                    guard !Task.isCancelled, isFingerDown else { return }
+                    didEnterHoldMode = true
+                    onHoldStartListening()
+                }
+            } else if !handledNormalEnd {
+                // System cancelled the gesture (e.g., iOS Mic permission prompt, rotation, Control Center).
+                holdActivationTask?.cancel()
+                holdActivationTask = nil
+                let wasHolding = didEnterHoldMode
+                didEnterHoldMode = false
+                if wasHolding {
+                    if let onHoldCancelListening {
+                        onHoldCancelListening()
+                    } else {
+                        onHoldEndListening()
+                    }
+                }
+            }
+        }
         .onDisappear {
             holdActivationTask?.cancel()
             holdActivationTask = nil
+            if didEnterHoldMode {
+                didEnterHoldMode = false
+                if let onHoldCancelListening {
+                    onHoldCancelListening()
+                } else {
+                    onHoldEndListening()
+                }
+            }
         }
-        .accessibilityLabel("帮我拍：轻点自动引导并调光，按住说话指挥相机")
+        .accessibilityLabel("帮我拍：轻点获取构图引导，按住说出语音指令")
     }
 }

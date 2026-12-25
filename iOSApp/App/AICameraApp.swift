@@ -5,8 +5,9 @@ import SwiftUI
 ///
 /// Cold-start guarantee (< 0.5s):
 /// - Renders `ViewfinderScreen` immediately on launch with zero login, onboarding, or paywall gates.
-/// - Hydrates Keychain API credentials (`AppSettings.loadAPIKeyAsync`) and boots the SwiftData
-///   `ModelContainer` (`LuminaPersistenceStore.initializeAsync`) asynchronously in parallel so
+/// - Hydrates Keychain API credentials (`AppSettings.loadAPIKeyAsync`), SwiftData `ModelContainer`
+///   (`LuminaPersistenceStore.initializeAsync`), and silent SideStore release feed check
+///   (`AppUpdateChecker.checkForUpdates(silent: true)`) asynchronously in parallel so
 ///   `AVCaptureSession` reaches first frame at full hardware speed.
 @main
 @MainActor
@@ -16,6 +17,7 @@ public struct AICameraApp: App {
     @StateObject private var motionTracker: MotionGuidanceTracker
     @StateObject private var persistenceStore: LuminaPersistenceStore
     @StateObject private var speechRecognizer: SpeechCommandRecognizer
+    @StateObject private var updateChecker: AppUpdateChecker
 
     private let deepSeekClient: DeepSeekClient
     private let directorCoordinator: DirectorRequestCoordinator
@@ -27,6 +29,7 @@ public struct AICameraApp: App {
         let motion = MotionGuidanceTracker(hapticsEnabled: appSettings.enableHaptics)
         let store = LuminaPersistenceStore()
         let speech = SpeechCommandRecognizer()
+        let updater = AppUpdateChecker()
         let client = appSettings.makeDeepSeekClient()
         let coordinator = DirectorRequestCoordinator(client: client)
 
@@ -35,6 +38,7 @@ public struct AICameraApp: App {
         _motionTracker = StateObject(wrappedValue: motion)
         _persistenceStore = StateObject(wrappedValue: store)
         _speechRecognizer = StateObject(wrappedValue: speech)
+        _updateChecker = StateObject(wrappedValue: updater)
 
         self.deepSeekClient = client
         self.directorCoordinator = coordinator
@@ -49,15 +53,17 @@ public struct AICameraApp: App {
                 settings: settings,
                 persistenceStore: persistenceStore,
                 speechRecognizer: speechRecognizer,
+                updateChecker: updateChecker,
                 deepSeekClient: deepSeekClient,
                 directorCoordinator: directorCoordinator,
                 photoExporter: photoExporter
             )
             .task {
-                // Non-blocking parallel hydration of Keychain secrets & SwiftData persistence
+                // Non-blocking parallel hydration of Keychain secrets, SwiftData persistence, and SideStore updates
                 async let keyTask: Void = hydrateCredentials()
                 async let storeTask: Void = hydratePersistence()
-                _ = await (keyTask, storeTask)
+                async let updateTask: Void = updateChecker.checkForUpdates(silent: true)
+                _ = await (keyTask, storeTask, updateTask)
             }
         }
     }

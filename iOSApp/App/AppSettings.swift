@@ -64,6 +64,7 @@ public final class AppSettings: ObservableObject {
         static let isProMode = "com.lumina.camera.settings.isProMode"
         static let hapticsEnabled = "com.lumina.camera.settings.hapticsEnabled"
         static let showGridOverlay = "com.lumina.camera.settings.showGridOverlay"
+        static let mirrorFrontCameraPhotos = "com.lumina.camera.settings.mirrorFrontCameraPhotos"
     }
 
     // MARK: - Dependencies
@@ -180,6 +181,14 @@ public final class AppSettings: ObservableObject {
         }
     }
 
+    /// Mirrors saved front-camera selfie photos so they match the live mirrored preview (default `true`).
+    @Published public var mirrorFrontCameraPhotos: Bool {
+        didSet {
+            guard !isBootstrapping else { return }
+            defaults.set(mirrorFrontCameraPhotos, forKey: DefaultsKey.mirrorFrontCameraPhotos)
+        }
+    }
+
     // MARK: - Initialization
 
     public init(
@@ -240,6 +249,12 @@ public final class AppSettings: ObservableObject {
             self.showGridOverlay = defaults.bool(forKey: DefaultsKey.showGridOverlay)
         } else {
             self.showGridOverlay = false
+        }
+
+        if defaults.object(forKey: DefaultsKey.mirrorFrontCameraPhotos) != nil {
+            self.mirrorFrontCameraPhotos = defaults.bool(forKey: DefaultsKey.mirrorFrontCameraPhotos)
+        } else {
+            self.mirrorFrontCameraPhotos = true
         }
 
         self.isBootstrapping = false

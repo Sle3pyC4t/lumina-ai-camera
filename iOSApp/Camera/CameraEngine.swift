@@ -8,6 +8,9 @@ import CoreImage.CIFilterBuiltins
 import Foundation
 import ImageIO
 import LuminaCore
+#if canImport(UIKit)
+@preconcurrency import UIKit
+#endif
 
 // MARK: - Supporting Types
 
@@ -42,6 +45,62 @@ public enum CapturePhotoFormat: String, CaseIterable, Identifiable, Equatable, S
         case .heif: return "HEIF"
         case .raw: return "RAW"
         case .proRAW: return "ProRAW"
+        }
+    }
+}
+
+/// Flash control mode exposed on the viewfinder top bar (supports rear LED flash and front Retina screen flash).
+public enum CameraFlashMode: String, CaseIterable, Identifiable, Equatable, Sendable {
+    case auto
+    case on
+    case off
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .auto: return "自动"
+        case .on: return "开启"
+        case .off: return "关闭"
+        }
+    }
+
+    public var avFlashMode: AVCaptureDevice.FlashMode {
+        switch self {
+        case .auto: return .auto
+        case .on: return .on
+        case .off: return .off
+        }
+    }
+}
+
+/// Live viewfinder and export framing aspect ratio (`4:3` native sensor, `16:9` widescreen, `1:1` square).
+public enum CaptureAspectRatio: String, CaseIterable, Identifiable, Equatable, Sendable {
+    case ratio4x3 = "4:3"
+    case ratio16x9 = "16:9"
+    case ratio1x1 = "1:1"
+
+    public var id: String { rawValue }
+
+    /// Canonical `LuminaCore.AspectRatioPreset` associated with this capture framing mode.
+    public var aspectRatioPreset: AspectRatioPreset {
+        switch self {
+        case .ratio4x3: return .original
+        case .ratio16x9: return .ratio16x9
+        case .ratio1x1: return .ratio1x1
+        }
+    }
+
+    /// Orientation-aware export `AspectRatioPreset` so portrait `16:9` shots crop vertically (`9:16`)
+    /// and landscape `16:9` shots crop horizontally (`16:9`), matching WYSIWYG viewfinder framing.
+    public func exportAspectRatioPreset(for orientation: CameraInterfaceOrientation) -> AspectRatioPreset {
+        switch self {
+        case .ratio4x3:
+            return .original
+        case .ratio1x1:
+            return .ratio1x1
+        case .ratio16x9:
+            return (orientation == .portrait) ? .ratio9x16 : .ratio16x9
         }
     }
 }
@@ -261,6 +320,9 @@ private final class PhotoCaptureDelegateAdapter: NSObject, AVCapturePhotoCapture
                     exifOrientation: orientation,
                     gradingEngine: gradingEngine
                 ) ?? rawCG
+            } else if let data = capturedData {
+                // Fallback for formats where AVCapturePhoto omits previewCGImageRepresentation (e.g. RAW).
+                previewCGImage = Self.makeUprightThumbnailFromData(data, maxPixelSize: 1024)
             }
         }
 
@@ -336,6 +398,21 @@ private final class PhotoCaptureDelegateAdapter: NSObject, AVCapturePhotoCapture
             let oriented = orientAuxiliaryImage(CIImage(cgImage: rawCG), exifOrientation: exifOrientation)
             return try? gradingEngine.createCGImage(from: oriented)
         }
+    }
+
+    private static func makeUprightThumbnailFromData(_ data: Data, maxPixelSize: Int) -> CGImage? {
+        guard !data.isEmpty,
+              let source = CGImageSourceCreateWithData(data as CFData, nil),
+              CGImageSourceGetCount(source) > 0 else {
+            return nil
+        }
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixelSize
+        ]
+        return CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
     }
 
     private static func orientAuxiliaryImage(_ image: CIImage, exifOrientation: Int32) -> CIImage {
@@ -489,6 +566,9 @@ public final class CameraEngine: NSObject, ObservableObject {
     @Published public private(set) var isCapturingPhoto: Bool = false
     @Published public private(set) var isCapturingBurst: Bool = false
     @Published public private(set) var cameraPosition: AVCaptureDevice.Position = .back
+    /// Current UI interface orientation (`portrait` / `landscapeLeft` / `landscapeRight`) driving
+    /// upright video preview, photo capture rotation, AI frame orientation, and tap-to-focus mapping.
+    @Published public private(set) var interfaceOrientation: CameraInterfaceOrientation = .portrait
 
     /// Live hardware capability profile probed dynamically from the active camera/lens.
     @Published public private(set) var capabilities: CameraCapabilityProfile = .iPhone16Main
@@ -499,6 +579,8 @@ public final class CameraEngine: NSObject, ObservableObject {
 
     /// Active exposure mode driven by user or AI Director.
     @Published public private(set) var activeExposureMode: ExposurePriorityMode = .autoWithBias
+    /// True when the user explicitly locked AE/AF via long-press on the viewfinder.
+    @Published public private(set) var isAEAFUserLocked: Bool = false
     /// True when AI Autopilot or manual exposure/WB/aperture overrides are currently active.
     @Published public private(set) var isHardwareLockedByAI: Bool = false
     /// Most recently applied solved hardware plan (for diagnostics & HUD).
@@ -510,6 +592,20 @@ public final class CameraEngine: NSObject, ObservableObject {
     /// When `true` (default Consumer Autopilot mode), ambient shifts > 2.5 EV and post-shutter state
     /// automatically glide back to continuous AE/AWB without nagging the user.
     @Published public var isSilentAutoRecoveryEnabled: Bool = true
+
+    /// When `true` (default), front-camera saved photos match the mirrored selfie viewfinder preview.
+    @Published public var mirrorFrontCameraPhotos: Bool = true {
+        didSet {
+            guard mirrorFrontCameraPhotos != oldValue else { return }
+            syncMirrorFrontCameraPhotosToSessionQueue(mirrorFrontCameraPhotos)
+        }
+    }
+    /// Flash mode for still photo captures (`auto`, `on`, `off`; supports rear LED and front screen flash).
+    @Published public private(set) var flashMode: CameraFlashMode = .auto
+    /// True when the active camera supports `.on` or `.auto` flash (LED or Retina screen flash).
+    @Published public private(set) var isFlashSupported: Bool = true
+    /// Live framing aspect ratio (`4:3` native sensor, `16:9` widescreen, `1:1` square).
+    @Published public private(set) var captureAspectRatio: CaptureAspectRatio = .ratio4x3
 
     /// Requested capture photo format (HEIF / Bayer RAW / Apple ProRAW).
     @Published public private(set) var captureFormat: CapturePhotoFormat = .heif
@@ -577,6 +673,13 @@ public final class CameraEngine: NSObject, ObservableObject {
     private nonisolated(unsafe) var cachedRecipe: ColorRecipe = .identity
     private nonisolated(unsafe) var cachedVirtualBlurRadius: Double = 0.0
     private nonisolated(unsafe) var cachedCameraPosition: AVCaptureDevice.Position = .back
+    private nonisolated(unsafe) var cachedInterfaceOrientation: CameraInterfaceOrientation = .portrait
+    private nonisolated(unsafe) var appliedVideoRotationAngle: CGFloat = 90.0
+    private nonisolated(unsafe) var pendingOrientationReconfigure: Bool = false
+    private nonisolated(unsafe) var cachedAEAFUserLocked: Bool = false
+    private nonisolated(unsafe) var cachedMirrorFrontPhotos: Bool = true
+    private nonisolated(unsafe) var cachedFlashMode: CameraFlashMode = .auto
+    private nonisolated(unsafe) var cachedCaptureAspectRatio: CaptureAspectRatio = .ratio4x3
     private nonisolated(unsafe) var inFlightPhotoCaptures: [Int64: PhotoCaptureDelegateAdapter] = [:]
     private nonisolated(unsafe) var kvoObservations: [NSKeyValueObservation] = []
 
@@ -595,11 +698,18 @@ public final class CameraEngine: NSObject, ObservableObject {
     private nonisolated(unsafe) var isAnalysisInFlight: Bool = false
     private nonisolated(unsafe) var currentThermalTier: ThermalDegradationLevel = .none
     private nonisolated(unsafe) var shouldRunLiveMasks: Bool = false
+    private nonisolated(unsafe) var isAppActiveForAnalysis: Bool = true
+    private nonisolated(unsafe) var isAnalysisSuspendedFlag: Bool = false
+
+    /// Smooth 4Hz UI publish throttle matching SwiftUI `.numericText()` cadence (prevents digit overlap smear).
+    private nonisolated static let telemetryPublishIntervalSeconds: TimeInterval = 0.25
 
     private let latestFrameStore = LatestFrameStore()
     private nonisolated(unsafe) var notificationTokens: [NSObjectProtocol] = []
     private nonisolated(unsafe) var highlightClearTask: Task<Void, Never>?
     private var lastSilentRecoveryTimestamp: TimeInterval = 0
+    private var latestCaptureSequence: UInt64 = 0
+    private var latestCommittedCaptureSequence: UInt64 = 0
 
     // MARK: - Initialization & Teardown
 
@@ -726,16 +836,147 @@ public final class CameraEngine: NSObject, ObservableObject {
         }
     }
 
+    /// Re-validates camera permission and ensures the capture session & preview renderer are running
+    /// when returning to `.active` (e.g., from Settings, Control Center, or another app) (#109 P0-8).
+    public func ensureSessionActive() {
+        let status = AVCaptureDevice.authorizationStatus(for: .video)
+        authorizationStatus = CameraAuthorizationStatus(avStatus: status)
+
+        analysisLock.lock()
+        isAppActiveForAnalysis = true
+        analysisLock.unlock()
+
+        guard status == .authorized else {
+            isSessionRunning = false
+            return
+        }
+
+        sessionQueue.async { [weak self] in
+            guard let self = self else { return }
+            guard !self.isPausedForOverlay else { return }
+
+            Task { @MainActor [weak self] in
+                self?.previewRenderer.setExternallyPaused(false)
+            }
+
+            if !self.isSessionConfigured {
+                let configured = self.configureSessionOnSessionQueue(position: self.cachedCameraPosition)
+                guard configured else { return }
+            }
+            if !self.session.isRunning {
+                self.session.startRunning()
+            }
+            let running = self.session.isRunning
+            Task { @MainActor [weak self] in
+                self?.isSessionRunning = running
+                if running {
+                    self?.isSessionInterrupted = false
+                    self?.interruptionMessage = nil
+                }
+            }
+        }
+    }
+
+    /// Suspends or resumes background 5fps GPU histogram & Vision mask analysis (e.g., while modal sheets are open) (#109 P1-17, #112 P0-B).
+    public func setAnalysisSuspended(_ suspended: Bool) {
+        analysisLock.lock()
+        isAnalysisSuspendedFlag = suspended
+        analysisLock.unlock()
+
+        if suspended {
+            previewRenderer.updateMasks(nil)
+        }
+    }
+
     /// Switches between rear multi-camera system and front-facing camera.
     public func toggleCameraPosition() {
         let target: AVCaptureDevice.Position = (cameraPosition == .back) ? .front : .back
         cameraPosition = target
+        isAEAFUserLocked = false
         previewRenderer.updateMirrored(target == .front)
 
         sessionQueue.async { [weak self] in
             guard let self = self else { return }
             self.cachedCameraPosition = target
+            self.cachedAEAFUserLocked = false
             self.reconfigureDeviceOnSessionQueue(position: target)
+        }
+    }
+
+    /// Updates active interface orientation (`portrait` / `landscapeLeft` / `landscapeRight`) so
+    /// live Metal preview, AI frames, photo capture EXIF rotation, and tap-to-focus stay 100% upright.
+    /// Defers session reconfiguration while any still capture is in flight (#112 P1-1).
+    public func updateInterfaceOrientation(_ orientation: CameraInterfaceOrientation) {
+        guard orientation != interfaceOrientation else { return }
+        interfaceOrientation = orientation
+
+        sessionQueue.async { [weak self] in
+            guard let self = self else { return }
+            self.cachedInterfaceOrientation = orientation
+            guard self.isSessionConfigured else { return }
+            if !self.inFlightPhotoCaptures.isEmpty {
+                self.pendingOrientationReconfigure = true
+                return
+            }
+            self.pendingOrientationReconfigure = false
+            self.applyRotationAnglesOnSessionQueue(alreadyInConfiguration: false)
+        }
+    }
+
+    // MARK: - Flash, Front Mirroring & Live Aspect Ratio Controls
+
+    /// Updates whether saved front-camera photos match the mirrored viewfinder preview (#109 P0-2).
+    public func setMirrorFrontCameraPhotos(_ enabled: Bool) {
+        if mirrorFrontCameraPhotos != enabled {
+            mirrorFrontCameraPhotos = enabled
+        } else {
+            syncMirrorFrontCameraPhotosToSessionQueue(enabled)
+        }
+    }
+
+    private func syncMirrorFrontCameraPhotosToSessionQueue(_ enabled: Bool) {
+        sessionQueue.async { [weak self] in
+            guard let self = self else { return }
+            self.cachedMirrorFrontPhotos = enabled
+            guard self.isSessionConfigured,
+                  let photoConnection = self.photoOutput.connection(with: .video),
+                  photoConnection.isVideoMirroringSupported else { return }
+            photoConnection.automaticallyAdjustsVideoMirroring = false
+            photoConnection.isVideoMirrored = (self.cachedCameraPosition == .front && enabled)
+        }
+    }
+
+    /// Sets photo capture flash mode (`auto`, `on`, or `off`) (#109 P0-3).
+    public func setFlashMode(_ mode: CameraFlashMode) {
+        flashMode = mode
+        sessionQueue.async { [weak self] in
+            self?.cachedFlashMode = mode
+        }
+    }
+
+    /// Cycles photo capture flash mode: `.auto` -> `.on` -> `.off` -> `.auto` (#109 P0-3).
+    public func cycleFlashMode() {
+        switch flashMode {
+        case .auto: setFlashMode(.on)
+        case .on: setFlashMode(.off)
+        case .off: setFlashMode(.auto)
+        }
+    }
+
+    /// Sets live viewfinder and non-destructive export framing aspect ratio (`4:3`, `16:9`, `1:1`) (#109 P1-13).
+    public func setCaptureAspectRatio(_ ratio: CaptureAspectRatio) {
+        captureAspectRatio = ratio
+        sessionQueue.async { [weak self] in
+            self?.cachedCaptureAspectRatio = ratio
+        }
+    }
+
+    /// Cycles live framing aspect ratio: `4:3` -> `16:9` -> `1:1` -> `4:3` (#109 P1-13).
+    public func cycleCaptureAspectRatio() {
+        switch captureAspectRatio {
+        case .ratio4x3: setCaptureAspectRatio(.ratio16x9)
+        case .ratio16x9: setCaptureAspectRatio(.ratio1x1)
+        case .ratio1x1: setCaptureAspectRatio(.ratio4x3)
         }
     }
 
@@ -886,13 +1127,17 @@ public final class CameraEngine: NSObject, ObservableObject {
     }
 
     /// Tap-to-focus and tap-to-expose at a normalized `[0, 1]` point in upright image coordinates.
+    /// Clears any prior long-press AE/AF lock and enables subject-area monitoring so AF smoothly returns
+    /// to continuous auto-focus when the camera pans or the subject moves (#109 P0-1).
     public func focusAndExpose(at normalizedPoint: CGPoint) {
         let clampedX = min(max(Double(normalizedPoint.x), 0.0), 1.0)
         let clampedY = min(max(Double(normalizedPoint.y), 0.0), 1.0)
         let viewPoint = CGPoint(x: clampedX, y: clampedY)
+        isAEAFUserLocked = false
 
         sessionQueue.async { [weak self] in
             guard let self = self, let device = self.activeDevice else { return }
+            self.cachedAEAFUserLocked = false
             let devicePoint = self.convertViewPointToDevicePoint(viewPoint)
             do {
                 try device.lockForConfiguration()
@@ -916,6 +1161,99 @@ public final class CameraEngine: NSObject, ObservableObject {
             } catch {
                 self.publishErrorOnMain("对焦测光失败：\(error.localizedDescription)")
             }
+        }
+    }
+
+    /// Long-press AE/AF lock in Metal preview view coordinates (converts through `.aspectFill` crop mapping) (#109 P0-1).
+    public func lockAEAF(at viewPoint: CGPoint, in viewSize: CGSize) {
+        let normalized = previewRenderer.viewPointToNormalizedImagePoint(viewPoint, in: viewSize)
+        lockAEAF(atNormalizedPoint: normalized)
+    }
+
+    /// Long-press AE/AF lock at a normalized `[0, 1]` upright image coordinate (#109 P0-1).
+    /// Focuses and meters once at the requested point and locks until the user taps elsewhere or calls `unlockAEAF()`.
+    public func lockAEAF(atNormalizedPoint normalizedPoint: CGPoint) {
+        let clampedX = min(max(Double(normalizedPoint.x), 0.0), 1.0)
+        let clampedY = min(max(Double(normalizedPoint.y), 0.0), 1.0)
+        let imagePoint = CGPoint(x: clampedX, y: clampedY)
+        isAEAFUserLocked = true
+
+        sessionQueue.async { [weak self] in
+            guard let self = self, let device = self.activeDevice else { return }
+            self.cachedAEAFUserLocked = true
+            let devicePoint = self.convertViewPointToDevicePoint(imagePoint)
+            do {
+                try device.lockForConfiguration()
+                defer { device.unlockForConfiguration() }
+
+                device.isSubjectAreaChangeMonitoringEnabled = false
+
+                if device.isFocusPointOfInterestSupported {
+                    device.focusPointOfInterest = devicePoint
+                    if device.isFocusModeSupported(.autoFocus) {
+                        device.focusMode = .autoFocus
+                    } else if device.isFocusModeSupported(.locked) {
+                        device.focusMode = .locked
+                    }
+                } else if device.isFocusModeSupported(.locked) {
+                    device.focusMode = .locked
+                }
+
+                if device.isExposurePointOfInterestSupported {
+                    device.exposurePointOfInterest = devicePoint
+                    if device.isExposureModeSupported(.autoExpose) {
+                        device.exposureMode = .autoExpose
+                    } else if device.isExposureModeSupported(.locked) {
+                        device.exposureMode = .locked
+                    }
+                } else if device.isExposureModeSupported(.locked) {
+                    device.exposureMode = .locked
+                }
+            } catch {
+                self.publishErrorOnMain("锁定对焦曝光失败：\(error.localizedDescription)")
+            }
+        }
+    }
+
+    /// Releases long-press AE/AF lock and smoothly restores centered continuous auto-focus & auto-exposure (#109 P0-1).
+    public func unlockAEAF() {
+        isAEAFUserLocked = false
+        sessionQueue.async { [weak self] in
+            guard let self = self else { return }
+            self.cachedAEAFUserLocked = false
+            self.resetFocusAndExposureToContinuousAutoOnSessionQueue(resetFocus: true, resetExposure: true)
+        }
+    }
+
+    private nonisolated func resetFocusAndExposureToContinuousAutoOnSessionQueue(
+        resetFocus: Bool,
+        resetExposure: Bool
+    ) {
+        guard let device = activeDevice else { return }
+        do {
+            try device.lockForConfiguration()
+            defer { device.unlockForConfiguration() }
+
+            let center = CGPoint(x: 0.5, y: 0.5)
+            if resetFocus {
+                if device.isFocusPointOfInterestSupported {
+                    device.focusPointOfInterest = center
+                }
+                if device.isFocusModeSupported(.continuousAutoFocus) {
+                    device.focusMode = .continuousAutoFocus
+                }
+            }
+            if resetExposure {
+                if device.isExposurePointOfInterestSupported {
+                    device.exposurePointOfInterest = center
+                }
+                if device.isExposureModeSupported(.continuousAutoExposure) {
+                    device.exposureMode = .continuousAutoExposure
+                }
+            }
+            device.isSubjectAreaChangeMonitoringEnabled = false
+        } catch {
+            // Non-fatal; device retains existing AF/AE state.
         }
     }
 
@@ -986,15 +1324,65 @@ public final class CameraEngine: NSObject, ObservableObject {
     }
 
     /// Applies both the hardware control command and optional live preview recipe from a `DirectorDecision`.
+    ///
+    /// Smart Zoom Guard (V2.2 Final, #111 Gate 2 #2):
+    /// - During initial framing (`isVerificationPass == false`), auto-zooms ONLY when `.zoomIn` resolves strictly
+    ///   above `currentDisplayZoom + 0.15` or `.zoomOut` resolves strictly below `currentDisplayZoom - 0.15`,
+    ///   snapping cleanly onto `capabilities.availableZoomFactors`.
+    /// - During verification passes (`isVerificationPass == true`), suppresses unsolicited zoom jumps unless
+    ///   `allowZoomOverride == true`.
     @discardableResult
     public func apply(
         directorDecision decision: DirectorDecision,
-        allowZoomOverride: Bool = false
+        allowZoomOverride: Bool = false,
+        isVerificationPass: Bool = false
     ) async -> SolvedHardwarePlan {
         let sanitized = decision.clamped()
+        let guidanceDir = sanitized.guidance?.direction
+        let isSmartZoomCue = !isVerificationPass && (guidanceDir == .zoomIn || guidanceDir == .zoomOut)
+
+        var hardware = sanitized.hardware
+        if isSmartZoomCue && hardware.zoomFactor == nil,
+           let recommendedZoom = sanitized.guidance?.recommendedZoomFactor {
+            hardware.zoomFactor = recommendedZoom
+        }
+
+        var effectiveAllowZoom = allowZoomOverride
+        if isSmartZoomCue, let requestedZoom = hardware.zoomFactor {
+            let resolvedZoom: Double
+            if !capabilities.availableZoomFactors.isEmpty {
+                let nearestOptical = capabilities.availableZoomFactors.min {
+                    abs($0 - requestedZoom) < abs($1 - requestedZoom)
+                }
+                resolvedZoom = nearestOptical ?? capabilities.clampedZoomFactor(requestedZoom)
+            } else {
+                resolvedZoom = capabilities.clampedZoomFactor(requestedZoom)
+            }
+
+            let currentDisplayZoom = telemetry.zoomFactor
+            let directionMatchesDelta: Bool
+            switch guidanceDir {
+            case .zoomIn:
+                directionMatchesDelta = resolvedZoom > currentDisplayZoom + 0.15
+            case .zoomOut:
+                directionMatchesDelta = resolvedZoom < currentDisplayZoom - 0.15
+            default:
+                directionMatchesDelta = false
+            }
+
+            if directionMatchesDelta {
+                hardware.zoomFactor = resolvedZoom
+                effectiveAllowZoom = true
+            } else if !allowZoomOverride {
+                hardware.zoomFactor = nil
+            }
+        } else if allowZoomOverride, let requestedZoom = hardware.zoomFactor {
+            hardware.zoomFactor = capabilities.clampedZoomFactor(requestedZoom)
+        }
+
         let plan = await apply(
-            hardwareCommand: sanitized.hardware,
-            allowZoomOverride: allowZoomOverride
+            hardwareCommand: hardware,
+            allowZoomOverride: effectiveAllowZoom
         )
         if let liveRecipe = sanitized.livePreviewRecipe {
             setLiveRecipe(liveRecipe, presetID: nil, intensity: 1.0)
@@ -1003,7 +1391,7 @@ public final class CameraEngine: NSObject, ObservableObject {
     }
 
     /// Restores `.continuousAutoExposure`, `.continuousAutoWhiteBalance`, `.continuousAutoFocus`,
-    /// `0.0 EV` bias, and clears virtual bokeh / AI override state.
+    /// `0.0 EV` bias, and clears virtual bokeh / AI override / AE-AF lock state.
     public func resetToAutomatic() async {
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
             sessionQueue.async { [weak self] in
@@ -1011,11 +1399,16 @@ public final class CameraEngine: NSObject, ObservableObject {
                     continuation.resume()
                     return
                 }
+                self.cachedAEAFUserLocked = false
                 if let device = self.activeDevice {
                     do {
                         try device.lockForConfiguration()
                         defer { device.unlockForConfiguration() }
 
+                        let center = CGPoint(x: 0.5, y: 0.5)
+                        if device.isExposurePointOfInterestSupported {
+                            device.exposurePointOfInterest = center
+                        }
                         if device.isExposureModeSupported(.continuousAutoExposure) {
                             device.exposureMode = .continuousAutoExposure
                         }
@@ -1025,9 +1418,13 @@ public final class CameraEngine: NSObject, ObservableObject {
                         if device.isWhiteBalanceModeSupported(.continuousAutoWhiteBalance) {
                             device.whiteBalanceMode = .continuousAutoWhiteBalance
                         }
+                        if device.isFocusPointOfInterestSupported {
+                            device.focusPointOfInterest = center
+                        }
                         if device.isFocusModeSupported(.continuousAutoFocus) {
                             device.focusMode = .continuousAutoFocus
                         }
+                        device.isSubjectAreaChangeMonitoringEnabled = false
                     } catch {
                         self.publishErrorOnMain("恢复自动测光失败：\(error.localizedDescription)")
                     }
@@ -1044,6 +1441,7 @@ public final class CameraEngine: NSObject, ObservableObject {
         }
 
         activeExposureMode = .autoWithBias
+        isAEAFUserLocked = false
         isHardwareLockedByAI = false
         lastSolvedPlan = nil
         virtualApertureBlurRadius = 0.0
@@ -1064,11 +1462,17 @@ public final class CameraEngine: NSObject, ObservableObject {
             throw CameraEngineError.sessionNotRunning
         }
 
+        latestCaptureSequence &+= 1
+        let captureSeq = latestCaptureSequence
+
         isCapturingPhoto = true
         defer { isCapturingPhoto = false }
 
         let captured = try await performSinglePhotoCapture()
-        lastCapturedPhoto = captured
+        if captureSeq >= latestCommittedCaptureSequence {
+            latestCommittedCaptureSequence = captureSeq
+            lastCapturedPhoto = captured
+        }
 
         // Consumer Autopilot silent post-capture recovery: gently glide exposure/WB back to Auto
         // so the next scene starts clean without any manual unlock button.
@@ -1111,10 +1515,15 @@ public final class CameraEngine: NSObject, ObservableObject {
 
         for index in 0..<targetCount {
             if Task.isCancelled { break }
+            latestCaptureSequence &+= 1
+            let frameSeq = latestCaptureSequence
             let frame = try await performSinglePhotoCapture(forceFastHEIFForBurst: true)
             frames.append(frame)
             burstBuffer = frames
-            lastCapturedPhoto = frame
+            if frameSeq >= latestCommittedCaptureSequence {
+                latestCommittedCaptureSequence = frameSeq
+                lastCapturedPhoto = frame
+            }
 
             if index + 1 < targetCount {
                 try? await Task.sleep(nanoseconds: safeIntervalNs)
@@ -1130,6 +1539,27 @@ public final class CameraEngine: NSObject, ObservableObject {
     /// Clears in-memory burst frames after selection to reclaim RAM promptly.
     public func clearBurstBuffer() {
         burstBuffer = []
+    }
+
+    /// Releases heavy raw image bytes (`~75MB` ProRAW) and auxiliary buffers from `lastCapturedPhoto`
+    /// once PhotoKit persistence finishes, preserving the lightweight preview thumbnail and metadata (#109 P1-18).
+    public func releaseRawDataForLastCapturedPhoto() {
+        guard let current = lastCapturedPhoto, !current.imageData.isEmpty else { return }
+        lastCapturedPhoto = CapturedPhoto(
+            id: current.id,
+            capturedAt: current.capturedAt,
+            imageData: Data(),
+            isRAW: current.isRAW,
+            isProRAW: current.isProRAW,
+            previewCGImage: current.previewCGImage,
+            exifOrientation: current.exifOrientation,
+            depthDataImage: nil,
+            semanticMasks: nil,
+            telemetry: current.telemetry,
+            capabilities: current.capabilities,
+            appliedRecipe: current.appliedRecipe,
+            virtualApertureBlurRadius: current.virtualApertureBlurRadius
+        )
     }
 
     // MARK: - Live Preview Frame Snapshot for DeepSeek AI Director & Preset Thumbnails
@@ -1304,7 +1734,7 @@ public final class CameraEngine: NSObject, ObservableObject {
                 session.addOutput(videoOutput)
             }
         }
-        configureVideoConnectionPortraitRotation()
+        configureVideoConnectionOrientation()
 
         // Photo Output (Apple ProRAW / Bayer RAW / HEIF + Depth + Portrait & Semantic Mattes)
         if !session.outputs.contains(photoOutput) {
@@ -1352,12 +1782,15 @@ public final class CameraEngine: NSObject, ObservableObject {
         telemetryLock.unlock()
 
         let effectiveFmt = resolveEffectiveCaptureFormat(requested: cachedCaptureFormat, device: device)
+        let flashSupported = photoOutput.supportedFlashModes.contains(.on)
+            || photoOutput.supportedFlashModes.contains(.auto)
 
         Task { @MainActor [weak self] in
             guard let self = self else { return }
             self.capabilities = probedCapabilities
             self.telemetry = initialTelemetry
             self.effectiveCaptureFormat = effectiveFmt
+            self.isFlashSupported = flashSupported
             if !probedCapabilities.supportsProRAW && self.captureFormat == .proRAW {
                 self.captureFormat = .heif
             }
@@ -1407,18 +1840,79 @@ public final class CameraEngine: NSObject, ObservableObject {
         return discovery.devices.first
     }
 
-    private nonisolated func configureVideoConnectionPortraitRotation() {
-        if let connection = videoOutput.connection(with: .video) {
-            if connection.isVideoRotationAngleSupported(90) {
-                connection.videoRotationAngle = 90
+    private nonisolated func configureVideoConnectionOrientation() {
+        applyRotationAnglesOnSessionQueue(alreadyInConfiguration: true)
+    }
+
+    /// Computes exact clockwise `AVCaptureConnection.videoRotationAngle` for rear and front iPhone sensors
+    /// across `.portrait`, `.landscapeRight` (Dynamic Island left / USB-C right), and `.landscapeLeft`.
+    private nonisolated static func videoRotationAngle(
+        for orientation: CameraInterfaceOrientation,
+        position: AVCaptureDevice.Position
+    ) -> CGFloat {
+        switch (position, orientation) {
+        case (.front, .portrait):
+            return 90.0
+        case (.front, .landscapeRight):
+            return 180.0
+        case (.front, .landscapeLeft):
+            return 0.0
+        case (_, .portrait):
+            return 90.0
+        case (_, .landscapeRight):
+            return 0.0
+        case (_, .landscapeLeft):
+            return 180.0
+        }
+    }
+
+    /// Applies exact upright rotation angles to BOTH `videoOutput` and `photoOutput` connections on `sessionQueue`.
+    private nonisolated func applyRotationAnglesOnSessionQueue(alreadyInConfiguration: Bool) {
+        let targetAngle = Self.videoRotationAngle(
+            for: cachedInterfaceOrientation,
+            position: cachedCameraPosition
+        )
+
+        let videoConn = videoOutput.connection(with: .video)
+        let photoConn = photoOutput.connection(with: .video)
+        let videoNeedsChange = videoConn.map { abs($0.videoRotationAngle - targetAngle) > 0.5 } ?? false
+        let photoNeedsChange = photoConn.map { abs($0.videoRotationAngle - targetAngle) > 0.5 } ?? false
+
+        let shouldWrapConfig = !alreadyInConfiguration && (videoNeedsChange || photoNeedsChange)
+        if shouldWrapConfig {
+            session.beginConfiguration()
+        }
+        defer {
+            if shouldWrapConfig {
+                session.commitConfiguration()
             }
         }
-        if let photoConnection = photoOutput.connection(with: .video) {
-            if photoConnection.isVideoRotationAngleSupported(90) {
-                photoConnection.videoRotationAngle = 90
+
+        if let videoConnection = videoConn {
+            if videoConnection.isVideoRotationAngleSupported(targetAngle) {
+                if abs(videoConnection.videoRotationAngle - targetAngle) > 0.5 {
+                    videoConnection.videoRotationAngle = targetAngle
+                }
+                appliedVideoRotationAngle = targetAngle
+            } else if videoConnection.isVideoRotationAngleSupported(90.0) {
+                videoConnection.videoRotationAngle = 90.0
+                appliedVideoRotationAngle = 90.0
+            }
+        } else {
+            appliedVideoRotationAngle = targetAngle
+        }
+
+        if let photoConnection = photoConn {
+            if photoConnection.isVideoRotationAngleSupported(targetAngle) {
+                if abs(photoConnection.videoRotationAngle - targetAngle) > 0.5 {
+                    photoConnection.videoRotationAngle = targetAngle
+                }
+            } else if photoConnection.isVideoRotationAngleSupported(90.0) {
+                photoConnection.videoRotationAngle = 90.0
             }
             if photoConnection.isVideoMirroringSupported {
-                photoConnection.isVideoMirrored = (cachedCameraPosition == .front)
+                photoConnection.automaticallyAdjustsVideoMirroring = false
+                photoConnection.isVideoMirrored = (cachedCameraPosition == .front && cachedMirrorFrontPhotos)
             }
         }
     }
@@ -1632,14 +2126,20 @@ public final class CameraEngine: NSObject, ObservableObject {
             try device.lockForConfiguration()
             defer { device.unlockForConfiguration() }
 
-            // 1. Zoom factor (P0-2 fix: cancel active ramp + clamp against maxAvailableVideoZoomFactor)
+            // 1. Zoom factor (P0-2 fix: cancel active ramp + clamp against maxAvailableVideoZoomFactor;
+            //    use smooth animated ramp on larger focal-length jumps such as AI Smart Zoom 1x -> 2x).
             if let targetDisplayZoom = plan.zoomFactor {
                 let rawZoom = clampRawZoom(targetDisplayZoom * getMainCameraRawZoomFactor(), for: device)
-                if abs(Double(device.videoZoomFactor) - Double(rawZoom)) > 0.01 {
+                let zoomDelta = abs(Double(device.videoZoomFactor) - Double(rawZoom))
+                if zoomDelta > 0.01 {
                     if device.isRampingVideoZoom {
                         device.cancelVideoZoomRamp()
                     }
-                    device.videoZoomFactor = rawZoom
+                    if zoomDelta > 0.15 {
+                        device.ramp(toVideoZoomFactor: rawZoom, withRate: 8.0)
+                    } else {
+                        device.videoZoomFactor = rawZoom
+                    }
                 }
             }
 
@@ -1732,6 +2232,17 @@ public final class CameraEngine: NSObject, ObservableObject {
             } else {
                 device.videoZoomFactor = rawZoom
             }
+
+            // P0-1 fix: zooming to a new focal length should restore continuous auto-focus unless user explicitly locked AE/AF.
+            if !cachedAEAFUserLocked,
+               device.focusMode != .continuousAutoFocus,
+               device.isFocusModeSupported(.continuousAutoFocus) {
+                if device.isFocusPointOfInterestSupported {
+                    device.focusPointOfInterest = CGPoint(x: 0.5, y: 0.5)
+                }
+                device.focusMode = .continuousAutoFocus
+                device.isSubjectAreaChangeMonitoringEnabled = false
+            }
         } catch {
             publishErrorOnMain("调节变焦失败：\(error.localizedDescription)")
         }
@@ -1768,14 +2279,27 @@ public final class CameraEngine: NSObject, ObservableObject {
         )
     }
 
-    /// Maps normalized upright portrait image coordinates (top-left origin) to sensor coordinates.
+    /// Maps normalized upright image coordinates (top-left origin) back into native landscape sensor
+    /// coordinates across all 4 rotation angles (`0°`, `90°`, `180°`, `270°`) for both rear & front cameras.
     private nonisolated func convertViewPointToDevicePoint(_ viewPoint: CGPoint) -> CGPoint {
         let x = min(max(viewPoint.x, 0.0), 1.0)
         let y = min(max(viewPoint.y, 0.0), 1.0)
-        if cachedCameraPosition == .front {
-            return CGPoint(x: y, y: x)
+        // Undo horizontal preview mirroring on front camera before inverting clockwise rotation.
+        let u = (cachedCameraPosition == .front) ? (1.0 - x) : x
+        let v = y
+        let normalizedAngle = Int(appliedVideoRotationAngle.rounded()) % 360
+        switch normalizedAngle {
+        case 0:
+            return CGPoint(x: u, y: v)
+        case 90:
+            return CGPoint(x: v, y: 1.0 - u)
+        case 180:
+            return CGPoint(x: 1.0 - u, y: 1.0 - v)
+        case 270:
+            return CGPoint(x: 1.0 - v, y: u)
+        default:
+            return CGPoint(x: v, y: 1.0 - u)
         }
-        return CGPoint(x: y, y: 1.0 - x)
     }
 
     // MARK: - Single Photo Capture Plumbing
@@ -1793,25 +2317,41 @@ public final class CameraEngine: NSObject, ObservableObject {
                 }
 
                 let desiredFormat: CapturePhotoFormat = forceFastHEIFForBurst ? .heif : self.cachedCaptureFormat
-                let settingsResult = self.makePhotoSettings(for: desiredFormat, device: device)
+                let settingsResult = self.makePhotoSettings(
+                    for: desiredFormat,
+                    device: device,
+                    allowFlash: !forceFastHEIFForBurst
+                )
                 let settings = settingsResult.settings
 
-                // P1-5 fix: use AVCaptureDevice.RotationCoordinator for dynamic horizon-level capture angle
-                // AND mirror front-camera photo captures to match mirrored live preview!
+                // P1-5 & V2.2 Landscape fix: prefer RotationCoordinator's hardware-exact gravity capture angle,
+                // falling back to exact interfaceOrientation angle, and safely mirror front-camera captures (#109 P0-2)!
                 if let photoConnection = self.photoOutput.connection(with: .video) {
-                    let targetAngle = self.rotationCoordinator?.videoRotationAngleForHorizonLevelCapture ?? 90.0
+                    let fallbackAngle = Self.videoRotationAngle(
+                        for: self.cachedInterfaceOrientation,
+                        position: self.cachedCameraPosition
+                    )
+                    let targetAngle = self.rotationCoordinator?.videoRotationAngleForHorizonLevelCapture ?? fallbackAngle
                     if photoConnection.isVideoRotationAngleSupported(targetAngle) {
                         photoConnection.videoRotationAngle = targetAngle
-                    } else if photoConnection.isVideoRotationAngleSupported(90) {
-                        photoConnection.videoRotationAngle = 90
+                    } else if photoConnection.isVideoRotationAngleSupported(fallbackAngle) {
+                        photoConnection.videoRotationAngle = fallbackAngle
                     }
                     if photoConnection.isVideoMirroringSupported {
-                        photoConnection.isVideoMirrored = (self.cachedCameraPosition == .front)
+                        photoConnection.automaticallyAdjustsVideoMirroring = false
+                        photoConnection.isVideoMirrored = (self.cachedCameraPosition == .front && self.cachedMirrorFrontPhotos)
                     }
                 }
 
                 let caps = self.buildCapabilityProfile(for: device)
                 let telemetrySnapshot = self.snapshotHardwareTelemetry(from: device, capabilities: caps)
+
+                var captureRecipe = self.cachedRecipe
+                if self.cachedCaptureAspectRatio != .ratio4x3 {
+                    captureRecipe.geometry.aspectRatio = self.cachedCaptureAspectRatio.exportAspectRatioPreset(
+                        for: self.cachedInterfaceOrientation
+                    )
+                }
 
                 let engine = self
                 let adapter = PhotoCaptureDelegateAdapter(
@@ -1821,12 +2361,18 @@ public final class CameraEngine: NSObject, ObservableObject {
                     gradingEngine: engine.gradingEngine,
                     telemetrySnapshot: telemetrySnapshot,
                     capabilitySnapshot: caps,
-                    recipeSnapshot: engine.cachedRecipe,
+                    recipeSnapshot: captureRecipe,
                     virtualBlurSnapshot: engine.cachedVirtualBlurRadius
                 ) { [weak engine] finishedID, result in
                     if let activeEngine = engine {
                         activeEngine.sessionQueue.async {
                             activeEngine.inFlightPhotoCaptures.removeValue(forKey: finishedID)
+                            if activeEngine.inFlightPhotoCaptures.isEmpty && activeEngine.pendingOrientationReconfigure {
+                                activeEngine.pendingOrientationReconfigure = false
+                                if activeEngine.isSessionConfigured {
+                                    activeEngine.applyRotationAnglesOnSessionQueue(alreadyInConfiguration: false)
+                                }
+                            }
                         }
                     }
                     continuation.resume(with: result)
@@ -1874,7 +2420,8 @@ public final class CameraEngine: NSObject, ObservableObject {
 
     private nonisolated func makePhotoSettings(
         for format: CapturePhotoFormat,
-        device: AVCaptureDevice
+        device: AVCaptureDevice,
+        allowFlash: Bool = true
     ) -> (settings: AVCapturePhotoSettings, isRAW: Bool, isProRAW: Bool) {
         let supportedDimensions = device.activeFormat.supportedMaxPhotoDimensions
         let isMaxPhotoDimValid = supportedDimensions.contains(where: {
@@ -1893,6 +2440,7 @@ public final class CameraEngine: NSObject, ObservableObject {
             if isMaxPhotoDimValid {
                 settings.maxPhotoDimensions = photoOutput.maxPhotoDimensions
             }
+            applyConfiguredFlashMode(to: settings, allowFlash: allowFlash)
             attachThumbnailPreviewFormat(to: settings)
             return (settings, true, true)
         }
@@ -1906,6 +2454,7 @@ public final class CameraEngine: NSObject, ObservableObject {
            }) {
             let settings = AVCapturePhotoSettings(rawPixelFormatType: bayerRAWFormat)
             settings.photoQualityPrioritization = .speed
+            applyConfiguredFlashMode(to: settings, allowFlash: allowFlash)
             attachThumbnailPreviewFormat(to: settings)
             return (settings, true, false)
         }
@@ -1919,6 +2468,7 @@ public final class CameraEngine: NSObject, ObservableObject {
         }
 
         settings.photoQualityPrioritization = .quality
+        applyConfiguredFlashMode(to: settings, allowFlash: allowFlash)
         attachThumbnailPreviewFormat(to: settings)
 
         if photoOutput.isDepthDataDeliveryEnabled {
@@ -1937,6 +2487,18 @@ public final class CameraEngine: NSObject, ObservableObject {
         }
 
         return (settings, false, false)
+    }
+
+    private nonisolated func applyConfiguredFlashMode(
+        to settings: AVCapturePhotoSettings,
+        allowFlash: Bool
+    ) {
+        let desired: AVCaptureDevice.FlashMode = allowFlash ? cachedFlashMode.avFlashMode : .off
+        if photoOutput.supportedFlashModes.contains(desired) {
+            settings.flashMode = desired
+        } else if photoOutput.supportedFlashModes.contains(.off) {
+            settings.flashMode = .off
+        }
     }
 
     private nonisolated func attachThumbnailPreviewFormat(to settings: AVCapturePhotoSettings) {
@@ -2009,7 +2571,7 @@ public final class CameraEngine: NSObject, ObservableObject {
     private nonisolated func handleDeviceTelemetryMutation(_ device: AVCaptureDevice) {
         let now = ProcessInfo.processInfo.systemUptime
         telemetryLock.lock()
-        let shouldPublish = (now - lastTelemetryPublishTime) >= (1.0 / 12.0)
+        let shouldPublish = (now - lastTelemetryPublishTime) >= Self.telemetryPublishIntervalSeconds
         if shouldPublish {
             lastTelemetryPublishTime = now
         }
@@ -2193,7 +2755,82 @@ public final class CameraEngine: NSObject, ObservableObject {
             }
         }
 
-        notificationTokens = [thermalToken, interruptedToken, endedToken, runtimeErrorToken]
+        #if os(iOS)
+        let subjectAreaDidChangeName = AVCaptureDevice.subjectAreaDidChangeNotification
+        #else
+        let subjectAreaDidChangeName = Notification.Name("AVCaptureDeviceSubjectAreaDidChangeNotification")
+        #endif
+        let subjectAreaToken = center.addObserver(
+            forName: subjectAreaDidChangeName,
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            guard let self = self else { return }
+            self.sessionQueue.async { [weak self] in
+                guard let self = self, !self.cachedAEAFUserLocked else { return }
+                self.telemetryLock.lock()
+                let manualExp = self.lockedIsManualExposure
+                self.telemetryLock.unlock()
+                self.resetFocusAndExposureToContinuousAutoOnSessionQueue(
+                    resetFocus: true,
+                    resetExposure: !manualExp
+                )
+            }
+        }
+
+        #if canImport(UIKit)
+        let willResignName = UIApplication.willResignActiveNotification
+        let didBackgroundName = UIApplication.didEnterBackgroundNotification
+        let didBecomeActiveName = UIApplication.didBecomeActiveNotification
+        #else
+        let willResignName = Notification.Name("UIApplicationWillResignActiveNotification")
+        let didBackgroundName = Notification.Name("UIApplicationDidEnterBackgroundNotification")
+        let didBecomeActiveName = Notification.Name("UIApplicationDidBecomeActiveNotification")
+        #endif
+
+        let willResignToken = center.addObserver(
+            forName: willResignName,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            guard let self = self else { return }
+            self.analysisLock.lock()
+            self.isAppActiveForAnalysis = false
+            self.analysisLock.unlock()
+        }
+
+        let didBackgroundToken = center.addObserver(
+            forName: didBackgroundName,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            guard let self = self else { return }
+            self.analysisLock.lock()
+            self.isAppActiveForAnalysis = false
+            self.analysisLock.unlock()
+        }
+
+        let didBecomeActiveToken = center.addObserver(
+            forName: didBecomeActiveName,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            guard let self = self else { return }
+            self.analysisLock.lock()
+            self.isAppActiveForAnalysis = true
+            self.analysisLock.unlock()
+        }
+
+        notificationTokens = [
+            thermalToken,
+            interruptedToken,
+            endedToken,
+            runtimeErrorToken,
+            subjectAreaToken,
+            willResignToken,
+            didBackgroundToken,
+            didBecomeActiveToken
+        ]
     }
 
     private func handleThermalStateChange(_ state: ProcessInfo.ThermalState) {
@@ -2234,6 +2871,32 @@ public final class CameraEngine: NSObject, ObservableObject {
     private func handleSessionRuntimeError(_ error: AVError?) {
         if let error = error {
             lastErrorMessage = "相机会话异常：\(error.localizedDescription)"
+        }
+        // P0-8 fix: on mediaServicesWereReset, rebuild AVCaptureSession inputs/outputs from scratch.
+        #if os(iOS)
+        let isMediaServicesReset = (error?.code == .mediaServicesWereReset)
+        #else
+        let isMediaServicesReset = (error?.errorCode == -11819)
+        #endif
+        if isMediaServicesReset {
+            sessionQueue.async { [weak self] in
+                guard let self = self else { return }
+                self.detachKVOObservers()
+                self.isSessionConfigured = false
+                guard !self.isPausedForOverlay else { return }
+                if self.configureSessionOnSessionQueue(position: self.cachedCameraPosition) {
+                    self.session.startRunning()
+                }
+                let running = self.session.isRunning
+                Task { @MainActor [weak self] in
+                    self?.isSessionRunning = running
+                    if running {
+                        self?.isSessionInterrupted = false
+                        self?.interruptionMessage = nil
+                    }
+                }
+            }
+            return
         }
         restartSessionIfNeeded()
     }
@@ -2292,13 +2955,15 @@ extension CameraEngine: AVCaptureVideoDataOutputSampleBufferDelegate {
         latestFrameStore.store(pixelBuffer)
         previewRenderer.enqueueFrame(pixelBuffer)
 
-        // 2. Throttled 5fps (2fps under moderate thermal load, disabled under severe) Histogram + Vision masks.
+        // 2. Throttled 5fps (2fps under moderate thermal load, disabled under severe/background/suspended) Histogram + Vision masks (#112 P0-B).
         let now = ProcessInfo.processInfo.systemUptime
         analysisLock.lock()
         let tier = currentThermalTier
         let minInterval: TimeInterval = (tier == .none) ? 0.20 : 0.50
         let runMasks = shouldRunLiveMasks && (tier == .none)
-        let shouldDispatch = (tier < .severe)
+        let shouldDispatch = isAppActiveForAnalysis
+            && !isAnalysisSuspendedFlag
+            && (tier < .severe)
             && !isAnalysisInFlight
             && ((now - lastAnalysisTimestamp) >= minInterval)
 
@@ -2318,6 +2983,12 @@ extension CameraEngine: AVCaptureVideoDataOutputSampleBufferDelegate {
                 self.isAnalysisInFlight = false
                 self.analysisLock.unlock()
             }
+
+            // Re-verify active foreground state immediately before GPU work to guarantee zero background Metal crashes (#112 P0-B).
+            self.analysisLock.lock()
+            let canRunGPUWork = self.isAppActiveForAnalysis && !self.isAnalysisSuspendedFlag && self.currentThermalTier < .severe
+            self.analysisLock.unlock()
+            guard canRunGPUWork else { return }
 
             let stats = autoreleasepool {
                 self.histogramAnalyzer.analyze(pixelBuffer: bufferBox.pixelBuffer)
@@ -2346,15 +3017,20 @@ extension CameraEngine: AVCaptureVideoDataOutputSampleBufferDelegate {
             self.telemetryLock.unlock()
 
             if runMasks {
-                let masks = autoreleasepool {
-                    let ciImage = CIImage(cvPixelBuffer: bufferBox.pixelBuffer)
-                    return self.visionMaskEngine.extractMasks(
-                        from: ciImage,
-                        mode: .automatic,
-                        featherRadius: 3.0
-                    )
+                self.analysisLock.lock()
+                let stillActiveForMasks = self.isAppActiveForAnalysis && !self.isAnalysisSuspendedFlag && self.currentThermalTier == .none
+                self.analysisLock.unlock()
+                if stillActiveForMasks {
+                    let masks = autoreleasepool {
+                        let ciImage = CIImage(cvPixelBuffer: bufferBox.pixelBuffer)
+                        return self.visionMaskEngine.extractMasks(
+                            from: ciImage,
+                            mode: .automatic,
+                            featherRadius: 3.0
+                        )
+                    }
+                    self.previewRenderer.updateMasks(masks.isEmpty ? nil : masks)
                 }
-                self.previewRenderer.updateMasks(masks.isEmpty ? nil : masks)
             }
 
             let ambientShifted = self.computeAmbientLightShift(
@@ -2364,10 +3040,20 @@ extension CameraEngine: AVCaptureVideoDataOutputSampleBufferDelegate {
                 exposureOffset: updatedTelemetry.exposureTargetOffset
             )
 
+            let publishNow = ProcessInfo.processInfo.systemUptime
+            self.telemetryLock.lock()
+            let shouldPublishTelemetry = (publishNow - self.lastTelemetryPublishTime) >= Self.telemetryPublishIntervalSeconds
+            if shouldPublishTelemetry {
+                self.lastTelemetryPublishTime = publishNow
+            }
+            self.telemetryLock.unlock()
+
             Task { @MainActor [weak self] in
                 guard let self = self else { return }
                 self.histogramStats = stats
-                self.telemetry = updatedTelemetry
+                if shouldPublishTelemetry {
+                    self.telemetry = updatedTelemetry
+                }
                 if ambientShifted && self.isSilentAutoRecoveryEnabled {
                     self.isAmbientLightChangedWarning = false
                     self.triggerSilentAmbientRecoveryIfNeeded()

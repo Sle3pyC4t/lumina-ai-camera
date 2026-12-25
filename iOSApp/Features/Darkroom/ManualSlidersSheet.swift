@@ -121,7 +121,9 @@ public struct ManualSlidersSheet: View {
                     onCommitChange?()
                 }
                 .font(.caption.weight(.medium))
-                .foregroundStyle(.white.opacity(0.65))
+                .foregroundStyle(.white.opacity(0.68))
+                .frame(minWidth: 44, minHeight: 44)
+                .contentShape(Rectangle())
             }
 
             RecipeSliderRow(
@@ -216,11 +218,13 @@ public struct ManualSlidersSheet: View {
                         }
                         .foregroundStyle(selectedTab == tab ? .black : .white.opacity(0.8))
                         .padding(.horizontal, 12)
-                        .padding(.vertical, 7)
+                        .padding(.vertical, 8)
                         .background(
                             selectedTab == tab ? Color("AccentColor") : Color.white.opacity(0.10),
                             in: Capsule()
                         )
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                 }
@@ -243,6 +247,8 @@ public struct ManualSlidersSheet: View {
             }
             .font(.caption.weight(.medium))
             .foregroundStyle(Color("AccentColor"))
+            .frame(minWidth: 44, minHeight: 44)
+            .contentShape(Rectangle())
 
             Button("全部归零") {
                 onEditingBegan?()
@@ -250,8 +256,10 @@ public struct ManualSlidersSheet: View {
                 onCommitChange?()
             }
             .font(.caption.weight(.medium))
-            .foregroundStyle(.white.opacity(0.65))
-            .padding(.leading, 10)
+            .foregroundStyle(.white.opacity(0.68))
+            .frame(minWidth: 44, minHeight: 44)
+            .contentShape(Rectangle())
+            .padding(.leading, 4)
         }
     }
 
@@ -306,6 +314,17 @@ public struct ManualSlidersSheet: View {
 
     private var filmControls: some View {
         VStack(spacing: 14) {
+            if recipe.film.lutID != nil {
+                RecipeSliderRow(
+                    title: "滤镜强度",
+                    value: $recipe.film.lutIntensity,
+                    range: 0.0...1.0,
+                    neutral: 1.0,
+                    format: unsignedPercent,
+                    onEditingBegan: onEditingBegan,
+                    onEditingEnded: onCommitChange
+                )
+            }
             RecipeSliderRow(title: "胶片颗粒", value: $recipe.film.grainAmount, range: 0.0...1.0, neutral: 0.0, format: unsignedPercent, onEditingBegan: onEditingBegan, onEditingEnded: onCommitChange)
             RecipeSliderRow(title: "颗粒粒径", value: $recipe.film.grainSize, range: 0.5...3.0, neutral: 1.0, format: { String(format: "%.2fx", $0) }, onEditingBegan: onEditingBegan, onEditingEnded: onCommitChange)
             RecipeSliderRow(title: "高光柔晕", value: $recipe.film.halationAmount, range: 0.0...1.0, neutral: 0.0, format: unsignedPercent, onEditingBegan: onEditingBegan, onEditingEnded: onCommitChange)
@@ -333,7 +352,15 @@ public struct ManualSlidersSheet: View {
             RecipeSliderRow(title: "主体亮度", value: $recipe.local.subjectExposure, range: -2.0...2.0, neutral: 0.0, format: { String(format: "%+.2f EV", $0) }, onEditingBegan: onEditingBegan, onEditingEnded: onCommitChange)
             RecipeSliderRow(title: "主体暖度", value: $recipe.local.subjectWarmth, range: -1500.0...1500.0, neutral: 0.0, format: { String(format: "%+.0f K", $0) }, onEditingBegan: onEditingBegan, onEditingEnded: onCommitChange)
             RecipeSliderRow(title: "背景亮度", value: $recipe.local.backgroundExposure, range: -2.5...2.0, neutral: 0.0, format: { String(format: "%+.2f EV", $0) }, onEditingBegan: onEditingBegan, onEditingEnded: onCommitChange)
-            RecipeSliderRow(title: "背景虚化", value: $recipe.local.backgroundBlurRadius, range: 0.0...30.0, neutral: 0.0, format: { String(format: "%.1f px", $0) }, onEditingBegan: onEditingBegan, onEditingEnded: onCommitChange)
+            RecipeSliderRow(
+                title: "背景虚化",
+                value: $recipe.local.backgroundBlurRadius,
+                range: 0.0...30.0,
+                neutral: 0.0,
+                format: { $0 < 0.5 ? "关" : String(format: "%.0f%%", ($0 / 30.0) * 100.0) },
+                onEditingBegan: onEditingBegan,
+                onEditingEnded: onCommitChange
+            )
             RecipeSliderRow(title: "天空亮度", value: $recipe.local.skyExposure, range: -2.5...2.0, neutral: 0.0, format: { String(format: "%+.2f EV", $0) }, onEditingBegan: onEditingBegan, onEditingEnded: onCommitChange)
             RecipeSliderRow(title: "天空色彩", value: $recipe.local.skySaturation, range: -1.0...1.0, neutral: 0.0, format: signedPercent, onEditingBegan: onEditingBegan, onEditingEnded: onCommitChange)
         }

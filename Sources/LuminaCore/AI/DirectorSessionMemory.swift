@@ -14,6 +14,8 @@ public struct DirectorSessionTurn: Codable, Equatable, Hashable, Sendable {
     public let userIntent: String?
     public let evBias: Float?
     public let kelvin: Float?
+    public let defects: [String]
+    public let zoomFactor: Double?
 
     public init(
         timestamp: Date = Date(),
@@ -25,7 +27,9 @@ public struct DirectorSessionTurn: Codable, Equatable, Hashable, Sendable {
         isAligned: Bool,
         userIntent: String? = nil,
         evBias: Float? = nil,
-        kelvin: Float? = nil
+        kelvin: Float? = nil,
+        defects: [String] = [],
+        zoomFactor: Double? = nil
     ) {
         self.timestamp = timestamp
         self.sceneType = sceneType
@@ -37,6 +41,10 @@ public struct DirectorSessionTurn: Codable, Equatable, Hashable, Sendable {
         self.userIntent = userIntent
         self.evBias = evBias
         self.kelvin = kelvin
+        self.defects = defects
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        self.zoomFactor = zoomFactor.flatMap { ($0.isFinite && $0 > 0) ? $0 : nil }
     }
 }
 
@@ -84,6 +92,13 @@ public struct DirectorSessionSnapshot: Codable, Equatable, Hashable, Sendable {
                     "score=\(turn.compositionScore)",
                     "aligned=\(turn.isAligned)"
                 ]
+                if !turn.defects.isEmpty {
+                    let quotedDefects = turn.defects.map { "\"\($0)\"" }.joined(separator: ", ")
+                    parts.append("defects=[\(quotedDefects)]")
+                }
+                if let zoom = turn.zoomFactor {
+                    parts.append(String(format: "zoom=%.1fx", zoom))
+                }
                 if let evBias = turn.evBias {
                     parts.append(String(format: "evBias=%.2f", evBias))
                 }
@@ -105,14 +120,18 @@ public struct DirectorSessionSnapshot: Codable, Equatable, Hashable, Sendable {
 /// Sliding-window short-term session memory and deterministic anti-flip-flop dampener
 /// for the real-time viewfinder AI director.
 ///
-/// Stores up to `maxTurns` text-only turns (zero images) with automatic TTL expiration
-/// (`90s` for framing turns, `180s` for active spoken/text style preferences) and converts
-/// rapid opposite-direction oscillations (`< 10s`) into calm aligned lock-ins.
+/// Stores up to `maxTurns` text-only turns (zero images, including spotted `defects` and `zoomFactor`)
+/// with automatic TTL expiration (`90s` for framing turns, `180s` for active spoken/text preferences):
+/// - Enforces a dedicated `12s` opposite-zoom cooldown (`.zoomIn <-> .zoomOut`) regardless of `defects`
+///   to prevent mechanical lens ping-ponging.
+/// - Dampens `< 10s` same-scene opposite-direction oscillations when no active defects remain (or
+///   on `verificationRound >= 2`), cleanly clearing defects and setting a matching aligned subtitle.
 public struct DirectorSessionMemory: Sendable, Equatable {
     public let maxTurns: Int
     public let turnExpirationSeconds: TimeInterval
     public let preferenceExpirationSeconds: TimeInterval
     public let flipFlopWindowSeconds: TimeInterval
+    public let zoomCooldownSeconds: TimeInterval
     public let flipFlopLockScoreThreshold: Int
 
     private var turns: [DirectorSessionTurn] = []
@@ -124,12 +143,14 @@ public struct DirectorSessionMemory: Sendable, Equatable {
         turnExpirationSeconds: TimeInterval = 90.0,
         preferenceExpirationSeconds: TimeInterval = 180.0,
         flipFlopWindowSeconds: TimeInterval = 10.0,
+        zoomCooldownSeconds: TimeInterval = 12.0,
         flipFlopLockScoreThreshold: Int = 76
     ) {
         self.maxTurns = max(1, maxTurns)
         self.turnExpirationSeconds = max(1.0, turnExpirationSeconds)
         self.preferenceExpirationSeconds = max(1.0, preferenceExpirationSeconds)
         self.flipFlopWindowSeconds = max(0.0, flipFlopWindowSeconds)
+        self.zoomCooldownSeconds = max(0.0, zoomCooldownSeconds)
         self.flipFlopLockScoreThreshold = min(max(flipFlopLockScoreThreshold, 0), 100)
     }
 
@@ -163,7 +184,7 @@ public struct DirectorSessionMemory: Sendable, Equatable {
         return snapshot(now: now)
     }
 
-    /// Records a completed director decision and optional user voice/text intent.
+    /// Records a completed director decision (including spotted defects & zoom factor) and optional user intent.
     public mutating func record(
         decision: DirectorDecision,
         userIntent: String? = nil,
@@ -182,7 +203,7 @@ public struct DirectorSessionMemory: Sendable, Equatable {
         let guidance = clamped.guidance
         let direction = guidance?.direction ?? .holdStill
         let amount = guidance?.amount ?? .none
-        let isAligned = guidance?.isAligned ?? (clamped.compositionScore >= 82)
+        let isAligned = guidance?.isAligned ?? (clamped.defects.isEmpty && clamped.compositionScore >= 88)
         let shortLabel: String
         if let guidanceLabel = guidance?.shortLabel, !guidanceLabel.isEmpty {
             shortLabel = guidanceLabel
@@ -191,6 +212,8 @@ public struct DirectorSessionMemory: Sendable, Equatable {
         } else {
             shortLabel = direction.defaultShortLabel
         }
+
+        let recordedZoom = guidance?.recommendedZoomFactor ?? clamped.hardware.zoomFactor
 
         let turn = DirectorSessionTurn(
             timestamp: now,
@@ -202,7 +225,9 @@ public struct DirectorSessionMemory: Sendable, Equatable {
             isAligned: isAligned,
             userIntent: normalizedIntent,
             evBias: clamped.hardware.evBias,
-            kelvin: clamped.hardware.whiteBalanceKelvin
+            kelvin: clamped.hardware.whiteBalanceKelvin,
+            defects: clamped.defects,
+            zoomFactor: recordedZoom
         )
 
         turns.append(turn)
@@ -226,18 +251,15 @@ public struct DirectorSessionMemory: Sendable, Equatable {
         }
     }
 
-    // MARK: - Anti-Contradiction / Flip-Flop Dampener
+    // MARK: - Anti-Contradiction / Flip-Flop & Zoom Ping-Pong Dampener
 
-    /// Deterministically prevents rapid back-to-back opposite-direction ping-ponging.
-    ///
-    /// If the most recent turn occurred less than `flipFlopWindowSeconds` (default `10s`) ago,
-    /// recommended the exact opposite direction (`left<->right`, `up/tiltUp<->down/tiltDown`,
-    /// `levelLeft<->levelRight`, `closer<->back`), and the new decision is NOT a gross `.large`
-    /// overshoot (`amount == .small` or `compositionScore >= 76`), converts the oscillation into
-    /// a clean aligned lock-in (`holdStill` / `.none` / `isAligned: true` / `"完美"`).
+    /// Deterministically prevents mechanical lens ping-pong (`12s` opposite-zoom cooldown regardless
+    /// of defects) and same-scene rapid opposite-direction oscillations (`< 10s`) WITHOUT falsely
+    /// stamping a new scene or active defects (before round 2) as `"完美"`.
     public func stabilize(
         decision: DirectorDecision,
-        now: Date = Date()
+        now: Date = Date(),
+        verificationRound: Int = 0
     ) -> DirectorDecision {
         let normalized = decision.clamped()
         guard var guidance = normalized.guidance,
@@ -246,7 +268,45 @@ public struct DirectorSessionMemory: Sendable, Equatable {
             return normalized
         }
 
+        // 1. Dedicated 12-second opposite-zoom cooldown (applies REGARDLESS of `defects` & scene tag
+        //    to prevent infinite 1x -> 2x -> 0.5x mechanical lens ping-pong!).
+        if guidance.direction == .zoomIn || guidance.direction == .zoomOut {
+            if let recentZoomTurn = turns.reversed().first(where: { $0.direction == .zoomIn || $0.direction == .zoomOut }) {
+                let zoomElapsed = now.timeIntervalSince(recentZoomTurn.timestamp)
+                if zoomElapsed >= 0,
+                   zoomElapsed <= turnExpirationSeconds,
+                   zoomElapsed < zoomCooldownSeconds,
+                   Self.areOppositeZoomDirections(recentZoomTurn.direction, guidance.direction) {
+                    var stabilized = normalized
+                    stabilized.hardware.zoomFactor = nil
+                    guidance.recommendedZoomFactor = nil
+
+                    if normalized.defects.isEmpty || verificationRound >= 2 {
+                        return makeCleanAligned(from: stabilized, guidance: guidance)
+                    } else {
+                        // Convert blocked zoom ping-pong into a non-zooming step cue without touching lenses.
+                        let nonZoomDirection: MoveDirection = (guidance.direction == .zoomIn) ? .closer : .back
+                        guidance.direction = nonZoomDirection
+                        guidance.shortLabel = nonZoomDirection.defaultShortLabel
+                        stabilized.guidance = guidance.clamped()
+                        stabilized.tip = nonZoomDirection.defaultShortLabel
+                        return stabilized
+                    }
+                }
+            }
+        }
+
+        // 2. V2.2 Anti-Sycophant Guard: never rubber-stamp active defects as "完美" before round 2.
+        guard normalized.defects.isEmpty || verificationRound >= 2 else {
+            return normalized
+        }
+
         guard let lastTurn = turns.last else {
+            return normalized
+        }
+
+        // 3. Scene-Change Guard: never falsely lock in a brand-new scene as "完美".
+        guard Self.sameScene(lastTurn.sceneType, normalized.sceneType) else {
             return normalized
         }
 
@@ -267,18 +327,7 @@ public struct DirectorSessionMemory: Sendable, Equatable {
             return normalized
         }
 
-        guidance.direction = .holdStill
-        guidance.amount = .none
-        guidance.pitchDeltaDegrees = 0.0
-        guidance.rollDeltaDegrees = 0.0
-        guidance.yawDeltaDegrees = 0.0
-        guidance.isAligned = true
-        guidance.shortLabel = MoveDirection.holdStill.defaultShortLabel
-
-        var stabilized = normalized
-        stabilized.guidance = guidance.clamped()
-        stabilized.tip = MoveDirection.holdStill.defaultShortLabel
-        return stabilized
+        return makeCleanAligned(from: normalized, guidance: guidance)
     }
 
     /// Returns `true` when `lhs` and `rhs` are exact opposite movement directions along the same axis.
@@ -295,12 +344,46 @@ public struct DirectorSessionMemory: Sendable, Equatable {
             return true
         case (.closer, .back), (.back, .closer):
             return true
+        case (.zoomIn, .zoomOut), (.zoomOut, .zoomIn):
+            return true
         default:
             return false
         }
     }
 
     // MARK: - Internals
+
+    private static func areOppositeZoomDirections(_ lhs: MoveDirection, _ rhs: MoveDirection) -> Bool {
+        (lhs == .zoomIn && rhs == .zoomOut) || (lhs == .zoomOut && rhs == .zoomIn)
+    }
+
+    private static func sameScene(_ lhs: String, _ rhs: String) -> Bool {
+        lhs.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            == rhs.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    }
+
+    private func makeCleanAligned(
+        from base: DirectorDecision,
+        guidance rawGuidance: SpatialGuidance
+    ) -> DirectorDecision {
+        var guidance = rawGuidance
+        guidance.direction = .holdStill
+        guidance.amount = .none
+        guidance.pitchDeltaDegrees = 0.0
+        guidance.rollDeltaDegrees = 0.0
+        guidance.yawDeltaDegrees = 0.0
+        guidance.isAligned = true
+        guidance.recommendedZoomFactor = nil
+        guidance.shortLabel = MoveDirection.holdStill.defaultShortLabel
+
+        var stabilized = base
+        stabilized.defects = []
+        stabilized.reasonShort = "画面不错，可以拍"
+        stabilized.hardware.zoomFactor = nil
+        stabilized.guidance = guidance.clamped()
+        stabilized.tip = MoveDirection.holdStill.defaultShortLabel
+        return stabilized
+    }
 
     private mutating func pruneExpired(now: Date) {
         let turnTTL = turnExpirationSeconds

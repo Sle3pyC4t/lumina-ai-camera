@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -22,6 +22,20 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Compute Release Version
+        id: version
+        run: |
+          set -euo pipefail
+          MARKETING_VER="2.2.${GITHUB_RUN_NUMBER}"
+          BUILD_VER="${GITHUB_RUN_NUMBER}"
+          TAG="v${MARKETING_VER}"
+          SHORT_SHA="${GITHUB_SHA:0:7}"
+          echo "marketing_version=${MARKETING_VER}" >> "$GITHUB_OUTPUT"
+          echo "build_version=${BUILD_VER}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "short_sha=${SHORT_SHA}" >> "$GITHUB_OUTPUT"
+          echo "Building Lumina ${TAG} (build ${BUILD_VER}, commit ${SHORT_SHA})"
 
       - name: Inspect Xcode & Swift toolchain
         run: |
@@ -43,66 +57,191 @@ jobs:
             -configuration Release \
             -destination 'generic/platform=iOS' \
             -derivedDataPath build/DerivedData \
+            MARKETING_VERSION="${{ steps.version.outputs.marketing_version }}" \
+            CURRENT_PROJECT_VERSION="${{ steps.version.outputs.build_version }}" \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \
             DEVELOPMENT_TEAM="" \
             clean build
 
-      - name: Package & Verify Unsigned IPA
+      - name: Package, Stamp Version & Generate SideStore Source Feed
         run: |
           set -euo pipefail
+          MARKETING_VER="${{ steps.version.outputs.marketing_version }}"
+          BUILD_VER="${{ steps.version.outputs.build_version }}"
+          TAG="${{ steps.version.outputs.tag }}"
+          SHORT_SHA="${{ steps.version.outputs.short_sha }}"
+          REPO="${GITHUB_REPOSITORY}"
+          VERSIONED_IPA="LuminaCamera-${TAG}.ipa"
           APP_PATH="build/DerivedData/Build/Products/Release-iphoneos/LuminaCamera.app"
+
           if [ ! -d "$APP_PATH" ]; then
             echo "ERROR: Expected app bundle not found at $APP_PATH"
             exit 1
           fi
 
-          rm -rf Payload LuminaCamera-unsigned.ipa
+          rm -rf Payload LuminaCamera-unsigned.ipa "$VERSIONED_IPA" sidestore-source.json app-icon.png
           mkdir -p Payload
           cp -R "$APP_PATH" Payload/LuminaCamera.app
           rm -rf Payload/LuminaCamera.app/_CodeSignature
 
-          zip -r -y LuminaCamera-unsigned.ipa Payload
+          # Explicitly stamp CFBundleShortVersionString and CFBundleVersion for SideStore version detection
+          /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${MARKETING_VER}" Payload/LuminaCamera.app/Info.plist
+          /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${BUILD_VER}" Payload/LuminaCamera.app/Info.plist
+          plutil -lint Payload/LuminaCamera.app/Info.plist
+
+          zip -r -y "$VERSIONED_IPA" Payload
+          cp "$VERSIONED_IPA" LuminaCamera-unsigned.ipa
+          cp iOSApp/Resources/Assets.xcassets/AppIcon.appiconset/AppIcon-1024.png app-icon.png
 
           echo "Verifying IPA bundle integrity..."
-          unzip -l LuminaCamera-unsigned.ipa | grep -E "Payload/LuminaCamera\.app/Info\.plist$"
-          unzip -l LuminaCamera-unsigned.ipa | grep -E "Payload/LuminaCamera\.app/LuminaCamera$"
-          plutil -lint Payload/LuminaCamera.app/Info.plist
-          ls -lh LuminaCamera-unsigned.ipa
+          unzip -l "$VERSIONED_IPA" | grep -E "Payload/LuminaCamera\.app/Info\.plist$"
+          unzip -l "$VERSIONED_IPA" | grep -E "Payload/LuminaCamera\.app/LuminaCamera$"
+          ls -lh "$VERSIONED_IPA" LuminaCamera-unsigned.ipa app-icon.png
+
+          IPA_BYTES=$(stat -f%z "$VERSIONED_IPA")
+          ISO_DATE=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+          COMMIT_MSG=$(git log -1 --pretty=%s | tr '"' "'" | head -c 160)
+
+          python3 - "$MARKETING_VER" "$BUILD_VER" "$TAG" "$SHORT_SHA" "$REPO" "$VERSIONED_IPA" "$IPA_BYTES" "$ISO_DATE" "$COMMIT_MSG" <<'PYEOF'
+          import json
+          import sys
+
+          marketing_ver, build_ver, tag, short_sha, repo, versioned_ipa, ipa_bytes, iso_date, commit_msg = sys.argv[1:10]
+          download_url = f"https://github.com/{repo}/releases/download/{tag}/{versioned_ipa}"
+          icon_url = f"https://github.com/{repo}/releases/latest/download/app-icon.png"
+          website_url = f"https://github.com/{repo}"
+
+          source = {
+              "name": "Lumina AI Camera",
+              "subtitle": "Direct DeepSeek AI Camera & 3D LUT Film Darkroom",
+              "description": "Official SideStore / AltStore release feed for Lumina AI Camera (iPhone 16 & iPhone 18 Pro).",
+              "iconURL": icon_url,
+              "website": website_url,
+              "tintColor": "#F5A623",
+              "featuredApps": ["com.lumina.camera"],
+              "apps": [
+                  {
+                      "name": "Lumina",
+                      "bundleIdentifier": "com.lumina.camera",
+                      "developerName": "Lumina Camera",
+                      "subtitle": "AI 拍照引导 · 3D LUT 胶片滤镜 · AI 修图暗房",
+                      "localizedDescription": "专业直觉系 AI 相机：支持 60fps 构图引导与横竖屏自适应、实时 3D LUT 电影胶片滤镜、连拍挑片与自然语言 AI 修图暗房。",
+                      "iconURL": icon_url,
+                      "tintColor": "#F5A623",
+                      "category": "photo-video",
+                      "versions": [
+                          {
+                              "version": marketing_ver,
+                              "buildVersion": build_ver,
+                              "date": iso_date,
+                              "localizedDescription": f"Lumina {tag} ({short_sha}): {commit_msg}",
+                              "downloadURL": download_url,
+                              "size": int(ipa_bytes),
+                              "minOSVersion": "18.0",
+                          }
+                      ],
+                      "permissions": {
+                          "entitlements": [],
+                      },
+                      "appPermissions": {
+                          "entitlements": [],
+                          "privacy": {
+                              "NSCameraUsageDescription": "Lumina 需要使用相机来拍照、实时预览滤镜并提供智能拍照引导。",
+                              "NSPhotoLibraryUsageDescription": "Lumina 需要访问系统相册，用于导入照片修图并支持随时还原原图。",
+                              "NSPhotoLibraryAddUsageDescription": "Lumina 需要将拍好和修好的照片保存到你的系统相册。",
+                              "NSMicrophoneUsageDescription": "Lumina 需要使用麦克风，让你按住说话就能指挥相机拍照和修图。",
+                              "NSSpeechRecognitionUsageDescription": "Lumina 需要语音识别，将你的口头指令即时转换成拍照与修图操作。",
+                          },
+                      },
+                  }
+              ],
+              "news": [],
+          }
+
+          with open("sidestore-source.json", "w", encoding="utf-8") as f:
+              json.dump(source, f, ensure_ascii=False, indent=2)
+              f.write("\n")
+
+          print("Generated sidestore-source.json successfully.")
+          PYEOF
+
+          python3 -m json.tool sidestore-source.json >/dev/null
 
       - name: Upload Unsigned IPA Artifact
         uses: actions/upload-artifact@v4
         with:
           name: LuminaCamera-unsigned-ipa
-          path: LuminaCamera-unsigned.ipa
+          path: |
+            LuminaCamera-unsigned.ipa
+            LuminaCamera-${{ steps.version.outputs.tag }}.ipa
+            sidestore-source.json
           retention-days: 30
           if-no-files-found: error
 
+      - name: Publish GitHub Release & SideStore Feed
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="${{ steps.version.outputs.tag }}"
+          MARKETING_VER="${{ steps.version.outputs.marketing_version }}"
+          BUILD_VER="${{ steps.version.outputs.build_version }}"
+          SHORT_SHA="${{ steps.version.outputs.short_sha }}"
+          VERSIONED_IPA="LuminaCamera-${TAG}.ipa"
+          COMMIT_MSG=$(git log -1 --pretty=%s)
+
+          RELEASE_NOTES="## Lumina AI Camera ${TAG} (Build ${BUILD_VER})
+
+          - **Commit**: \`${SHORT_SHA}\` — ${COMMIT_MSG}
+          - **目标系统**: iOS 18.0+（运行时自适应 iPhone 16 与 iPhone 18 Pro 全部光学镜头、ProRAW 与可变光圈）
+          - **SideStore 一键源地址**: \`https://github.com/${GITHUB_REPOSITORY}/releases/latest/download/sidestore-source.json\`
+          - **手动安装文件**: 下载下方 \`${VERSIONED_IPA}\` 或 \`LuminaCamera-unsigned.ipa\`（支持 SideStore / Sideloadly / AltStore 免费 Apple ID 签名）"
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" \
+              "$VERSIONED_IPA" \
+              LuminaCamera-unsigned.ipa \
+              sidestore-source.json \
+              app-icon.png \
+              --clobber
+          else
+            gh release create "$TAG" \
+              "$VERSIONED_IPA" \
+              LuminaCamera-unsigned.ipa \
+              sidestore-source.json \
+              app-icon.png \
+              --title "Lumina ${TAG}" \
+              --notes "$RELEASE_NOTES" \
+              --latest
+          fi
+
       - name: Write Installation Summary
         run: |
-          IPA_SIZE=$(du -h LuminaCamera-unsigned.ipa | awk '{print $1}')
+          TAG="${{ steps.version.outputs.tag }}"
+          IPA_SIZE=$(du -h "LuminaCamera-${TAG}.ipa" | awk '{print $1}')
+          SOURCE_URL="https://github.com/${GITHUB_REPOSITORY}/releases/latest/download/sidestore-source.json"
           cat <<EOF >> "$GITHUB_STEP_SUMMARY"
-          ## Lumina AI Camera — 无签名 iOS 安装包构建成功
+          ## Lumina AI Camera ${TAG} — 无签名 iOS 安装包与 SideStore 源发布成功
 
-          - **构建产物**：\`LuminaCamera-unsigned-ipa\` → \`LuminaCamera-unsigned.ipa\`（大小：\`${IPA_SIZE}\`）
+          - **正式版本**：\`${TAG}\`（IPA 大小：\`${IPA_SIZE}\`）
           - **核心单测**：\`swift run LuminaTestRunner\` 与 \`swift test\`（XCTest）全部通过
-          - **目标系统**：iOS 18.0+（运行时自适应 **iPhone 16** 与 **iPhone 18 Pro** 全部镜头、ProRAW 与可变光圈能力）
-          - **免费 Apple ID 兼容**：无任何付费开发者专属权限（无 iCloud / Push / App Groups），支持普通 Apple ID 直接签名安装
+          - **SideStore 一键源**：\`${SOURCE_URL}\`
+          - **GitHub Release**：已自动发布最新 Release 并附带 \`LuminaCamera-${TAG}.ipa\`、\`LuminaCamera-unsigned.ipa\`、\`sidestore-source.json\`、\`app-icon.png\`
 
           ---
 
-          ### 通过 Sideloadly 安装到 iPhone（无需本地 Xcode）
+          ### 方式一：通过 SideStore 一键安装与自动更新（推荐，0 美元免电脑）
 
-          1. **下载 IPA**：在本页面底部 **Artifacts** 区域点击下载 **\`LuminaCamera-unsigned-ipa\`** 并解压得到 \`LuminaCamera-unsigned.ipa\`。
-          2. **连接手机**：在 Mac 或 Windows 打开免费工具 [Sideloadly](https://sideloadly.io/)，用数据线连接 iPhone 16 / iPhone 18 Pro 并点击「信任此电脑」。
-          3. **签名安装**：
-             - 将 \`LuminaCamera-unsigned.ipa\` 拖入 Sideloadly；
-             - 在 **Apple Account** 填入你的普通免费 Apple ID；
-             - 建议在 **Advanced Options** 保持默认自动 Bundle ID，并勾选 **Wi-Fi 自动续签**（免费账号 7 天有效期，同一 Wi-Fi 下自动续签）；
-             - 点击 **Start** 等待安装完成。
-          4. **iPhone 首次信任与开发者模式**：
-             - 前往 iPhone **设置 → 隐私与安全性 → 开发者模式**，开启并重启（如已开启可跳过）；
-             - 前往 **设置 → 通用 → VPN 与设备管理**，点击你的 Apple ID 证书 → **信任**。
-          5. **配置 DeepSeek V4.1 Flash**：打开 **Lumina** → 点击右上角 **⚙ 设置** → 填入 DeepSeek API Key（存于系统 Keychain）并点击 **测试连通性**，即可体验拍前 AI 控光、语音控相机与拍后 AI 暗房。
+          1. 在 iPhone 上安装 [SideStore](https://sidestore.io/)，开启 WireGuard / StosVPN 本地续签环境。
+          2. 在 SideStore → **Sources（源）** → 右上角 **+** 粘贴源地址：
+             \`${SOURCE_URL}\`
+          3. 搜索 **Lumina** 点击安装；以后每次新版本构建完成后，在 Lumina App 的 **设置** 顶部会直接提示 **「发现新版本 → 一键更新」**，点一下即可跳回 SideStore 更新！
+
+          ### 方式二：通过 Sideloadly 安装到 iPhone（无需本地 Xcode）
+
+          1. 下载本页面底部 Artifacts 或 Releases 中的 \`LuminaCamera-unsigned.ipa\`。
+          2. 在 Mac/Windows 打开 [Sideloadly](https://sideloadly.io/) 连接 iPhone 并用普通免费 Apple ID 签名安装。
+          3. 首次运行前往 iPhone **设置 → 通用 → VPN 与设备管理** 信任证书即可。
           EOF

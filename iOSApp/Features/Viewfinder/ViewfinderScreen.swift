@@ -1,21 +1,20 @@
 @preconcurrency import AVFoundation
 @preconcurrency import AVKit
+import ImageIO
 import LuminaCore
 @preconcurrency import PhotosUI
 import SwiftUI
 @preconcurrency import UIKit
 
-/// V2 Lumina Viewfinder — **"Look Pro, Operate Like a Fool (看着极度专业，用起来完全傻瓜)"**:
+/// V2.2 Final Lumina Viewfinder — **"Look Pro, Operate Like a Fool (看着极度专业，用起来完全傻瓜)"**:
 ///
-/// - **Top Bar**: Minimal & calm — Left `✨ AI引导` (`关` / `点按` / `自动`), Center quiet `P3 · HEIF` badge
-///   (interactive RAW toggle only in Pro Mode), Right `44×44pt` Settings gear.
-/// - **Live Viewfinder Canvas**: 60fps Display P3 `MetalPreviewView` (auto-pauses on background/covers — P0-3)
-///   + `DirectorHUDOverlay` (60fps `MotionGuidanceTracker` visual arrows, target reticle, emerald haptic lock-in,
-///   and sleek read-only Cinema Autopilot Telemetry Dashboard).
-/// - **Thumb-Zone Bottom Deck**:
-///   - Zoom wheel (`0.5 / 1x / 2` on iPhone 16; `0.5 / 1x / 2 / 4 / 8` on iPhone 18 Pro) + **Flip Camera (`40×40pt`)** on right end.
-///   - Visual color-signature film filter strip (fixed `原图` + 6 curated looks + inline intensity slider + `全部` 2-col half-sheet).
-///   - Gallery thumbnail (P1-3 safe ID pairing + P1-4 upright) | Emerald-halo Shutter (press haptic + hold radial burst) | `✨ 帮我拍` (tap guidance / hold voice).
+/// - **Zero-Flash Persistent `MetalPreviewView`**: Uses `AnyLayout` (`VStackLayout` / `HStackLayout`) so rotating
+///   between Portrait and Landscape NEVER destroys or recreates `MTKView` or resets HUD `@State`.
+/// - **Everyday Camera Essentials**: Flash (`Auto/On/Off` + front Retina screen flash), Self-Timer (`Off/3s/10s` with
+///   countdown & haptics), live WYSIWYG Aspect Ratio framing (`4:3 / 16:9 / 1:1`), Tap-to-Focus + vertical Sun EV drag,
+///   Long-press `AE/AF 锁定`, live pinch zoom readout (`1.7x`), and SideStore update indicator on Settings.
+/// - **Airtight AI Director & Verify-on-Align**: Slow-LTE stale-drift rejection (`> 28°`), shutter/flip/sheet cancellation,
+///   Smart Zoom confirmation + post-ramp verification, and `@GestureState` unfreezable Shutter & `✨ 帮我拍` buttons.
 @MainActor
 public struct ViewfinderScreen: View {
     @Environment(\.scenePhase) private var scenePhase
@@ -25,21 +24,68 @@ public struct ViewfinderScreen: View {
     @ObservedObject public var settings: AppSettings
     @ObservedObject public var persistenceStore: LuminaPersistenceStore
     @ObservedObject public var speechRecognizer: SpeechCommandRecognizer
+    @ObservedObject public var updateChecker: AppUpdateChecker
     public let deepSeekClient: DeepSeekClient
     public let directorCoordinator: DirectorRequestCoordinator
     public let photoExporter: PhotoExportActor
 
-    // Director & UI feedback state
+    private enum SelfTimerDuration: Int, CaseIterable {
+        case off = 0
+        case three = 3
+        case ten = 10
+
+        var next: SelfTimerDuration {
+            switch self {
+            case .off: return .three
+            case .three: return .ten
+            case .ten: return .off
+            }
+        }
+
+        var badgeLabel: String? {
+            switch self {
+            case .off: return nil
+            case .three: return "3s"
+            case .ten: return "10s"
+            }
+        }
+    }
+
+    // Director, verification & slow-LTE concurrency guards
     @State private var isAnalyzingDirector: Bool = false
+    @State private var analysisGeneration: UInt64 = 0
+    @State private var captureSequence: UInt64 = 0
+    @State private var verificationRound: Int = 0
+    @State private var verificationTask: Task<Void, Never>?
+    @State private var smartZoomVerifyTask: Task<Void, Never>?
+    @State private var autoPatrolOfflineBackoffUntil: Date?
+
+    // UI feedback, focus/EV & camera essentials state
     @State private var directorErrorToast: String?
     @State private var showMissingKeyBanner: Bool = false
+    @State private var missingKeyDismissTask: Task<Void, Never>?
     @State private var showVoiceCommandOverlay: Bool = false
     @State private var focusReticlePoint: CGPoint?
+    @State private var focusReticleHideTask: Task<Void, Never>?
+    @State private var isAdjustingExposureDrag: Bool = false
+    @State private var interactiveExposureBias: Float = 0.0
     @State private var shutterFlashOpacity: Double = 0.0
+    @State private var frontScreenFlashOpacity: Double = 0.0
+    @State private var selfTimer: SelfTimerDuration = .off
+    @State private var countdownRemaining: Int?
+    @State private var countdownTask: Task<Void, Never>?
 
-    // Inline filter intensity & Pro manual strip state
+    // Permission recovery alerts
+    @State private var showPhotosPermissionAlert: Bool = false
+    @State private var showMicPermissionAlert: Bool = false
+
+    // Inline filter intensity, Pro manual strip & orientation state
     @State private var showFilterIntensitySlider: Bool = false
     @State private var showProApertureStrip: Bool = false
+    @State private var showLandscapeFilterBar: Bool = false
+    @State private var lastSyncedOrientation: CameraInterfaceOrientation?
+    @State private var latestViewSize: CGSize = .zero
+    @State private var orientationSyncTask: Task<Void, Never>?
 
     private enum ActiveFullScreenCover: Identifiable {
         case darkroom(DarkroomSessionInput)
@@ -53,9 +99,10 @@ public struct ViewfinderScreen: View {
         }
     }
 
-    // Latest capture & navigation state (P1-3 fixed: pair localID with photo.id!)
-    @State private var latestThumbnail: UIImage?
+    // Latest capture, pending save task (prevents duplicate Darkroom saves!) & navigation state
+    @State private var fallbackGalleryThumbnail: (enginePhotoID: UUID?, image: UIImage)?
     @State private var latestSavedAsset: (photoID: UUID, localID: String)?
+    @State private var pendingPhotoSave: (photoID: UUID, task: Task<String?, Never>)?
     @State private var presetLibrarySampleImage: UIImage?
     @State private var activeCover: ActiveFullScreenCover?
     @State private var pendingCover: ActiveFullScreenCover?
@@ -68,12 +115,33 @@ public struct ViewfinderScreen: View {
         scenePhase != .active || activeCover != nil
     }
 
+    private var hasAnyModalSheet: Bool {
+        showSettings || showPresetLibrary || showPhotosPicker
+    }
+
+    private var isCameraCaptureReady: Bool {
+        activeCover == nil
+            && !hasAnyModalSheet
+            && cameraEngine.isSessionRunning
+            && cameraEngine.authorizationStatus == .authorized
+    }
+
+    private var shouldKeepScreenAwake: Bool {
+        scenePhase == .active
+            && activeCover == nil
+            && !hasAnyModalSheet
+            && cameraEngine.authorizationStatus == .authorized
+            && !cameraEngine.isSessionInterrupted
+            && cameraEngine.thermalDegradationLevel < .severe
+    }
+
     public init(
         cameraEngine: CameraEngine,
         motionTracker: MotionGuidanceTracker,
         settings: AppSettings,
         persistenceStore: LuminaPersistenceStore,
         speechRecognizer: SpeechCommandRecognizer,
+        updateChecker: AppUpdateChecker = AppUpdateChecker(),
         deepSeekClient: DeepSeekClient,
         directorCoordinator: DirectorRequestCoordinator,
         photoExporter: PhotoExportActor = .shared
@@ -83,46 +151,209 @@ public struct ViewfinderScreen: View {
         self.settings = settings
         self.persistenceStore = persistenceStore
         self.speechRecognizer = speechRecognizer
+        self.updateChecker = updateChecker
         self.deepSeekClient = deepSeekClient
         self.directorCoordinator = directorCoordinator
         self.photoExporter = photoExporter
     }
 
     public var body: some View {
+        bodyStage3
+            .alert("需要相册保存权限", isPresented: $showPhotosPermissionAlert) {
+                Button("去系统设置") {
+                    if let url = URL(string: UIApplication.openSettingsURLString) {
+                        UIApplication.shared.open(url)
+                    }
+                }
+                Button("取消", role: .cancel) {}
+            } message: {
+                Text("照片已拍摄但无法写入系统相册，请在「设置 → Lumina → 照片」中允许访问。")
+            }
+            .alert("需要麦克风与语音权限", isPresented: $showMicPermissionAlert) {
+                Button("去系统设置") {
+                    if let url = URL(string: UIApplication.openSettingsURLString) {
+                        UIApplication.shared.open(url)
+                    }
+                }
+                Button("取消", role: .cancel) {}
+            } message: {
+                Text("请在「设置 → Lumina」中开启麦克风和语音识别权限，即可按住说话指挥相机。")
+            }
+            .sheet(isPresented: $showSettings) {
+                SettingsView(
+                    settings: settings,
+                    updateChecker: updateChecker,
+                    capabilities: cameraEngine.capabilities,
+                    deepSeekClient: deepSeekClient
+                )
+            }
+            .sheet(isPresented: $showPresetLibrary) {
+                PresetLibraryView(
+                    presets: persistenceStore.presets,
+                    activePresetID: cameraEngine.activePresetID,
+                    previewSampleImage: presetLibrarySampleImage,
+                    onSelectPreset: { preset in
+                        selectFilterPreset(preset)
+                    },
+                    onTogglePin: { preset in
+                        persistenceStore.togglePinPreset(id: preset.id)
+                    },
+                    onDuplicatePreset: { preset in
+                        let copy = UserPresetDTO(
+                            name: "\(preset.name) 副本",
+                            recipe: preset.recipe,
+                            thumbnailData: preset.thumbnailData,
+                            isPinnedToViewfinder: false
+                        )
+                        persistenceStore.savePreset(copy)
+                    },
+                    onDeletePreset: { preset in
+                        persistenceStore.deletePreset(id: preset.id)
+                    },
+                    onRenamePreset: { preset, newName in
+                        var updated = preset
+                        updated.name = newName
+                        updated.updatedAt = Date()
+                        persistenceStore.savePreset(updated)
+                    }
+                )
+                .presentationDetents([.medium, .large])
+            }
+            .fullScreenCover(item: $activeCover, onDismiss: {
+                promotePendingCoverIfNeeded()
+            }) { cover in
+                switch cover {
+                case .darkroom(let input):
+                    DarkroomScreen(
+                        input: input,
+                        settings: settings,
+                        updateChecker: updateChecker,
+                        capabilities: cameraEngine.capabilities,
+                        deepSeekClient: deepSeekClient,
+                        photoExporter: photoExporter,
+                        speechRecognizer: speechRecognizer,
+                        persistenceStore: persistenceStore,
+                        burstFrames: cameraEngine.burstBuffer,
+                        onOpenBurstPicker: {
+                            pendingCover = .burst
+                            activeCover = nil
+                        },
+                        onReplacePhoto: { replacement in
+                            pendingCover = .darkroom(replacement)
+                            activeCover = nil
+                        }
+                    )
+                case .burst:
+                    BurstPickerView(
+                        frames: cameraEngine.burstBuffer,
+                        settings: settings,
+                        deepSeekClient: deepSeekClient,
+                        photoExporter: photoExporter,
+                        onKeepWinner: { winner, savedLocalID in
+                            if let savedLocalID {
+                                latestSavedAsset = (photoID: winner.id, localID: savedLocalID)
+                            }
+                            if let cg = winner.previewCGImage {
+                                fallbackGalleryThumbnail = (enginePhotoID: cameraEngine.lastCapturedPhoto?.id, image: UIImage(cgImage: cg))
+                            } else if let img = UIImage(data: winner.imageData) {
+                                fallbackGalleryThumbnail = (enginePhotoID: cameraEngine.lastCapturedPhoto?.id, image: img)
+                            }
+                            let existing = savedLocalID.flatMap { persistenceStore.fetchProject(phAssetLocalID: $0) }
+                            let nextInput = DarkroomSessionInput.fromCapturedPhoto(
+                                winner,
+                                phAssetLocalID: savedLocalID,
+                                existingProject: existing
+                            )
+                            cameraEngine.clearBurstBuffer()
+                            pendingCover = .darkroom(nextInput)
+                        },
+                        onDiscardAll: {
+                            cameraEngine.clearBurstBuffer()
+                        }
+                    )
+                }
+            }
+    }
+
+    private var bodyStage1: some View {
         ZStack {
             Color.black.ignoresSafeArea()
 
-            VStack(spacing: 0) {
-                if !cameraEngine.isCameraControlsFullscreen {
-                    topBar
-                }
+            GeometryReader { proxy in
+                let isLandscape = proxy.size.width > proxy.size.height
+                let rootLayout = isLandscape
+                    ? AnyLayout(HStackLayout(spacing: 0))
+                    : AnyLayout(VStackLayout(spacing: 0))
 
-                viewfinderCanvas
-                    .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
-                    .padding(.horizontal, 4)
+                // Persistent structural identity across Portrait <-> Landscape: MTKView NEVER tears down!
+                rootLayout {
+                    if !cameraEngine.isCameraControlsFullscreen {
+                        if isLandscape {
+                            landscapeLeftRail
+                        } else {
+                            topBar
+                        }
+                    }
 
-                if !cameraEngine.isCameraControlsFullscreen {
-                    bottomControlDeck
+                    viewfinderCanvasContainer(isLandscape: isLandscape)
+
+                    if !cameraEngine.isCameraControlsFullscreen {
+                        if isLandscape {
+                            landscapeRightControlDeck
+                        } else {
+                            bottomControlDeck
+                        }
+                    }
                 }
+                .frame(width: proxy.size.width, height: proxy.size.height)
+                .onAppear {
+                    latestViewSize = proxy.size
+                    syncInterfaceOrientation(for: proxy.size)
+                }
+                .onChange(of: proxy.size) { _, newSize in
+                    latestViewSize = newSize
+                    syncInterfaceOrientation(for: newSize)
+                    if newSize.width <= newSize.height && showLandscapeFilterBar {
+                        showLandscapeFilterBar = false
+                    }
+                }
+                .onReceive(NotificationCenter.default.publisher(for: UIDevice.orientationDidChangeNotification)) { _ in
+                    syncInterfaceOrientation(for: latestViewSize)
+                    orientationSyncTask?.cancel()
+                    orientationSyncTask = Task { @MainActor in
+                        try? await Task.sleep(nanoseconds: 120_000_000)
+                        guard !Task.isCancelled else { return }
+                        syncInterfaceOrientation(for: latestViewSize)
+                    }
+                }
+            }
+
+            // Front Retina Screen-Flash illumination overlay
+            if frontScreenFlashOpacity > 0.001 {
+                Color(red: 1.0, green: 0.97, blue: 0.92)
+                    .opacity(frontScreenFlashOpacity)
+                    .ignoresSafeArea()
+                    .allowsHitTesting(false)
             }
         }
         .statusBarHidden(true)
         .preferredColorScheme(.dark)
-        // P2-1 fix: only trigger hardware Camera Control shutter when viewfinder is unobstructed
-        .onCameraCaptureEvent { event in
-            guard event.phase == .ended,
-                  activeCover == nil,
-                  !showSettings,
-                  !showPresetLibrary,
-                  !showPhotosPicker else {
-                return
-            }
+        // Properly scoped hardware Camera Control shutter event (disabled behind covers/sheets/denied camera!)
+        .onCameraCaptureEvent(isEnabled: isCameraCaptureReady) { event in
+            guard event.phase == .ended else { return }
             triggerSingleCapture()
         }
         .onAppear {
+            UIDevice.current.beginGeneratingDeviceOrientationNotifications()
+            UIApplication.shared.isIdleTimerDisabled = shouldKeepScreenAwake
             cameraEngine.isSilentAutoRecoveryEnabled = !settings.isProMode
+            cameraEngine.setMirrorFrontCameraPhotos(settings.mirrorFrontCameraPhotos)
             cameraEngine.startSession()
             motionTracker.hapticsEnabled = settings.enableHaptics
+            motionTracker.isFrontCamera = (cameraEngine.cameraPosition == .front)
+            motionTracker.onReadyForVisualVerification = {
+                triggerVisualVerification()
+            }
             motionTracker.start()
             syncCaptureFormatPreference()
             cameraEngine.setPinnedPresets(
@@ -131,22 +362,50 @@ public struct ViewfinderScreen: View {
             )
         }
         .onDisappear {
+            UIDevice.current.endGeneratingDeviceOrientationNotifications()
+            UIApplication.shared.isIdleTimerDisabled = false
+            orientationSyncTask?.cancel()
+            orientationSyncTask = nil
+            countdownTask?.cancel()
+            countdownTask = nil
+            countdownRemaining = nil
+            missingKeyDismissTask?.cancel()
+            focusReticleHideTask?.cancel()
+            motionTracker.onReadyForVisualVerification = nil
+            cancelVerificationAndResetRound()
             motionTracker.stop()
             Task { await directorCoordinator.cancelCurrent() }
         }
-        // P0-3 fix: cleanly pause/resume motion & Metal rendering on background / full-screen covers
+        .onChange(of: shouldKeepScreenAwake) { _, keepAwake in
+            UIApplication.shared.isIdleTimerDisabled = keepAwake
+        }
+        .onChange(of: hasAnyModalSheet) { _, hasModal in
+            cameraEngine.setAnalysisSuspended(hasModal)
+            if hasModal {
+                cancelCountdown()
+                cancelVerificationAndResetRound()
+                Task { await directorCoordinator.cancelCurrent() }
+            }
+        }
         .onChange(of: scenePhase) { _, phase in
             if phase == .active {
+                cameraEngine.ensureSessionActive()
                 if activeCover == nil {
                     motionTracker.start()
                 }
             } else {
+                cancelCountdown()
+                cancelVerificationAndResetRound()
+                motionTracker.clearGuidance()
                 motionTracker.stop()
                 Task { await directorCoordinator.cancelCurrent() }
             }
         }
         .onChange(of: activeCover != nil) { _, hasCover in
             if hasCover {
+                cancelCountdown()
+                cancelVerificationAndResetRound()
+                motionTracker.clearGuidance()
                 cameraEngine.pauseForOverlay()
                 motionTracker.stop()
                 Task { await directorCoordinator.cancelCurrent() }
@@ -157,180 +416,149 @@ public struct ViewfinderScreen: View {
                 }
             }
         }
-        .onChange(of: persistenceStore.pinnedPresets) { _, updated in
-            cameraEngine.setPinnedPresets(updated, selectedPresetID: cameraEngine.activePresetID)
-        }
-        .onChange(of: settings.preferProRAW) { _, _ in
-            syncCaptureFormatPreference()
-        }
-        .onChange(of: settings.isProMode) { _, isPro in
-            cameraEngine.isSilentAutoRecoveryEnabled = !isPro
-            if !isPro {
-                showProApertureStrip = false
-            }
-        }
-        .onChange(of: settings.enableHaptics) { _, enabled in
-            motionTracker.hapticsEnabled = enabled
-        }
-        .onChange(of: settings.hasAPIKey) { _, hasKey in
-            if hasKey {
-                showMissingKeyBanner = false
-            }
-        }
-        .onChange(of: cameraEngine.capabilities.supportsProRAW) { _, _ in
-            syncCaptureFormatPreference()
-        }
-        .onChange(of: settings.directorMode) { _, newMode in
-            if newMode != .autoPatrol {
-                motionTracker.clearGuidance()
-                Task {
-                    await directorCoordinator.cancelCurrent()
-                    await directorCoordinator.resetSession()
-                }
-            }
-        }
-        .photosPicker(
-            isPresented: $showPhotosPicker,
-            selection: $selectedPhotoPickerItem,
-            matching: .images,
-            photoLibrary: .shared()
-        )
-        .onChange(of: selectedPhotoPickerItem) { _, newItem in
-            guard let newItem else { return }
-            Task { await openPickedPhotoInDarkroom(newItem) }
-        }
-        // Auto-guidance loop (pauses when aligned, thermal-throttled, or any sheet/cover is open — P2-2 fix)
-        .task(id: autoPatrolTaskKey) {
-            await runAutoPatrolLoop()
-        }
-        .sheet(isPresented: $showSettings) {
-            SettingsView(
-                settings: settings,
-                capabilities: cameraEngine.capabilities,
-                deepSeekClient: deepSeekClient
-            )
-        }
-        // P1-2 fix: passes ONE snapshot captured when tapping "全部" (never re-rendered at 15Hz in body!)
-        .sheet(isPresented: $showPresetLibrary) {
-            PresetLibraryView(
-                presets: persistenceStore.presets,
-                activePresetID: cameraEngine.activePresetID,
-                previewSampleImage: presetLibrarySampleImage,
-                onSelectPreset: { preset in
-                    selectFilterPreset(preset)
-                },
-                onTogglePin: { preset in
-                    persistenceStore.togglePinPreset(id: preset.id)
-                },
-                onDuplicatePreset: { preset in
-                    let copy = UserPresetDTO(
-                        name: "\(preset.name) 副本",
-                        recipe: preset.recipe,
-                        thumbnailData: preset.thumbnailData,
-                        isPinnedToViewfinder: false
-                    )
-                    persistenceStore.savePreset(copy)
-                },
-                onDeletePreset: { preset in
-                    persistenceStore.deletePreset(id: preset.id)
-                },
-                onRenamePreset: { preset, newName in
-                    var updated = preset
-                    updated.name = newName
-                    updated.updatedAt = Date()
-                    persistenceStore.savePreset(updated)
-                }
-            )
-            .presentationDetents([.medium, .large])
-        }
-        .fullScreenCover(item: $activeCover, onDismiss: {
-            promotePendingCoverIfNeeded()
-        }) { cover in
-            switch cover {
-            case .darkroom(let input):
-                DarkroomScreen(
-                    input: input,
-                    settings: settings,
-                    deepSeekClient: deepSeekClient,
-                    photoExporter: photoExporter,
-                    speechRecognizer: speechRecognizer,
-                    persistenceStore: persistenceStore,
-                    burstFrames: cameraEngine.burstBuffer,
-                    onOpenBurstPicker: {
-                        pendingCover = .burst
-                        activeCover = nil
-                    },
-                    onReplacePhoto: { replacement in
-                        pendingCover = .darkroom(replacement)
-                        activeCover = nil
-                    }
-                )
-            case .burst:
-                BurstPickerView(
-                    frames: cameraEngine.burstBuffer,
-                    settings: settings,
-                    deepSeekClient: deepSeekClient,
-                    photoExporter: photoExporter,
-                    onKeepWinner: { winner, savedLocalID in
-                        if let savedLocalID {
-                            latestSavedAsset = (photoID: winner.id, localID: savedLocalID)
-                        }
-                        if let cg = winner.previewCGImage {
-                            latestThumbnail = UIImage(cgImage: cg)
-                        } else if let img = UIImage(data: winner.imageData) {
-                            latestThumbnail = img
-                        }
-                        let existing = savedLocalID.flatMap { persistenceStore.fetchProject(phAssetLocalID: $0) }
-                        let nextInput = DarkroomSessionInput.fromCapturedPhoto(
-                            winner,
-                            phAssetLocalID: savedLocalID,
-                            existingProject: existing
-                        )
-                        cameraEngine.clearBurstBuffer()
-                        pendingCover = .darkroom(nextInput)
-                    },
-                    onDiscardAll: {
-                        cameraEngine.clearBurstBuffer()
-                    }
-                )
-            }
-        }
     }
 
-    // MARK: - Top Bar (Calm, Cinema-Clean, Zero Anxiety)
+    private var bodyStage2: some View {
+        bodyStage1
+            .onChange(of: cameraEngine.cameraPosition) { _, newPos in
+                motionTracker.isFrontCamera = (newPos == .front)
+            }
+            .onChange(of: settings.mirrorFrontCameraPhotos) { _, mirror in
+                cameraEngine.setMirrorFrontCameraPhotos(mirror)
+            }
+            .onChange(of: persistenceStore.pinnedPresets) { _, updated in
+                cameraEngine.setPinnedPresets(updated, selectedPresetID: cameraEngine.activePresetID)
+            }
+            .onChange(of: settings.preferProRAW) { _, _ in
+                syncCaptureFormatPreference()
+            }
+            .onChange(of: settings.isProMode) { _, isPro in
+                cameraEngine.isSilentAutoRecoveryEnabled = !isPro
+                if !isPro {
+                    showProApertureStrip = false
+                }
+            }
+    }
 
-    private var topBar: some View {
-        let isAutoOn = settings.isAutoGuidanceEnabled
-        return HStack {
-            // Left: Crystal-clear 2-state toggle (`✨ 自动引导` ON/OFF)
-            Button {
-                let nextState = !settings.isAutoGuidanceEnabled
-                settings.isAutoGuidanceEnabled = nextState
-                if !nextState {
+    private var bodyStage3: some View {
+        bodyStage2
+            .onChange(of: settings.enableHaptics) { _, enabled in
+                motionTracker.hapticsEnabled = enabled
+            }
+            .onChange(of: settings.hasAPIKey) { _, hasKey in
+                if hasKey {
+                    showMissingKeyBanner = false
+                    autoPatrolOfflineBackoffUntil = nil
+                }
+            }
+            .onChange(of: cameraEngine.capabilities.supportsProRAW) { _, _ in
+                syncCaptureFormatPreference()
+            }
+            .onChange(of: settings.directorMode) { _, newMode in
+                if newMode != .autoPatrol {
+                    cancelVerificationAndResetRound()
                     motionTracker.clearGuidance()
                     Task {
                         await directorCoordinator.cancelCurrent()
                         await directorCoordinator.resetSession()
                     }
                 }
+            }
+            .photosPicker(
+                isPresented: $showPhotosPicker,
+                selection: $selectedPhotoPickerItem,
+                matching: .images,
+                photoLibrary: .shared()
+            )
+            .onChange(of: selectedPhotoPickerItem) { _, newItem in
+                guard let newItem else { return }
+                Task { await openPickedPhotoInDarkroom(newItem) }
+            }
+            .task(id: autoPatrolTaskKey) {
+                await runAutoPatrolLoop()
+            }
+    }
+
+    // MARK: - Persistent Canvas Container (Shared Across Portrait & Landscape!)
+
+    private func viewfinderCanvasContainer(isLandscape: Bool) -> some View {
+        ZStack(alignment: .bottom) {
+            viewfinderCanvas(isLandscape: isLandscape)
+
+            if isLandscape && !cameraEngine.isCameraControlsFullscreen && settings.isProMode && showProApertureStrip {
+                VStack {
+                    proApertureStripContent
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(.black.opacity(0.78), in: Capsule())
+                        .overlay(Capsule().strokeBorder(.white.opacity(0.18), lineWidth: 0.8))
+                        .padding(.top, 10)
+                    Spacer()
+                }
+                .transition(.opacity.combined(with: .move(edge: .top)))
+            }
+
+            // Landscape floating filter drawer with clear backdrop scrim (dismissing NEVER triggers tap-to-focus!)
+            if isLandscape && !cameraEngine.isCameraControlsFullscreen && showLandscapeFilterBar {
+                ZStack(alignment: .bottom) {
+                    Color.black.opacity(0.001)
+                        .contentShape(Rectangle())
+                        .onTapGesture {
+                            withAnimation(.snappy(duration: 0.18)) {
+                                showLandscapeFilterBar = false
+                            }
+                        }
+
+                    VStack(spacing: 8) {
+                        if showFilterIntensitySlider && !cameraEngine.activeRecipe.isIdentity {
+                            filterIntensitySliderBar
+                        }
+                        visualFilterStrip
+                    }
+                    .padding(.vertical, 10)
+                    .background(.black.opacity(0.84), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 16, style: .continuous)
+                            .strokeBorder(.white.opacity(0.18), lineWidth: 0.8)
+                    )
+                    .padding(.horizontal, 10)
+                    .padding(.bottom, 42)
+                }
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+        }
+        .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .padding(.horizontal, isLandscape ? 0 : 4)
+        .padding(.vertical, isLandscape ? 4 : 0)
+    }
+
+    // MARK: - Landscape Left Rail (68pt, All Controls >= 44×44pt HIG)
+
+    private var landscapeLeftRail: some View {
+        let isAutoOn = settings.isAutoGuidanceEnabled
+        let activePreset = persistenceStore.presets.first { $0.id == cameraEngine.activePresetID }
+
+        return VStack(spacing: 2) {
+            // Auto Guidance 2-state toggle
+            Button {
+                toggleAutoGuidance()
             } label: {
-                HStack(spacing: 5) {
+                VStack(spacing: 2) {
                     Image(systemName: "sparkles")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(isAutoOn ? Color("AccentColor") : .white.opacity(0.65))
-                    Text("自动引导")
-                        .font(.system(size: 12, weight: .semibold))
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(isAutoOn ? Color("AccentColor") : .white.opacity(0.68))
+                    Text("自动")
+                        .font(.system(size: 10, weight: .semibold))
                         .lineLimit(1)
                 }
-                .foregroundStyle(isAutoOn ? .white : .white.opacity(0.68))
-                .padding(.horizontal, 12)
-                .padding(.vertical, 7)
+                .foregroundStyle(isAutoOn ? .white : .white.opacity(0.72))
+                .frame(width: 54, height: 44)
                 .background(
                     isAutoOn ? Color("AccentColor").opacity(0.28) : Color.white.opacity(0.11),
-                    in: Capsule()
+                    in: RoundedRectangle(cornerRadius: 12, style: .continuous)
                 )
                 .overlay(
-                    Capsule().strokeBorder(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(
                         isAutoOn ? Color("AccentColor") : Color.white.opacity(0.12),
                         lineWidth: 0.9
                     )
@@ -339,56 +567,386 @@ public struct ViewfinderScreen: View {
             .buttonStyle(.plain)
             .accessibilityLabel(isAutoOn ? "关闭自动拍照引导" : "开启自动拍照引导")
 
-            Spacer()
+            Spacer(minLength: 2)
 
-            // Center: Quiet P3 format badge (read-only in Consumer Mode; clickable RAW toggle in Pro Mode)
-            formatBadgeView
+            flashToggleButton
 
-            Spacer()
+            timerToggleButton
 
-            // Right: Ergonomic 44×44pt Settings button
+            aspectRatioPillButton(compact: true)
+
+            Spacer(minLength: 2)
+
+            // Floating Filter Bar toggle
             Button {
-                showSettings = true
+                withAnimation(.snappy(duration: 0.22)) {
+                    showLandscapeFilterBar.toggle()
+                }
             } label: {
+                VStack(spacing: 3) {
+                    if let activePreset, !activePreset.recipe.isIdentity {
+                        PresetColorSignatureSwatch(recipe: activePreset.recipe)
+                            .frame(width: 20, height: 20)
+                            .clipShape(Circle())
+                            .overlay(
+                                Circle().strokeBorder(Color("AccentColor"), lineWidth: 1.5)
+                            )
+                    } else {
+                        Image(systemName: "camera.filters")
+                            .font(.system(size: 15, weight: .medium))
+                            .foregroundStyle(showLandscapeFilterBar ? Color("AccentColor") : .white.opacity(0.88))
+                    }
+                    Text("滤镜")
+                        .font(.system(size: 10, weight: showLandscapeFilterBar ? .bold : .medium))
+                        .foregroundStyle(showLandscapeFilterBar ? Color("AccentColor") : .white.opacity(0.80))
+                        .lineLimit(1)
+                }
+                .frame(width: 54, height: 44)
+                .background(
+                    showLandscapeFilterBar ? Color("AccentColor").opacity(0.20) : Color.white.opacity(0.08),
+                    in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(
+                        showLandscapeFilterBar ? Color("AccentColor").opacity(0.75) : Color.white.opacity(0.10),
+                        lineWidth: 0.8
+                    )
+                )
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("展开或收起滤镜条")
+
+            Spacer(minLength: 2)
+
+            settingsGearButton
+        }
+        .padding(.vertical, 6)
+        .frame(width: 68)
+        .background(Color.black)
+    }
+
+    // MARK: - Landscape Right Control Deck (136pt, Zero Overflow, Centered Shutter!)
+
+    private var landscapeRightControlDeck: some View {
+        HStack(spacing: 4) {
+            verticalZoomWheel
+                .frame(width: 44)
+
+            VStack(spacing: 0) {
+                flipCameraButton
+
+                Spacer(minLength: 2)
+
+                VoiceDirectorButton(
+                    isAnalyzing: isAnalyzingDirector,
+                    isListening: speechRecognizer.isListening,
+                    audioLevel: speechRecognizer.audioLevel,
+                    onSingleTapDirector: {
+                        Task { await triggerDirectorAnalysis(userIntent: nil) }
+                    },
+                    onHoldStartListening: {
+                        startVoiceCommandCapture()
+                    },
+                    onHoldEndListening: {
+                        endVoiceCommandCapture()
+                    },
+                    onHoldCancelListening: {
+                        cancelVoiceCommandCapture()
+                    }
+                )
+                .disabled(cameraEngine.authorizationStatus == .denied || cameraEngine.authorizationStatus == .restricted)
+
+                Spacer(minLength: 2)
+
+                ProShutterButton(
+                    isCapturingPhoto: cameraEngine.isCapturingPhoto,
+                    isCapturingBurst: cameraEngine.isCapturingBurst,
+                    isCountingDown: countdownRemaining != nil,
+                    isAligned: motionTracker.hasActiveGuidance && motionTracker.isAligned,
+                    isDisabled: cameraEngine.authorizationStatus == .denied || cameraEngine.authorizationStatus == .restricted,
+                    enableHaptics: settings.enableHaptics,
+                    onSingleCapture: {
+                        triggerSingleCapture()
+                    },
+                    onBurstCapture: {
+                        triggerBurstCapture()
+                    }
+                )
+
+                Spacer(minLength: 2)
+
+                galleryAndDarkroomButton
+            }
+            .frame(width: 86)
+        }
+        .padding(.vertical, 6)
+        .padding(.trailing, 2)
+        .frame(width: 136)
+        .background(Color.black)
+    }
+
+    private var verticalZoomWheel: some View {
+        let stops = cameraEngine.capabilities.availableZoomFactors
+        let currentZoom = cameraEngine.telemetry.zoomFactor
+
+        return VStack(spacing: 2) {
+            ForEach(stops, id: \.self) { factor in
+                let isSelected = isZoomFactorActive(factor, current: currentZoom, allStops: stops)
+                Button {
+                    cameraEngine.setDisplayZoomFactor(factor, animated: true)
+                } label: {
+                    Text(formatZoomStop(factor, currentZoom: currentZoom, isSelected: isSelected))
+                        .font(.system(size: isSelected ? 11 : 10, weight: isSelected ? .bold : .medium, design: .monospaced))
+                        .foregroundStyle(isSelected ? Color("AccentColor") : .white.opacity(0.84))
+                        .frame(width: 34, height: 30)
+                        .background(
+                            Circle()
+                                .fill(isSelected ? Color.white.opacity(0.18) : Color.white.opacity(0.07))
+                        )
+                        .overlay(
+                            Circle()
+                                .strokeBorder(isSelected ? Color("AccentColor").opacity(0.85) : Color.clear, lineWidth: 1.0)
+                        )
+                        .frame(width: 44, height: 38)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(.vertical, 4)
+        .background(Color.white.opacity(0.06), in: Capsule())
+    }
+
+    // MARK: - Shared Camera Essential Buttons (All >= 44×44pt HIG)
+
+    private var flashToggleButton: some View {
+        let isAvailable = cameraEngine.isFlashSupported || cameraEngine.cameraPosition == .front
+        let iconName: String = {
+            switch cameraEngine.flashMode {
+            case .auto: return "bolt.badge.automatic.fill"
+            case .on: return "bolt.fill"
+            case .off: return "bolt.slash.fill"
+            }
+        }()
+        let tintColor: Color = {
+            switch cameraEngine.flashMode {
+            case .on: return Color("AccentColor")
+            case .auto: return .white.opacity(0.90)
+            case .off: return .white.opacity(0.48)
+            }
+        }()
+
+        return Button {
+            cameraEngine.cycleFlashMode()
+            flashToast("闪光灯：\(cameraEngine.flashMode.displayName)")
+        } label: {
+            Image(systemName: iconName)
+                .font(.system(size: 15, weight: .medium))
+                .foregroundStyle(isAvailable ? tintColor : .white.opacity(0.28))
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(!isAvailable)
+        .accessibilityLabel("闪光灯：\(cameraEngine.flashMode.displayName)")
+    }
+
+    private var timerToggleButton: some View {
+        Button {
+            selfTimer = selfTimer.next
+            if let badge = selfTimer.badgeLabel {
+                flashToast("定时拍摄：\(badge)")
+            } else {
+                cancelCountdown()
+                flashToast("定时拍摄：关闭")
+            }
+        } label: {
+            ZStack(alignment: .topTrailing) {
+                Image(systemName: "timer")
+                    .font(.system(size: 16, weight: .medium))
+                    .foregroundStyle(selfTimer == .off ? .white.opacity(0.80) : Color("AccentColor"))
+                if let badge = selfTimer.badgeLabel {
+                    Text(badge)
+                        .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                        .foregroundStyle(.black)
+                        .padding(.horizontal, 4)
+                        .padding(.vertical, 1)
+                        .background(Color("AccentColor"), in: Capsule())
+                        .offset(x: 9, y: -7)
+                }
+            }
+            .frame(width: 44, height: 44)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(selfTimer == .off ? "定时拍摄：关闭" : "定时拍摄：\(selfTimer.rawValue)秒")
+    }
+
+    private func aspectRatioPillButton(compact: Bool) -> some View {
+        Button {
+            cameraEngine.cycleCaptureAspectRatio()
+        } label: {
+            Text(cameraEngine.captureAspectRatio.rawValue)
+                .font(.system(size: compact ? 10.5 : 11, weight: .bold, design: .monospaced))
+                .foregroundStyle(cameraEngine.captureAspectRatio == .ratio4x3 ? .white.opacity(0.84) : Color("AccentColor"))
+                .padding(.horizontal, compact ? 7 : 9)
+                .padding(.vertical, 5)
+                .background(Color.white.opacity(0.09), in: Capsule())
+                .overlay(
+                    Capsule().strokeBorder(
+                        cameraEngine.captureAspectRatio == .ratio4x3 ? Color.white.opacity(0.14) : Color("AccentColor").opacity(0.65),
+                        lineWidth: 0.75
+                    )
+                )
+                .frame(minWidth: 44, minHeight: 44)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("切换画面比例：当前 \(cameraEngine.captureAspectRatio.rawValue)")
+    }
+
+    private var settingsGearButton: some View {
+        Button {
+            showSettings = true
+        } label: {
+            ZStack(alignment: .topTrailing) {
                 Image(systemName: "gearshape.fill")
                     .font(.system(size: 16, weight: .medium))
-                    .foregroundStyle(.white.opacity(0.9))
-                    .frame(width: 44, height: 44)
-                    .contentShape(Rectangle())
+                    .foregroundStyle(.white.opacity(0.90))
+                if updateChecker.availableUpdate != nil {
+                    Circle()
+                        .fill(Color("AccentColor"))
+                        .frame(width: 8, height: 8)
+                        .overlay(Circle().strokeBorder(.black, lineWidth: 1.2))
+                        .offset(x: 4, y: -3)
+                }
             }
-            .buttonStyle(.plain)
-            .accessibilityLabel("设置")
+            .frame(width: 44, height: 44)
+            .contentShape(Rectangle())
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 4)
+        .buttonStyle(.plain)
+        .accessibilityLabel(updateChecker.availableUpdate != nil ? "设置（有新版本可用）" : "设置")
     }
 
-    @ViewBuilder
-    private var formatBadgeView: some View {
-        let label = "P3 · \(cameraEngine.effectiveCaptureFormat.displayName)"
-        let badge = Text(label)
-            .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
-            .foregroundStyle(cameraEngine.effectiveCaptureFormat == .heif ? .white.opacity(0.62) : Color("AccentColor"))
-            .padding(.horizontal, 9)
-            .padding(.vertical, 4)
-            .background(Color.white.opacity(0.07), in: Capsule())
-
-        if settings.isProMode {
-            Button {
-                cycleCaptureFormat()
-            } label: {
-                badge
+    private var flipCameraButton: some View {
+        Button {
+            captureSequence &+= 1
+            cancelCountdown()
+            cancelVerificationAndResetRound()
+            motionTracker.clearGuidance()
+            Task {
+                await directorCoordinator.cancelCurrent()
+                await directorCoordinator.resetSession()
             }
-            .buttonStyle(.plain)
-            .accessibilityLabel("切换 RAW 与 HEIF 格式")
-        } else {
-            badge
+            cameraEngine.toggleCameraPosition()
+        } label: {
+            Image(systemName: "arrow.triangle.2.circlepath.camera")
+                .font(.system(size: 16, weight: .medium))
+                .foregroundStyle(.white.opacity(0.92))
+                .frame(width: 40, height: 40)
+                .background(Color.white.opacity(0.12), in: Circle())
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("切换前后镜头")
+    }
+
+    private func toggleAutoGuidance() {
+        let nextState = !settings.isAutoGuidanceEnabled
+        if nextState && !settings.hasAPIKey {
+            presentMissingKeyBanner()
+            return
+        }
+        settings.isAutoGuidanceEnabled = nextState
+        if !nextState {
+            cancelVerificationAndResetRound()
+            motionTracker.clearGuidance()
+            Task {
+                await directorCoordinator.cancelCurrent()
+                await directorCoordinator.resetSession()
+            }
         }
     }
 
-    // MARK: - Viewfinder Canvas (Metal Preview + Grid + 60fps HUD + Voice Bar)
+    // MARK: - Portrait Top Bar (True ZStack-Centered Under Dynamic Island!)
 
-    private var viewfinderCanvas: some View {
+    private var topBar: some View {
+        let isAutoOn = settings.isAutoGuidanceEnabled
+        return ZStack {
+            // True dead-center: Aspect Ratio (+ RAW toggle in Pro Mode)
+            HStack(spacing: 4) {
+                aspectRatioPillButton(compact: false)
+                if settings.isProMode {
+                    Button {
+                        cycleCaptureFormat()
+                    } label: {
+                        Text(cameraEngine.effectiveCaptureFormat.displayName)
+                            .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                            .foregroundStyle(cameraEngine.effectiveCaptureFormat == .heif ? .white.opacity(0.75) : Color("AccentColor"))
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 5)
+                            .background(Color.white.opacity(0.09), in: Capsule())
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("切换 RAW 与 HEIF 格式")
+                }
+            }
+
+            HStack(spacing: 0) {
+                // Left: Auto Guidance pill + Flash toggle
+                HStack(spacing: 2) {
+                    Button {
+                        toggleAutoGuidance()
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "sparkles")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(isAutoOn ? Color("AccentColor") : .white.opacity(0.68))
+                            Text("自动")
+                                .font(.system(size: 12, weight: .semibold))
+                                .lineLimit(1)
+                        }
+                        .foregroundStyle(isAutoOn ? .white : .white.opacity(0.72))
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 7)
+                        .background(
+                            isAutoOn ? Color("AccentColor").opacity(0.28) : Color.white.opacity(0.11),
+                            in: Capsule()
+                        )
+                        .overlay(
+                            Capsule().strokeBorder(
+                                isAutoOn ? Color("AccentColor") : Color.white.opacity(0.12),
+                                lineWidth: 0.9
+                            )
+                        )
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(isAutoOn ? "关闭自动拍照引导" : "开启自动拍照引导")
+
+                    flashToggleButton
+                }
+
+                Spacer(minLength: 0)
+
+                // Right: Self-Timer + Settings gear
+                HStack(spacing: 0) {
+                    timerToggleButton
+                    settingsGearButton
+                }
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 2)
+    }
+
+    // MARK: - Viewfinder Canvas (Metal Preview + WYSIWYG Aspect Mask + Focus/EV/AE-AF + 60fps HUD)
+
+    private func viewfinderCanvas(isLandscape: Bool) -> some View {
         GeometryReader { geo in
             ZStack {
                 MetalPreviewView(
@@ -396,31 +954,64 @@ public struct ViewfinderScreen: View {
                     contentMode: .aspectFill,
                     isPaused: isPreviewPaused,
                     onTapToFocus: { normalizedImagePoint in
-                        // Tapping to focus also cleanly clears any active visual guide
-                        if motionTracker.hasActiveGuidance {
+                        if motionTracker.hasActiveGuidance || motionTracker.isAwaitingVerification {
+                            cancelVerificationAndResetRound()
                             motionTracker.clearGuidance()
                         }
-                        // P1-6 fix: convert normalized sensor point back through renderer's .aspectFill mapping
                         let mappedRect = cameraEngine.previewRenderer.normalizedImageRectToViewRect(
                             CGRect(x: normalizedImagePoint.x, y: normalizedImagePoint.y, width: 0, height: 0),
                             in: geo.size
                         )
-                        showFocusReticle(at: mappedRect.origin)
+                        showFocusReticle(at: mappedRect.origin, locked: false)
+                    },
+                    onLongPressLockAEAF: { normalizedImagePoint in
+                        // MetalPreviewView.init(cameraEngine:) already invoked cameraEngine.lockAEAF(atNormalizedPoint:)
+                        if settings.enableHaptics {
+                            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                        }
+                        let mappedRect = cameraEngine.previewRenderer.normalizedImageRectToViewRect(
+                            CGRect(x: normalizedImagePoint.x, y: normalizedImagePoint.y, width: 0, height: 0),
+                            in: geo.size
+                        )
+                        interactiveExposureBias = cameraEngine.telemetry.evBias
+                        showFocusReticle(at: mappedRect.origin, locked: true)
+                    },
+                    onVerticalExposureDrag: { normalizedDeltaY in
+                        // normalizedDeltaY < 0 when dragging UP -> brighter (+EV); smooth 60fps accumulator!
+                        if !isAdjustingExposureDrag {
+                            interactiveExposureBias = cameraEngine.telemetry.evBias
+                            isAdjustingExposureDrag = true
+                        }
+                        let nextBias = min(max(interactiveExposureBias + Float(-normalizedDeltaY * 4.5), -2.5), 2.5)
+                        interactiveExposureBias = nextBias
+                        cameraEngine.setExposureBias(nextBias)
+                        if focusReticlePoint == nil {
+                            showFocusReticle(at: CGPoint(x: geo.size.width * 0.5, y: geo.size.height * 0.5), locked: cameraEngine.isAEAFUserLocked)
+                        } else {
+                            scheduleFocusReticleAutoHide(locked: cameraEngine.isAEAFUserLocked)
+                        }
                     }
                 )
+
+                // Live WYSIWYG Aspect Ratio Crop Mask (16:9 / 9:16 / 1:1)
+                if cameraEngine.captureAspectRatio != .ratio4x3 {
+                    AspectRatioFramingMask(
+                        aspectRatio: cameraEngine.captureAspectRatio,
+                        isLandscape: isLandscape
+                    )
+                    .allowsHitTesting(false)
+                }
 
                 if settings.showGridOverlay {
                     RuleOfThirdsGridOverlay()
                         .allowsHitTesting(false)
                 }
 
+                // Focus Reticle + Vertical Sun EV Drag Indicator (high-contrast dark outline over bright sky!)
                 if let reticle = focusReticlePoint {
-                    RoundedRectangle(cornerRadius: 4)
-                        .stroke(Color("AccentColor"), lineWidth: 1.5)
-                        .frame(width: 66, height: 66)
-                        .position(reticle)
+                    focusReticleWithExposureSun(at: reticle, in: geo.size)
                         .allowsHitTesting(false)
-                        .transition(.scale(scale: 1.25).combined(with: .opacity))
+                        .transition(.scale(scale: 1.22).combined(with: .opacity))
                 }
 
                 // Shutter blink feedback
@@ -428,7 +1019,7 @@ public struct ViewfinderScreen: View {
                     .opacity(shutterFlashOpacity)
                     .allowsHitTesting(false)
 
-                // V2.1 Calm Visual Guidance + Single-Line Cinema Autopilot Dashboard
+                // V2.2 Final Calm Visual Guidance + Single-Line Cinema Autopilot Dashboard
                 if !cameraEngine.isCameraControlsFullscreen {
                     DirectorHUDOverlay(
                         motionTracker: motionTracker,
@@ -439,8 +1030,16 @@ public struct ViewfinderScreen: View {
                         isAnalyzing: isAnalyzingDirector,
                         thermalWarning: thermalBannerText,
                         isProMode: settings.isProMode,
+                        isCompactLandscape: isLandscape,
+                        hideCenterGuidance: showLandscapeFilterBar || showVoiceCommandOverlay || countdownRemaining != nil,
                         onDismissGuidance: {
+                            cancelVerificationAndResetRound()
                             motionTracker.clearGuidance()
+                            Task { await directorCoordinator.cancelCurrent() }
+                        },
+                        onCancelAnalyzing: {
+                            analysisGeneration &+= 1
+                            isAnalyzingDirector = false
                             Task { await directorCoordinator.cancelCurrent() }
                         },
                         onTapTelemetryBar: {
@@ -453,33 +1052,101 @@ public struct ViewfinderScreen: View {
                     )
                 }
 
-                // Actionable No-API-Key banner (tapping "去设置" opens SettingsView directly!)
+                // AE/AF Lock Top Pill (1-tap unlock)
+                if cameraEngine.isAEAFUserLocked {
+                    VStack {
+                        Button {
+                            cameraEngine.unlockAEAF()
+                            focusReticlePoint = nil
+                            isAdjustingExposureDrag = false
+                        } label: {
+                            HStack(spacing: 6) {
+                                Image(systemName: "lock.fill")
+                                    .font(.caption2.weight(.bold))
+                                Text("AE/AF 锁定 · 点按解锁")
+                                    .font(.caption.weight(.bold))
+                            }
+                            .foregroundStyle(.black)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                            .background(Color("AccentColor"), in: Capsule())
+                            .frame(minHeight: 40)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .padding(.top, 10)
+                        Spacer()
+                    }
+                    .transition(.move(edge: .top).combined(with: .opacity))
+                }
+
+                // Self-Timer Countdown Overlay (tap anywhere on pill to cancel)
+                if let remaining = countdownRemaining {
+                    VStack(spacing: 12) {
+                        Text("\(remaining)")
+                            .font(.system(size: 86, weight: .bold, design: .rounded))
+                            .monospacedDigit()
+                            .foregroundStyle(.white)
+                            .shadow(color: .black.opacity(0.75), radius: 10)
+                        Button {
+                            cancelCountdown()
+                        } label: {
+                            Text("点击取消")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 8)
+                                .background(.black.opacity(0.72), in: Capsule())
+                                .frame(minWidth: 44, minHeight: 44)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .transition(.scale(scale: 0.9).combined(with: .opacity))
+                }
+
+                // Actionable No-API-Key banner with 44×44 dismiss button + auto-dismiss
                 if showMissingKeyBanner && !settings.hasAPIKey {
                     VStack {
-                        HStack(spacing: 10) {
+                        HStack(spacing: 8) {
                             Image(systemName: "sparkles")
                                 .font(.caption.weight(.bold))
                                 .foregroundStyle(Color("AccentColor"))
                             Text("配置 AI 密钥后开启拍照引导")
                                 .font(.caption.weight(.medium))
                                 .foregroundStyle(.white)
-                            Spacer(minLength: 4)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.85)
+                            Spacer(minLength: 2)
                             Button("去设置") {
-                                showMissingKeyBanner = false
+                                dismissMissingKeyBanner()
                                 showSettings = true
                             }
                             .font(.caption.weight(.bold))
                             .foregroundStyle(.black)
                             .padding(.horizontal, 11)
-                            .padding(.vertical, 5)
+                            .padding(.vertical, 6)
                             .background(Color("AccentColor"), in: Capsule())
+
+                            Button {
+                                dismissMissingKeyBanner()
+                            } label: {
+                                Image(systemName: "xmark")
+                                    .font(.system(size: 11, weight: .bold))
+                                    .foregroundStyle(.white.opacity(0.78))
+                                    .frame(width: 36, height: 36)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("关闭提示")
                         }
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 10)
-                        .background(.black.opacity(0.80), in: Capsule())
-                        .overlay(Capsule().strokeBorder(Color("AccentColor").opacity(0.5), lineWidth: 0.8))
-                        .padding(.horizontal, 14)
-                        .padding(.top, 12)
+                        .padding(.leading, 14)
+                        .padding(.trailing, 4)
+                        .padding(.vertical, 4)
+                        .background(.black.opacity(0.84), in: Capsule())
+                        .overlay(Capsule().strokeBorder(Color("AccentColor").opacity(0.55), lineWidth: 0.8))
+                        .padding(.horizontal, 12)
+                        .padding(.top, cameraEngine.isAEAFUserLocked ? 54 : 10)
                         Spacer()
                     }
                     .transition(.move(edge: .top).combined(with: .opacity))
@@ -491,6 +1158,7 @@ public struct ViewfinderScreen: View {
                         Spacer()
                         VoiceCommandBar(
                             recognizer: speechRecognizer,
+                            isPushToTalk: true,
                             onCancel: {
                                 showVoiceCommandOverlay = false
                             },
@@ -499,23 +1167,25 @@ public struct ViewfinderScreen: View {
                                 Task { await triggerDirectorAnalysis(userIntent: spoken) }
                             }
                         )
+                        .frame(maxWidth: 420)
                         .padding(.horizontal, 12)
-                        .padding(.bottom, 54)
+                        .padding(.bottom, 48)
                     }
                     .transition(.move(edge: .bottom).combined(with: .opacity))
                 }
 
-                // Transient error toast (plain Chinese)
-                if let toast = directorErrorToast ?? cameraEngine.lastErrorMessage {
+                // Transient toast (hidden when camera permission is denied so error doesn't duplicate overlay!)
+                if cameraEngine.authorizationStatus == .authorized,
+                   let toast = directorErrorToast ?? cameraEngine.lastErrorMessage {
                     VStack {
                         Text(toast)
                             .font(.caption.weight(.medium))
                             .foregroundStyle(.white)
                             .padding(.horizontal, 12)
                             .padding(.vertical, 7)
-                            .background(.black.opacity(0.78), in: Capsule())
+                            .background(.black.opacity(0.80), in: Capsule())
                             .overlay(Capsule().strokeBorder(.orange.opacity(0.55), lineWidth: 0.8))
-                            .padding(.top, showMissingKeyBanner ? 62 : 12)
+                            .padding(.top, (showMissingKeyBanner || cameraEngine.isAEAFUserLocked) ? 62 : 12)
                         Spacer()
                     }
                     .allowsHitTesting(false)
@@ -532,7 +1202,7 @@ public struct ViewfinderScreen: View {
                         }
                         .padding(.horizontal, 12)
                         .padding(.vertical, 6)
-                        .background(.black.opacity(0.75), in: Capsule())
+                        .background(.black.opacity(0.78), in: Capsule())
                         .padding(.top, 14)
                         Spacer()
                     }
@@ -545,6 +1215,51 @@ public struct ViewfinderScreen: View {
                 }
             }
         }
+    }
+
+    private func focusReticleWithExposureSun(at point: CGPoint, in size: CGSize) -> some View {
+        let clampedX = min(max(point.x, 42), max(42, size.width - 42))
+        let clampedY = min(max(point.y, 42), max(42, size.height - 42))
+        let sunOnLeft = clampedX > size.width - 78
+        let displayEV = isAdjustingExposureDrag ? interactiveExposureBias : cameraEngine.telemetry.evBias
+        let normalizedEV = CGFloat(min(max(displayEV / 2.5, -1.0), 1.0))
+
+        return HStack(spacing: 8) {
+            if sunOnLeft {
+                exposureSunBar(normalizedEV: normalizedEV)
+            }
+            ZStack {
+                RoundedRectangle(cornerRadius: 4)
+                    .stroke(Color.black.opacity(0.65), lineWidth: 3.0)
+                    .frame(width: 66, height: 66)
+                RoundedRectangle(cornerRadius: 4)
+                    .stroke(Color("AccentColor"), lineWidth: 1.6)
+                    .frame(width: 66, height: 66)
+            }
+            if !sunOnLeft {
+                exposureSunBar(normalizedEV: normalizedEV)
+            }
+        }
+        .position(x: clampedX + (sunOnLeft ? -14 : 14), y: clampedY)
+    }
+
+    private func exposureSunBar(normalizedEV: CGFloat) -> some View {
+        ZStack {
+            if isAdjustingExposureDrag || abs(cameraEngine.telemetry.evBias) > 0.08 {
+                Capsule()
+                    .fill(Color.black.opacity(0.55))
+                    .frame(width: 3, height: 64)
+                Capsule()
+                    .fill(Color("AccentColor").opacity(0.9))
+                    .frame(width: 1.6, height: 64)
+            }
+            Image(systemName: "sun.max.fill")
+                .font(.system(size: 14, weight: .bold))
+                .foregroundStyle(Color("AccentColor"))
+                .shadow(color: .black.opacity(0.85), radius: 2.5)
+                .offset(y: -normalizedEV * 26.0)
+        }
+        .frame(width: 20, height: 68)
     }
 
     private var thermalBannerText: String? {
@@ -574,13 +1289,13 @@ public struct ViewfinderScreen: View {
                 Link("去开启权限", destination: settingsURL)
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(.black)
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 8)
+                    .padding(.horizontal, 18)
+                    .padding(.vertical, 10)
                     .background(Color("AccentColor"), in: Capsule())
             }
         }
         .padding(24)
-        .background(.black.opacity(0.85), in: RoundedRectangle(cornerRadius: 20))
+        .background(.black.opacity(0.88), in: RoundedRectangle(cornerRadius: 20))
     }
 
     private var sessionInterruptionOverlay: some View {
@@ -594,120 +1309,61 @@ public struct ViewfinderScreen: View {
                 .multilineTextAlignment(.center)
         }
         .padding(18)
-        .background(.black.opacity(0.78), in: RoundedRectangle(cornerRadius: 16))
+        .background(.black.opacity(0.80), in: RoundedRectangle(cornerRadius: 16))
     }
 
-    // MARK: - Bottom Control Deck (One-Handed Thumb Ergonomics)
+    // MARK: - Portrait Bottom Control Deck (ZStack-Centered Zoom Wheel + Fixed `全部` Strip)
 
     private var bottomControlDeck: some View {
-        VStack(spacing: 10) {
-            // Zoom Row + Thumb-Zone Flip Camera Button on the Right End
-            HStack(spacing: 10) {
-                if settings.isProMode && cameraEngine.capabilities.supportsVariableAperture {
-                    Button {
-                        withAnimation(.snappy(duration: 0.2)) {
-                            showProApertureStrip.toggle()
-                        }
-                    } label: {
-                        Text(VariableApertureBridge.formatApertureStop(cameraEngine.telemetry.aperture))
-                            .font(.system(size: 11, weight: .bold, design: .monospaced))
-                            .foregroundStyle(showProApertureStrip ? .black : Color("AccentColor"))
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 6)
-                            .background(
-                                showProApertureStrip ? Color("AccentColor") : Color.white.opacity(0.12),
-                                in: Capsule()
-                            )
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("手动光圈档位")
-                }
-
-                Spacer(minLength: 0)
-
+        VStack(spacing: 8) {
+            // Zoom Row: true ZStack-centered above Shutter, with optional Pro aperture on left & Flip on right!
+            ZStack {
                 zoomWheel
 
-                Spacer(minLength: 0)
-
-                // Flip front/rear camera placed in ergonomic thumb zone (40×40pt)
-                Button {
-                    motionTracker.clearGuidance()
-                    Task { await directorCoordinator.resetSession() }
-                    cameraEngine.toggleCameraPosition()
-                } label: {
-                    Image(systemName: "arrow.triangle.2.circlepath.camera")
-                        .font(.system(size: 16, weight: .medium))
-                        .foregroundStyle(.white.opacity(0.92))
-                        .frame(width: 40, height: 40)
-                        .background(Color.white.opacity(0.12), in: Circle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("切换前后镜头")
-            }
-            .padding(.horizontal, 16)
-            .padding(.top, 8)
-
-            // Optional Pro-Mode Physical Aperture & Manual Reset Strip (hidden by default!)
-            if settings.isProMode && showProApertureStrip {
-                HStack(spacing: 8) {
-                    if cameraEngine.capabilities.supportsVariableAperture {
-                        ForEach(cameraEngine.capabilities.supportedApertureStops, id: \.self) { stop in
-                            let isSelected = abs(cameraEngine.telemetry.aperture - stop) < 0.12
-                            Button {
-                                cameraEngine.setPhysicalAperture(stop)
-                            } label: {
-                                Text(VariableApertureBridge.formatApertureStop(stop))
-                                    .font(.system(size: 11.5, weight: .bold, design: .monospaced))
-                                    .foregroundStyle(isSelected ? .black : .white)
-                                    .padding(.horizontal, 11)
-                                    .padding(.vertical, 5)
-                                    .background(
-                                        isSelected ? Color("AccentColor") : Color.white.opacity(0.10),
-                                        in: Capsule()
-                                    )
+                HStack {
+                    if settings.isProMode && cameraEngine.capabilities.supportsVariableAperture {
+                        Button {
+                            withAnimation(.snappy(duration: 0.2)) {
+                                showProApertureStrip.toggle()
                             }
-                            .buttonStyle(.plain)
+                        } label: {
+                            Text(VariableApertureBridge.formatApertureStop(cameraEngine.telemetry.aperture))
+                                .font(.system(size: 11, weight: .bold, design: .monospaced))
+                                .foregroundStyle(showProApertureStrip ? .black : Color("AccentColor"))
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 6)
+                                .background(
+                                    showProApertureStrip ? Color("AccentColor") : Color.white.opacity(0.12),
+                                    in: Capsule()
+                                )
+                                .frame(minWidth: 44, minHeight: 44)
+                                .contentShape(Rectangle())
                         }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("手动光圈档位")
                     }
 
-                    if cameraEngine.isHardwareLockedByAI {
-                        Button("恢复自动") {
-                            Task { await cameraEngine.resetToAutomatic() }
-                        }
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 5)
-                        .background(Color.white.opacity(0.16), in: Capsule())
-                    }
+                    Spacer(minLength: 0)
+
+                    flipCameraButton
                 }
-                .transition(.opacity.combined(with: .move(edge: .top)))
+            }
+            .padding(.horizontal, 14)
+            .padding(.top, 4)
+
+            // Optional Pro-Mode Physical Aperture & Manual Reset Strip
+            if settings.isProMode && showProApertureStrip {
+                proApertureStripContent
+                    .transition(.opacity.combined(with: .move(edge: .top)))
             }
 
-            // Inline Filter Intensity Slider (shown when tapping active non-original filter)
+            // Inline Filter Intensity Slider
             if showFilterIntensitySlider && !cameraEngine.activeRecipe.isIdentity {
-                HStack(spacing: 10) {
-                    Text("滤镜浓淡")
-                        .font(.caption2.weight(.medium))
-                        .foregroundStyle(.white.opacity(0.75))
-                    Slider(
-                        value: Binding(
-                            get: { cameraEngine.filterIntensity },
-                            set: { cameraEngine.setFilterIntensity($0) }
-                        ),
-                        in: 0.0...1.0
-                    )
-                    .tint(Color("AccentColor"))
-                    Text("\(Int((cameraEngine.filterIntensity * 100).rounded()))%")
-                        .font(.caption2.monospacedDigit().weight(.semibold))
-                        .foregroundStyle(Color("AccentColor"))
-                        .frame(width: 34, alignment: .trailing)
-                }
-                .padding(.horizontal, 18)
-                .transition(.opacity.combined(with: .move(edge: .bottom)))
+                filterIntensitySliderBar
+                    .transition(.opacity.combined(with: .move(edge: .bottom)))
             }
 
-            // Visual Color-Signature Filter Disc Strip
+            // Visual Color-Signature Filter Disc Strip (Fixed trailing `全部` button!)
             visualFilterStrip
 
             // Primary Action Row: Gallery/Darkroom | Emerald-Halo Shutter | "帮我拍" AI Button
@@ -717,7 +1373,9 @@ public struct ViewfinderScreen: View {
                 ProShutterButton(
                     isCapturingPhoto: cameraEngine.isCapturingPhoto,
                     isCapturingBurst: cameraEngine.isCapturingBurst,
+                    isCountingDown: countdownRemaining != nil,
                     isAligned: motionTracker.hasActiveGuidance && motionTracker.isAligned,
+                    isDisabled: cameraEngine.authorizationStatus == .denied || cameraEngine.authorizationStatus == .restricted,
                     enableHaptics: settings.enableHaptics,
                     onSingleCapture: {
                         triggerSingleCapture()
@@ -739,11 +1397,15 @@ public struct ViewfinderScreen: View {
                     },
                     onHoldEndListening: {
                         endVoiceCommandCapture()
+                    },
+                    onHoldCancelListening: {
+                        cancelVoiceCommandCapture()
                     }
                 )
+                .disabled(cameraEngine.authorizationStatus == .denied || cameraEngine.authorizationStatus == .restricted)
             }
             .padding(.horizontal, 24)
-            .padding(.bottom, 12)
+            .padding(.bottom, 10)
         }
         .background(Color.black)
     }
@@ -752,16 +1414,16 @@ public struct ViewfinderScreen: View {
         let stops = cameraEngine.capabilities.availableZoomFactors
         let currentZoom = cameraEngine.telemetry.zoomFactor
 
-        return HStack(spacing: 6) {
+        return HStack(spacing: 2) {
             ForEach(stops, id: \.self) { factor in
                 let isSelected = isZoomFactorActive(factor, current: currentZoom, allStops: stops)
                 Button {
                     cameraEngine.setDisplayZoomFactor(factor, animated: true)
                 } label: {
-                    Text(formatZoomStop(factor, isSelected: isSelected))
-                        .font(.system(size: isSelected ? 12 : 11, weight: isSelected ? .bold : .medium, design: .monospaced))
-                        .foregroundStyle(isSelected ? Color("AccentColor") : .white.opacity(0.82))
-                        .frame(minWidth: 34, minHeight: 30)
+                    Text(formatZoomStop(factor, currentZoom: currentZoom, isSelected: isSelected))
+                        .font(.system(size: isSelected ? 11.5 : 10.5, weight: isSelected ? .bold : .medium, design: .monospaced))
+                        .foregroundStyle(isSelected ? Color("AccentColor") : .white.opacity(0.84))
+                        .frame(minWidth: 32, minHeight: 30)
                         .background(
                             Circle()
                                 .fill(isSelected ? Color.white.opacity(0.18) : Color.white.opacity(0.07))
@@ -770,97 +1432,99 @@ public struct ViewfinderScreen: View {
                             Circle()
                                 .strokeBorder(isSelected ? Color("AccentColor").opacity(0.85) : Color.clear, lineWidth: 1.0)
                         )
+                        .frame(minWidth: 38, minHeight: 44)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
             }
         }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 4)
+        .padding(.horizontal, 6)
         .background(Color.white.opacity(0.06), in: Capsule())
     }
 
     private var visualFilterStrip: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 12) {
-                ForEach(persistenceStore.pinnedPresets) { preset in
-                    let isSelected = cameraEngine.activePresetID == preset.id
-                    Button {
-                        selectFilterPreset(preset)
-                    } label: {
-                        VStack(spacing: 4) {
-                            ZStack {
-                                PresetColorSignatureSwatch(recipe: preset.recipe)
-                                    .frame(width: 34, height: 34)
-                                    .clipShape(Circle())
-                                if preset.recipe.isIdentity {
-                                    Image(systemName: "circle.slash")
-                                        .font(.system(size: 13, weight: .semibold))
-                                        .foregroundStyle(.white.opacity(0.82))
-                                } else if isSelected {
-                                    Image(systemName: "slider.horizontal.3")
-                                        .font(.system(size: 11, weight: .bold))
-                                        .foregroundStyle(.white)
-                                        .shadow(color: .black.opacity(0.7), radius: 2)
+        HStack(spacing: 0) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(persistenceStore.pinnedPresets) { preset in
+                        let isSelected = cameraEngine.activePresetID == preset.id
+                        Button {
+                            selectFilterPreset(preset)
+                        } label: {
+                            VStack(spacing: 4) {
+                                ZStack {
+                                    PresetColorSignatureSwatch(recipe: preset.recipe)
+                                        .frame(width: 34, height: 34)
+                                        .clipShape(Circle())
+                                    if preset.recipe.isIdentity {
+                                        Image(systemName: "circle.slash")
+                                            .font(.system(size: 13, weight: .semibold))
+                                            .foregroundStyle(.white.opacity(0.82))
+                                    } else if isSelected {
+                                        Image(systemName: "slider.horizontal.3")
+                                            .font(.system(size: 11, weight: .bold))
+                                            .foregroundStyle(.white)
+                                            .shadow(color: .black.opacity(0.75), radius: 2)
+                                    }
                                 }
+                                .overlay(
+                                    Circle()
+                                        .strokeBorder(
+                                            isSelected ? Color("AccentColor") : Color.white.opacity(0.24),
+                                            lineWidth: isSelected ? 2.2 : 0.9
+                                        )
+                                )
+
+                                Text(preset.name)
+                                    .font(.system(size: 10.5, weight: isSelected ? .bold : .medium))
+                                    .foregroundStyle(isSelected ? Color("AccentColor") : .white.opacity(0.84))
+                                    .lineLimit(1)
                             }
-                            .overlay(
-                                Circle()
-                                    .strokeBorder(
-                                        isSelected ? Color("AccentColor") : Color.white.opacity(0.24),
-                                        lineWidth: isSelected ? 2.2 : 0.9
-                                    )
-                            )
-
-                            Text(preset.name)
-                                .font(.system(size: 10.5, weight: isSelected ? .bold : .medium))
-                                .foregroundStyle(isSelected ? Color("AccentColor") : .white.opacity(0.82))
-                                .lineLimit(1)
+                            .frame(minWidth: 48, minHeight: 52)
+                            .contentShape(Rectangle())
                         }
-                        .frame(minWidth: 46)
+                        .buttonStyle(.plain)
                     }
-                    .buttonStyle(.plain)
                 }
-
-                // "全部" half-sheet button (snapshots ONE preview image on tap — P1-2 fix!)
-                Button {
-                    openPresetLibraryHalfSheet()
-                } label: {
-                    VStack(spacing: 4) {
-                        ZStack {
-                            Circle()
-                                .fill(Color.white.opacity(0.14))
-                                .frame(width: 34, height: 34)
-                            Image(systemName: "square.grid.2x2")
-                                .font(.system(size: 13, weight: .semibold))
-                                .foregroundStyle(.white)
-                        }
-                        Text("全部")
-                            .font(.system(size: 10.5, weight: .medium))
-                            .foregroundStyle(.white.opacity(0.75))
-                    }
-                    .frame(minWidth: 42)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("打开全部滤镜")
+                .padding(.leading, 14)
+                .padding(.trailing, 8)
             }
-            .padding(.horizontal, 16)
+
+            Rectangle()
+                .fill(Color.white.opacity(0.14))
+                .frame(width: 0.8, height: 30)
+
+            // Fixed trailing "全部" half-sheet button — never clipped on 375pt/393pt screens!
+            Button {
+                openPresetLibraryHalfSheet()
+            } label: {
+                VStack(spacing: 4) {
+                    ZStack {
+                        Circle()
+                            .fill(Color.white.opacity(0.14))
+                            .frame(width: 34, height: 34)
+                        Image(systemName: "square.grid.2x2")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(.white)
+                    }
+                    Text("全部")
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(.white.opacity(0.80))
+                        .lineLimit(1)
+                }
+                .frame(minWidth: 48, minHeight: 52)
+                .contentShape(Rectangle())
+                .padding(.leading, 6)
+                .padding(.trailing, 12)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("打开全部滤镜")
         }
     }
 
     private var galleryAndDarkroomButton: some View {
         Button {
-            if let captured = cameraEngine.lastCapturedPhoto {
-                // P1-3 fix: only attach phAssetLocalID if it matches this exact captured photo's UUID!
-                let matchingLocalID = (latestSavedAsset?.photoID == captured.id) ? latestSavedAsset?.localID : nil
-                let existing = matchingLocalID.flatMap { persistenceStore.fetchProject(phAssetLocalID: $0) }
-                presentFullScreenCover(.darkroom(DarkroomSessionInput.fromCapturedPhoto(
-                    captured,
-                    phAssetLocalID: matchingLocalID,
-                    existingProject: existing
-                )))
-            } else {
-                showPhotosPicker = true
-            }
+            Task { await openLatestOrPhotosInDarkroom() }
         } label: {
             thumbnailBox
         }
@@ -882,12 +1546,24 @@ public struct ViewfinderScreen: View {
         .accessibilityLabel("打开修图或系统相册")
     }
 
+    private var resolvedGalleryThumbnail: UIImage? {
+        let currentEngineID = cameraEngine.lastCapturedPhoto?.id
+        if let override = fallbackGalleryThumbnail, override.enginePhotoID == currentEngineID {
+            return override.image
+        }
+        if let cg = cameraEngine.lastCapturedPhoto?.previewCGImage {
+            return UIImage(cgImage: cg)
+        }
+        return fallbackGalleryThumbnail?.image
+    }
+
     private var thumbnailBox: some View {
         ZStack {
-            if let latestThumbnail {
-                Image(uiImage: latestThumbnail)
+            if let thumbnail = resolvedGalleryThumbnail {
+                Image(uiImage: thumbnail)
                     .resizable()
                     .scaledToFill()
+                    .transaction { $0.animation = nil }
             } else {
                 Color.white.opacity(0.12)
                 Image(systemName: "photo.on.rectangle.angled")
@@ -904,6 +1580,44 @@ public struct ViewfinderScreen: View {
     }
 
     // MARK: - Actions & Pipelines
+
+    private func openLatestOrPhotosInDarkroom() async {
+        guard let captured = cameraEngine.lastCapturedPhoto else {
+            showPhotosPicker = true
+            return
+        }
+
+        // Wait for any in-flight save of this photo so Darkroom gets its exact phAssetLocalID (zero duplicate saves!)
+        var matchingLocalID: String? = (latestSavedAsset?.photoID == captured.id) ? latestSavedAsset?.localID : nil
+        if matchingLocalID == nil, let pending = pendingPhotoSave, pending.photoID == captured.id {
+            matchingLocalID = await pending.task.value
+        }
+
+        let existing = matchingLocalID.flatMap { persistenceStore.fetchProject(phAssetLocalID: $0) }
+
+        if captured.imageData.isEmpty, let localID = matchingLocalID {
+            // Raw bytes were freed to reclaim RAM after PhotoKit save — load seamlessly from PhotoKit!
+            do {
+                let loaded = try await photoExporter.loadAssetForDarkroom(localIdentifier: localID)
+                presentFullScreenCover(.darkroom(DarkroomSessionInput.fromLoadedAsset(loaded, existingProject: existing)))
+                return
+            } catch {
+                showPhotosPicker = true
+                return
+            }
+        }
+
+        guard !captured.imageData.isEmpty else {
+            showPhotosPicker = true
+            return
+        }
+
+        presentFullScreenCover(.darkroom(DarkroomSessionInput.fromCapturedPhoto(
+            captured,
+            phAssetLocalID: matchingLocalID,
+            existingProject: existing
+        )))
+    }
 
     private func selectFilterPreset(_ preset: UserPresetDTO) {
         if preset.recipe.isIdentity {
@@ -924,24 +1638,25 @@ public struct ViewfinderScreen: View {
     }
 
     private func openPresetLibraryHalfSheet() {
-        // P1-2 fix: take ONE snapshot on tap rather than re-creating CGImage at 15Hz in body
-        if let cg = cameraEngine.captureCurrentPreviewCGImage() {
-            presetLibrarySampleImage = UIImage(cgImage: cg)
-        }
         showPresetLibrary = true
+        // Capture preview sample asynchronously so tapping "全部" never blocks main thread GPU!
+        let engine = cameraEngine
+        Task { @MainActor in
+            if let cg = engine.captureCurrentPreviewCGImage() {
+                presetLibrarySampleImage = UIImage(cgImage: cg)
+            }
+        }
     }
 
     private var autoPatrolTaskKey: String {
-        "\(settings.directorMode.rawValue)-\(settings.autoPatrolInterval)-\(cameraEngine.shouldPauseAutoPatrol)-\(activeCover != nil)-\(showSettings)-\(showPresetLibrary)-\(showPhotosPicker)"
+        "\(settings.directorMode.rawValue)-\(settings.autoPatrolInterval)-\(cameraEngine.shouldPauseAutoPatrol)-\(activeCover != nil)-\(hasAnyModalSheet)"
     }
 
     private func runAutoPatrolLoop() async {
         guard settings.directorMode == .autoPatrol,
               !cameraEngine.shouldPauseAutoPatrol,
               activeCover == nil,
-              !showSettings,
-              !showPresetLibrary,
-              !showPhotosPicker else {
+              !hasAnyModalSheet else {
             return
         }
 
@@ -950,15 +1665,21 @@ public struct ViewfinderScreen: View {
             try? await Task.sleep(nanoseconds: intervalNs)
             guard !Task.isCancelled else { break }
 
-            // Auto-quiet: stop nagging once already aligned in sweet spot!
+            if let backoff = autoPatrolOfflineBackoffUntil, Date() < backoff {
+                continue
+            }
+
             guard settings.directorMode == .autoPatrol,
                   settings.hasAPIKey,
                   cameraEngine.isSessionRunning,
                   !cameraEngine.shouldPauseAutoPatrol,
                   !cameraEngine.isCapturingPhoto,
                   !cameraEngine.isCapturingBurst,
+                  countdownRemaining == nil,
                   !speechRecognizer.isListening,
-                  !motionTracker.isAligned else {
+                  !motionTracker.isAligned,
+                  !motionTracker.isAwaitingVerification,
+                  !isAnalyzingDirector else {
                 continue
             }
 
@@ -966,19 +1687,26 @@ public struct ViewfinderScreen: View {
         }
     }
 
+    private func cancelVerificationAndResetRound() {
+        verificationTask?.cancel()
+        verificationTask = nil
+        smartZoomVerifyTask?.cancel()
+        smartZoomVerifyTask = nil
+        verificationRound = 0
+        motionTracker.clearVerificationPending()
+    }
+
     private func triggerDirectorAnalysis(userIntent: String?, silentOnMissingKey: Bool = false) async {
         if !settings.hasAPIKey {
             if !silentOnMissingKey {
-                withAnimation(.snappy) {
-                    showMissingKeyBanner = true
-                }
+                presentMissingKeyBanner()
             }
             return
         }
 
+        cancelVerificationAndResetRound()
         await settings.syncClient(deepSeekClient)
 
-        // Snapshot device physical attitude at the EXACT instant the preview frame is grabbed
         let anchorAttitude = motionTracker.snapshotAnchorAttitude()
         let encodedFrame: EncodedImageResult
         do {
@@ -993,8 +1721,15 @@ public struct ViewfinderScreen: View {
         let telemetrySnapshot = cameraEngine.telemetry
         let capabilitiesSnapshot = cameraEngine.capabilities
 
+        analysisGeneration &+= 1
+        let myGen = analysisGeneration
+        let myCapSeq = captureSequence
         isAnalyzingDirector = true
-        defer { isAnalyzingDirector = false }
+        defer {
+            if analysisGeneration == myGen {
+                isAnalyzingDirector = false
+            }
+        }
 
         do {
             let decision = try await directorCoordinator.requestAnalysis(
@@ -1003,20 +1738,169 @@ public struct ViewfinderScreen: View {
                 capabilities: capabilitiesSnapshot,
                 userIntent: userIntent
             )
-            // Drive 60fps local visual arrows + reticle + haptic lock-in immediately
-            motionTracker.applyGuidance(
-                decision.guidance,
-                anchor: anchorAttitude,
-                zoomFactor: telemetrySnapshot.zoomFactor
-            )
-            // Silently tune hardware for Cinema Autopilot dashboard (only allow zoom jump on explicit voice intent)
+            guard !Task.isCancelled,
+                  captureSequence == myCapSeq,
+                  activeCover == nil,
+                  !hasAnyModalSheet else {
+                return
+            }
+
+            // Drop stale slow-LTE responses if user already turned away (> 28° angular drift!)
+            if let anchor = anchorAttitude, motionTracker.angularDriftDegrees(from: anchor) > 28.0 {
+                return
+            }
+
+            autoPatrolOfflineBackoffUntil = nil
+
             let allowZoom = (userIntent != nil && !userIntent!.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-            _ = await cameraEngine.apply(directorDecision: decision, allowZoomOverride: allowZoom)
+            let isSmartZoom = (decision.guidance?.direction == .zoomIn || decision.guidance?.direction == .zoomOut)
+            _ = await cameraEngine.apply(
+                directorDecision: decision,
+                allowZoomOverride: allowZoom,
+                isVerificationPass: false
+            )
+
+            if isSmartZoom, let recZoom = decision.guidance?.recommendedZoomFactor {
+                // Confirm automatic optical zoom smoothly, then schedule ONE 0.75s post-ramp verification check
+                let zoomLabel = abs(recZoom.rounded() - recZoom) < 0.05
+                    ? "\(Int(recZoom.rounded()))×"
+                    : String(format: "%.1f×", recZoom)
+                flashToast("已切至 \(zoomLabel)")
+                motionTracker.clearGuidance()
+                schedulePostSmartZoomVerification(expectedCaptureSeq: myCapSeq)
+            } else {
+                motionTracker.applyGuidance(
+                    decision.guidance,
+                    anchor: anchorAttitude,
+                    zoomFactor: telemetrySnapshot.zoomFactor,
+                    reasonShort: decision.reasonShort,
+                    requiresVisualVerification: true
+                )
+            }
         } catch let dsError as DeepSeekError where dsError == .cancelled {
-            // Superseded by newer frame — ignore cleanly.
+            // Superseded by newer frame, shutter, or cancellation — ignore cleanly.
         } catch {
-            if !silentOnMissingKey {
+            if silentOnMissingKey {
+                // Prevent flashing "正在看画面…" every 2.5s when offline
+                autoPatrolOfflineBackoffUntil = Date().addingTimeInterval(10.0)
+            } else {
                 flashToast(error.localizedDescription)
+            }
+        }
+    }
+
+    private func schedulePostSmartZoomVerification(expectedCaptureSeq: UInt64) {
+        smartZoomVerifyTask?.cancel()
+        smartZoomVerifyTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 750_000_000)
+            guard !Task.isCancelled,
+                  captureSequence == expectedCaptureSeq,
+                  activeCover == nil,
+                  !hasAnyModalSheet,
+                  cameraEngine.isSessionRunning,
+                  !cameraEngine.isCapturingPhoto,
+                  !cameraEngine.isCapturingBurst else {
+                return
+            }
+            await triggerDirectorAnalysis(userIntent: nil, silentOnMissingKey: true)
+        }
+    }
+
+    /// V2.2 Verify-on-Align loop with 2.5s fail-safe timeout, full cancellation on timeout/shutter/rotate,
+    /// and nil-guidance safety guard.
+    private func triggerVisualVerification() {
+        guard settings.hasAPIKey,
+              cameraEngine.isSessionRunning,
+              activeCover == nil,
+              !hasAnyModalSheet,
+              !cameraEngine.isCapturingPhoto,
+              !cameraEngine.isCapturingBurst else {
+            if motionTracker.isAwaitingVerification {
+                motionTracker.confirmVerificationAligned(reasonShort: nil)
+            }
+            return
+        }
+
+        verificationTask?.cancel()
+        verificationRound += 1
+        let currentRound = verificationRound
+        let myCapSeq = captureSequence
+
+        verificationTask = Task { @MainActor in
+            let timeoutTask = Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 2_500_000_000)
+                guard !Task.isCancelled else { return }
+                if motionTracker.isAwaitingVerification {
+                    // Cancel the slow-LTE network request so late response never pollutes session memory!
+                    verificationTask?.cancel()
+                    Task { await directorCoordinator.cancelCurrent() }
+                    motionTracker.confirmVerificationAligned(reasonShort: nil)
+                }
+            }
+            defer { timeoutTask.cancel() }
+
+            await settings.syncClient(deepSeekClient)
+
+            let anchorAttitude = motionTracker.snapshotAnchorAttitude()
+            let encodedFrame: EncodedImageResult
+            do {
+                encodedFrame = try cameraEngine.captureCurrentPreviewForAI(preset: .viewfinder)
+            } catch {
+                if !Task.isCancelled && motionTracker.isAwaitingVerification {
+                    motionTracker.confirmVerificationAligned(reasonShort: nil)
+                }
+                return
+            }
+
+            let telemetrySnapshot = cameraEngine.telemetry
+            let capabilitiesSnapshot = cameraEngine.capabilities
+
+            do {
+                let decision = try await directorCoordinator.verifyAlignment(
+                    imageData: encodedFrame.jpegData,
+                    telemetry: telemetrySnapshot,
+                    capabilities: capabilitiesSnapshot,
+                    verificationRound: currentRound
+                )
+                guard !Task.isCancelled,
+                      captureSequence == myCapSeq,
+                      motionTracker.isAwaitingVerification else {
+                    return
+                }
+
+                let passedVerification = (decision.guidance?.isAligned == true)
+                    || (currentRound >= 2 && decision.defects.isEmpty)
+
+                if passedVerification {
+                    motionTracker.confirmVerificationAligned(reasonShort: decision.reasonShort)
+                    _ = await cameraEngine.apply(
+                        directorDecision: decision,
+                        allowZoomOverride: false,
+                        isVerificationPass: true
+                    )
+                } else if let nextGuidance = decision.guidance {
+                    motionTracker.applyGuidance(
+                        nextGuidance,
+                        anchor: anchorAttitude,
+                        zoomFactor: telemetrySnapshot.zoomFactor,
+                        reasonShort: decision.reasonShort,
+                        requiresVisualVerification: currentRound < 2
+                    )
+                    _ = await cameraEngine.apply(
+                        directorDecision: decision,
+                        allowZoomOverride: false,
+                        isVerificationPass: true
+                    )
+                } else {
+                    motionTracker.confirmVerificationAligned(reasonShort: decision.reasonShort)
+                }
+            } catch let dsError as DeepSeekError where dsError == .cancelled {
+                // Superseded or cancelled cleanly.
+            } catch {
+                guard !Task.isCancelled else { return }
+                if motionTracker.isAwaitingVerification {
+                    motionTracker.confirmVerificationAligned(reasonShort: nil)
+                }
             }
         }
     }
@@ -1026,8 +1910,14 @@ public struct ViewfinderScreen: View {
         Task {
             do {
                 try await speechRecognizer.startListening()
+            } catch let speechError as SpeechRecognizerError {
+                showVoiceCommandOverlay = false
+                if case .unauthorized = speechError {
+                    showMicPermissionAlert = true
+                } else {
+                    flashToast(speechError.localizedDescription)
+                }
             } catch {
-                // P1-10 fix: always dismiss voice overlay when microphone startup fails
                 showVoiceCommandOverlay = false
                 flashToast(error.localizedDescription)
             }
@@ -1045,39 +1935,129 @@ public struct ViewfinderScreen: View {
         }
     }
 
+    private func cancelVoiceCommandCapture() {
+        speechRecognizer.cancelListening()
+        showVoiceCommandOverlay = false
+    }
+
     private func triggerSingleCapture() {
+        guard !cameraEngine.isCapturingPhoto,
+              !cameraEngine.isCapturingBurst,
+              cameraEngine.authorizationStatus == .authorized else {
+            return
+        }
+
+        // Tapping shutter during self-timer countdown cancels cleanly
+        if countdownRemaining != nil {
+            cancelCountdown()
+            return
+        }
+
+        if selfTimer != .off {
+            startSelfTimerCountdown(seconds: selfTimer.rawValue)
+            return
+        }
+
+        performImmediateSingleCapture()
+    }
+
+    private func startSelfTimerCountdown(seconds: Int) {
+        countdownTask?.cancel()
+        countdownRemaining = seconds
+        countdownTask = Task { @MainActor in
+            for remaining in stride(from: seconds, through: 1, by: -1) {
+                guard !Task.isCancelled else { return }
+                countdownRemaining = remaining
+                if settings.enableHaptics {
+                    UIImpactFeedbackGenerator(style: remaining == 1 ? .medium : .light).impactOccurred()
+                }
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+            }
+            guard !Task.isCancelled else { return }
+            countdownRemaining = nil
+            countdownTask = nil
+            performImmediateSingleCapture()
+        }
+    }
+
+    private func cancelCountdown() {
+        countdownTask?.cancel()
+        countdownTask = nil
+        countdownRemaining = nil
+    }
+
+    private func performImmediateSingleCapture() {
         guard !cameraEngine.isCapturingPhoto, !cameraEngine.isCapturingBurst else { return }
 
-        // Auto-quiet & clear framing history after taking a shot (preserves spoken style preference)
+        captureSequence &+= 1
+        cancelVerificationAndResetRound()
         motionTracker.clearGuidance()
-        Task { await directorCoordinator.recordShutterCaptured() }
-
-        withAnimation(.easeIn(duration: 0.05)) { shutterFlashOpacity = 0.65 }
         Task {
-            try? await Task.sleep(nanoseconds: 70_000_000)
-            withAnimation(.easeOut(duration: 0.14)) { shutterFlashOpacity = 0.0 }
+            await directorCoordinator.cancelCurrent()
+            await directorCoordinator.recordShutterCaptured()
+        }
+
+        if settings.enableHaptics {
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        }
+
+        // Front Retina screen flash when front camera + flash ON
+        if cameraEngine.cameraPosition == .front && cameraEngine.flashMode == .on {
+            frontScreenFlashOpacity = 0.96
+            Task {
+                try? await Task.sleep(nanoseconds: 220_000_000)
+                withAnimation(.easeOut(duration: 0.16)) {
+                    frontScreenFlashOpacity = 0.0
+                }
+            }
+        } else {
+            withAnimation(.easeIn(duration: 0.05)) { shutterFlashOpacity = 0.65 }
+            Task {
+                try? await Task.sleep(nanoseconds: 70_000_000)
+                withAnimation(.easeOut(duration: 0.14)) { shutterFlashOpacity = 0.0 }
+            }
         }
 
         Task {
             do {
                 let photo = try await cameraEngine.capturePhoto()
-                // P1-4 fixed: previewCGImage is pre-baked upright by CameraEngine
-                if let cg = photo.previewCGImage {
-                    latestThumbnail = UIImage(cgImage: cg)
+                if photo.previewCGImage != nil {
+                    fallbackGalleryThumbnail = nil
                 } else if let img = UIImage(data: photo.imageData) {
-                    latestThumbnail = img
+                    fallbackGalleryThumbnail = (enginePhotoID: photo.id, image: img)
                 }
 
-                let exported = try await photoExporter.saveCapturedPhoto(photo)
-                // P1-3 fix: store paired (photo.id, localID)
-                latestSavedAsset = (photoID: photo.id, localID: exported.phAssetLocalID)
-                let project = PhotoProjectDTO(
-                    id: photo.id,
-                    phAssetLocalID: exported.phAssetLocalID,
-                    telemetry: photo.telemetry,
-                    currentRecipe: exported.appliedRecipe
-                )
-                persistenceStore.saveProject(project)
+                // Track pending save Task so opening Darkroom immediately awaits the exact phAssetLocalID!
+                let saveTask = Task<String?, Never> { @MainActor in
+                    do {
+                        let exported = try await photoExporter.saveCapturedPhoto(photo)
+                        latestSavedAsset = (photoID: photo.id, localID: exported.phAssetLocalID)
+                        let project = PhotoProjectDTO(
+                            id: photo.id,
+                            phAssetLocalID: exported.phAssetLocalID,
+                            telemetry: photo.telemetry,
+                            currentRecipe: exported.appliedRecipe
+                        )
+                        persistenceStore.saveProject(project)
+                        // Reclaim ~75MB ProRAW RAM now that PhotoKit safely owns the file!
+                        cameraEngine.releaseRawDataForLastCapturedPhoto()
+                        return exported.phAssetLocalID
+                    } catch let exportError as PhotoExportError {
+                        if case .photoLibraryUnauthorized = exportError {
+                            showPhotosPermissionAlert = true
+                        }
+                        flashToast(exportError.localizedDescription)
+                        return nil
+                    } catch {
+                        flashToast(error.localizedDescription)
+                        return nil
+                    }
+                }
+                pendingPhotoSave = (photoID: photo.id, task: saveTask)
+                _ = await saveTask.value
+                if pendingPhotoSave?.photoID == photo.id {
+                    pendingPhotoSave = nil
+                }
             } catch {
                 flashToast(error.localizedDescription)
             }
@@ -1085,9 +2065,19 @@ public struct ViewfinderScreen: View {
     }
 
     private func triggerBurstCapture() {
-        guard !cameraEngine.isCapturingBurst, !cameraEngine.isCapturingPhoto else { return }
+        guard !cameraEngine.isCapturingBurst,
+              !cameraEngine.isCapturingPhoto,
+              cameraEngine.authorizationStatus == .authorized else {
+            return
+        }
+        captureSequence &+= 1
+        cancelCountdown()
+        cancelVerificationAndResetRound()
         motionTracker.clearGuidance()
-        Task { await directorCoordinator.recordShutterCaptured() }
+        Task {
+            await directorCoordinator.cancelCurrent()
+            await directorCoordinator.recordShutterCaptured()
+        }
         Task {
             do {
                 let frames = try await cameraEngine.captureBurst(count: 5, intervalSeconds: 0.16)
@@ -1139,12 +2129,23 @@ public struct ViewfinderScreen: View {
         }
 
         if let data = try? await item.loadTransferable(type: Data.self), !data.isEmpty {
+            let isRAW = Self.detectIsRAWData(data)
             presentFullScreenCover(.darkroom(DarkroomSessionInput(
                 phAssetLocalID: item.itemIdentifier,
                 imageData: data,
-                isRAW: false
+                isRAW: isRAW,
+                isProRAW: isRAW
             )))
         }
+    }
+
+    private nonisolated static func detectIsRAWData(_ data: Data) -> Bool {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+              let uti = CGImageSourceGetType(source) as String? else {
+            return false
+        }
+        let lower = uti.lowercased()
+        return lower.contains("raw") || lower.contains("dng")
     }
 
     private func cycleCaptureFormat() {
@@ -1167,31 +2168,163 @@ public struct ViewfinderScreen: View {
         }
     }
 
-    private func showFocusReticle(at point: CGPoint) {
+    private func showFocusReticle(at point: CGPoint, locked: Bool) {
         withAnimation(.spring(response: 0.22, dampingFraction: 0.78)) {
             focusReticlePoint = point
         }
-        Task {
-            try? await Task.sleep(nanoseconds: 1_100_000_000)
-            if focusReticlePoint == point {
-                withAnimation(.easeOut(duration: 0.25)) {
-                    focusReticlePoint = nil
-                }
+        scheduleFocusReticleAutoHide(locked: locked)
+    }
+
+    private func scheduleFocusReticleAutoHide(locked: Bool) {
+        focusReticleHideTask?.cancel()
+        let durationNs: UInt64 = locked ? 2_800_000_000 : 2_000_000_000
+        focusReticleHideTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: durationNs)
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeOut(duration: 0.25)) {
+                focusReticlePoint = nil
+                isAdjustingExposureDrag = false
             }
+        }
+    }
+
+    private func presentMissingKeyBanner() {
+        withAnimation(.snappy) {
+            showMissingKeyBanner = true
+        }
+        missingKeyDismissTask?.cancel()
+        missingKeyDismissTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 6_000_000_000)
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeOut(duration: 0.22)) {
+                showMissingKeyBanner = false
+            }
+        }
+    }
+
+    private func dismissMissingKeyBanner() {
+        missingKeyDismissTask?.cancel()
+        missingKeyDismissTask = nil
+        withAnimation(.easeOut(duration: 0.18)) {
+            showMissingKeyBanner = false
         }
     }
 
     private func flashToast(_ message: String) {
         directorErrorToast = message
         Task {
-            try? await Task.sleep(nanoseconds: 2_800_000_000)
+            try? await Task.sleep(nanoseconds: 2_600_000_000)
             if directorErrorToast == message {
                 directorErrorToast = nil
             }
         }
     }
 
-    // MARK: - Zoom Formatting Helpers
+    private var proApertureStripContent: some View {
+        HStack(spacing: 6) {
+            if cameraEngine.capabilities.supportsVariableAperture {
+                ForEach(cameraEngine.capabilities.supportedApertureStops, id: \.self) { stop in
+                    let isSelected = abs(cameraEngine.telemetry.aperture - stop) < 0.12
+                    Button {
+                        cameraEngine.setPhysicalAperture(stop)
+                    } label: {
+                        Text(VariableApertureBridge.formatApertureStop(stop))
+                            .font(.system(size: 11.5, weight: .bold, design: .monospaced))
+                            .foregroundStyle(isSelected ? .black : .white)
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 6)
+                            .background(
+                                isSelected ? Color("AccentColor") : Color.white.opacity(0.10),
+                                in: Capsule()
+                            )
+                            .frame(minHeight: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+
+            if cameraEngine.isHardwareLockedByAI {
+                Button("恢复自动") {
+                    Task { await cameraEngine.resetToAutomatic() }
+                }
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(.white)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(Color.white.opacity(0.16), in: Capsule())
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
+            }
+        }
+    }
+
+    private var filterIntensitySliderBar: some View {
+        HStack(spacing: 10) {
+            Text("滤镜浓淡")
+                .font(.caption2.weight(.medium))
+                .foregroundStyle(.white.opacity(0.75))
+            Slider(
+                value: Binding(
+                    get: { cameraEngine.filterIntensity },
+                    set: { cameraEngine.setFilterIntensity($0) }
+                ),
+                in: 0.0...1.0
+            )
+            .tint(Color("AccentColor"))
+            Text("\(Int((cameraEngine.filterIntensity * 100).rounded()))%")
+                .font(.caption2.monospacedDigit().weight(.semibold))
+                .foregroundStyle(Color("AccentColor"))
+                .frame(width: 34, alignment: .trailing)
+        }
+        .padding(.horizontal, 18)
+    }
+
+    // MARK: - Orientation Sync Helpers
+
+    private func resolveCurrentInterfaceOrientation(fallbackSize: CGSize) -> CameraInterfaceOrientation {
+        let windowScene = UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .first { $0.activationState == .foregroundActive }
+            ?? UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
+
+        if let sceneOrientation = windowScene?.interfaceOrientation {
+            switch sceneOrientation {
+            case .landscapeLeft:
+                return .landscapeLeft
+            case .landscapeRight:
+                return .landscapeRight
+            case .portrait, .portraitUpsideDown:
+                return .portrait
+            case .unknown:
+                break
+            @unknown default:
+                break
+            }
+        }
+
+        if fallbackSize.width > fallbackSize.height {
+            return UIDevice.current.orientation == .landscapeRight ? .landscapeLeft : .landscapeRight
+        }
+        return .portrait
+    }
+
+    private func syncInterfaceOrientation(for size: CGSize) {
+        let orient = resolveCurrentInterfaceOrientation(fallbackSize: size)
+        guard orient != lastSyncedOrientation else { return }
+
+        if lastSyncedOrientation != nil {
+            focusReticlePoint = nil
+            isAdjustingExposureDrag = false
+            cancelVerificationAndResetRound()
+            Task { await directorCoordinator.cancelCurrent() }
+        }
+        lastSyncedOrientation = orient
+        cameraEngine.updateInterfaceOrientation(orient)
+        motionTracker.interfaceOrientation = orient
+    }
+
+    // MARK: - Zoom Formatting Helpers (Shows Live Pinch Readout e.g. `1.7x`!)
 
     private func isZoomFactorActive(_ factor: Double, current: Double, allStops: [Double]) -> Bool {
         guard let closest = allStops.min(by: { abs($0 - current) < abs($1 - current) }) else {
@@ -1200,39 +2333,93 @@ public struct ViewfinderScreen: View {
         return abs(closest - factor) < 0.01
     }
 
-    private func formatZoomStop(_ factor: Double, isSelected: Bool) -> String {
-        let base: String
-        if abs(factor.rounded() - factor) < 0.05 {
-            base = "\(Int(factor.rounded()))"
-        } else {
-            base = String(format: "%.1f", factor)
+    private func formatZoomStop(_ factor: Double, currentZoom: Double, isSelected: Bool) -> String {
+        if isSelected {
+            // Show exact live pinch readout (e.g., `1.7x`) when between optical stops!
+            let value = abs(currentZoom - factor) > 0.08 ? currentZoom : factor
+            if abs(value.rounded() - value) < 0.05 {
+                return "\(Int(value.rounded()))x"
+            }
+            return String(format: "%.1fx", value)
         }
-        return isSelected ? "\(base)x" : base
+        if abs(factor.rounded() - factor) < 0.05 {
+            return "\(Int(factor.rounded()))"
+        }
+        return String(format: "%.1f", factor)
     }
 }
 
-// MARK: - Tactile Shutter Button (Light Haptic + Emerald Alignment Halo + Radial Burst Ring)
+// MARK: - Live WYSIWYG Aspect Ratio Framing Mask (16:9 / 9:16 / 1:1)
+
+private struct AspectRatioFramingMask: View {
+    let aspectRatio: CaptureAspectRatio
+    let isLandscape: Bool
+
+    var body: some View {
+        GeometryReader { geo in
+            let w = geo.size.width
+            let h = geo.size.height
+            let targetRatio: CGFloat = {
+                switch aspectRatio {
+                case .ratio4x3: return w / max(h, 1)
+                case .ratio1x1: return 1.0
+                case .ratio16x9: return isLandscape ? (16.0 / 9.0) : (9.0 / 16.0)
+                }
+            }()
+
+            let currentRatio = w / max(h, 1)
+            let cropWidth: CGFloat = currentRatio > targetRatio ? h * targetRatio : w
+            let cropHeight: CGFloat = currentRatio > targetRatio ? h : w / targetRatio
+            let barW = max(0, (w - cropWidth) * 0.5)
+            let barH = max(0, (h - cropHeight) * 0.5)
+
+            ZStack {
+                if barH > 1 {
+                    VStack(spacing: 0) {
+                        Color.black.opacity(0.66).frame(height: barH)
+                        Spacer(minLength: 0)
+                        Color.black.opacity(0.66).frame(height: barH)
+                    }
+                }
+                if barW > 1 {
+                    HStack(spacing: 0) {
+                        Color.black.opacity(0.66).frame(width: barW)
+                        Spacer(minLength: 0)
+                        Color.black.opacity(0.66).frame(width: barW)
+                    }
+                }
+                Rectangle()
+                    .strokeBorder(Color.white.opacity(0.35), lineWidth: 0.7)
+                    .frame(width: cropWidth, height: cropHeight)
+            }
+        }
+    }
+}
+
+// MARK: - Unfreezable @GestureState Tactile Shutter Button (Drag-Out Cancel <= 52pt!)
 
 @MainActor
 private struct ProShutterButton: View {
     let isCapturingPhoto: Bool
     let isCapturingBurst: Bool
+    let isCountingDown: Bool
     let isAligned: Bool
+    let isDisabled: Bool
     let enableHaptics: Bool
     let onSingleCapture: () -> Void
     let onBurstCapture: () -> Void
 
-    @State private var isPressing: Bool = false
+    @GestureState private var isFingerDown: Bool = false
     @State private var holdProgress: CGFloat = 0.0
     @State private var didFireBurst: Bool = false
+    @State private var handledNormalEnd: Bool = false
     @State private var holdTask: Task<Void, Never>?
 
     private let emerald = Color(red: 0.28, green: 0.90, blue: 0.56)
 
     var body: some View {
         ZStack {
-            // Emerald halo glow when 60fps MotionGuidanceTracker locks into sweet spot!
-            if isAligned {
+            if isAligned && !isCountingDown {
                 Circle()
                     .stroke(emerald.opacity(0.85), lineWidth: 3.5)
                     .frame(width: 84, height: 84)
@@ -1240,12 +2427,10 @@ private struct ProShutterButton: View {
                     .transition(.scale(scale: 0.9).combined(with: .opacity))
             }
 
-            // Outer white shutter ring
             Circle()
-                .strokeBorder(isAligned ? emerald : Color.white, lineWidth: 3.5)
+                .strokeBorder(isCountingDown ? Color.red : (isAligned ? emerald : Color.white), lineWidth: 3.5)
                 .frame(width: 74, height: 74)
 
-            // Smooth radial progress arc while holding for burst capture (replaces static "长按连拍" text)
             if holdProgress > 0.01 {
                 Circle()
                     .trim(from: 0, to: holdProgress)
@@ -1254,75 +2439,101 @@ private struct ProShutterButton: View {
                     .frame(width: 74, height: 74)
             }
 
-            // Inner tactile shutter disc
-            Circle()
-                .fill(isCapturingBurst ? Color("AccentColor") : (isAligned ? emerald : Color.white))
-                .frame(width: 62, height: 62)
-                .scaleEffect((isPressing || isCapturingPhoto) ? 0.86 : 1.0)
-                .animation(.easeOut(duration: 0.12), value: isPressing)
-                .animation(.easeOut(duration: 0.12), value: isCapturingPhoto)
+            if isCountingDown {
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(Color.red)
+                    .frame(width: 28, height: 28)
+            } else {
+                Circle()
+                    .fill(isCapturingBurst ? Color("AccentColor") : (isAligned ? emerald : Color.white))
+                    .frame(width: 62, height: 62)
+                    .scaleEffect((isFingerDown || isCapturingPhoto) ? 0.86 : 1.0)
+                    .animation(.easeOut(duration: 0.12), value: isFingerDown)
+                    .animation(.easeOut(duration: 0.12), value: isCapturingPhoto)
+            }
         }
         .frame(width: 86, height: 86)
+        .opacity(isDisabled ? 0.38 : 1.0)
         .contentShape(Circle())
         .animation(.spring(response: 0.26, dampingFraction: 0.72), value: isAligned)
+        .allowsHitTesting(!isDisabled)
         .gesture(
             DragGesture(minimumDistance: 0)
-                .onChanged { _ in
-                    guard !isPressing else { return }
-                    isPressing = true
-                    didFireBurst = false
-                    holdProgress = 0.0
-
-                    if enableHaptics {
-                        let gen = UIImpactFeedbackGenerator(style: .light)
-                        gen.prepare()
-                        gen.impactOccurred()
-                    }
-
-                    holdTask?.cancel()
-                    holdTask = Task { @MainActor in
-                        let holdDuration: Double = 0.36
-                        let steps = 18
-                        let stepNs = UInt64((holdDuration / Double(steps)) * 1_000_000_000)
-                        for step in 1...steps {
-                            try? await Task.sleep(nanoseconds: stepNs)
-                            guard !Task.isCancelled, isPressing else { return }
-                            withAnimation(.linear(duration: 0.02)) {
-                                holdProgress = CGFloat(step) / CGFloat(steps)
-                            }
-                        }
-                        guard !Task.isCancelled, isPressing else { return }
-                        didFireBurst = true
-                        if enableHaptics {
-                            let gen = UIImpactFeedbackGenerator(style: .medium)
-                            gen.impactOccurred()
-                        }
-                        onBurstCapture()
-                    }
+                .updating($isFingerDown) { _, state, _ in
+                    state = true
                 }
-                .onEnded { _ in
+                .onEnded { value in
+                    handledNormalEnd = true
                     holdTask?.cancel()
                     holdTask = nil
                     let firedBurst = didFireBurst
-                    isPressing = false
                     didFireBurst = false
                     withAnimation(.easeOut(duration: 0.15)) {
                         holdProgress = 0.0
                     }
-                    if !firedBurst {
+                    // Drag-out cancel: only fire single shutter if finger released within 52pt of center
+                    let dx = value.location.x - 43.0
+                    let dy = value.location.y - 43.0
+                    if !firedBurst && hypot(dx, dy) <= 52.0 {
                         onSingleCapture()
                     }
                 }
         )
+        .onChange(of: isFingerDown) { _, isDown in
+            if isDown {
+                handledNormalEnd = false
+                didFireBurst = false
+                holdProgress = 0.0
+
+                if enableHaptics {
+                    let gen = UIImpactFeedbackGenerator(style: .light)
+                    gen.prepare()
+                    gen.impactOccurred()
+                }
+
+                // Do not start burst timer while cancelling a self-timer countdown
+                guard !isCountingDown else { return }
+
+                holdTask?.cancel()
+                holdTask = Task { @MainActor in
+                    let holdDuration: Double = 0.36
+                    let steps = 18
+                    let stepNs = UInt64((holdDuration / Double(steps)) * 1_000_000_000)
+                    for step in 1...steps {
+                        try? await Task.sleep(nanoseconds: stepNs)
+                        guard !Task.isCancelled, isFingerDown else { return }
+                        withAnimation(.linear(duration: 0.02)) {
+                            holdProgress = CGFloat(step) / CGFloat(steps)
+                        }
+                    }
+                    guard !Task.isCancelled, isFingerDown else { return }
+                    didFireBurst = true
+                    if enableHaptics {
+                        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                    }
+                    onBurstCapture()
+                }
+            } else if !handledNormalEnd {
+                // System cancelled the gesture (rotation, Home swipe, notification) — reset cleanly!
+                holdTask?.cancel()
+                holdTask = nil
+                didFireBurst = false
+                withAnimation(.easeOut(duration: 0.15)) {
+                    holdProgress = 0.0
+                }
+            }
+        }
         .onDisappear {
             holdTask?.cancel()
             holdTask = nil
+            didFireBurst = false
+            holdProgress = 0.0
         }
-        .accessibilityLabel("快门：轻点拍照，按住连拍")
+        .accessibilityLabel(isCountingDown ? "取消定时拍摄" : "快门：轻点拍照，按住连拍")
     }
 }
 
-// MARK: - Rule-of-Thirds Composition Grid
+// MARK: - Rule-of-Thirds Composition Grid (Outdoor Contrast Shadow)
 
 private struct RuleOfThirdsGridOverlay: View {
     var body: some View {
@@ -1340,7 +2551,8 @@ private struct RuleOfThirdsGridOverlay: View {
                     path.addLine(to: CGPoint(x: w, y: y))
                 }
             }
-            .stroke(Color.white.opacity(0.16), lineWidth: 0.6)
+            .stroke(Color.white.opacity(0.28), lineWidth: 0.65)
+            .shadow(color: .black.opacity(0.65), radius: 1.5)
         }
     }
 }

@@ -413,13 +413,22 @@ final class ColorRecipeCodecTests: XCTestCase {
         XCTAssertEqual(extremeGuidance.yawDeltaDegrees, 0.0, accuracy: 1e-6)
         XCTAssertEqual(extremeGuidance.shortLabel, "抬高镜头")
 
-        // Every MoveDirection has a concise 2-4 char plain-Chinese default label
+        // Every MoveDirection has a concise 2-6 char plain-Chinese default label
         for dir in MoveDirection.allCases {
             XCTAssertFalse(dir.defaultShortLabel.isEmpty)
-            XCTAssertLessThanOrEqual(dir.defaultShortLabel.count, 4)
+            XCTAssertLessThanOrEqual(dir.defaultShortLabel.count, 6)
         }
+        XCTAssertEqual(MoveDirection.zoomIn.defaultShortLabel, "切2倍更干净")
+        XCTAssertEqual(MoveDirection.zoomOut.defaultShortLabel, "换广角")
+        XCTAssertEqual(MoveDirection.zoomIn.formattedShortLabel(recommendedZoomFactor: 4.0), "切4倍更干净")
+        XCTAssertEqual(MoveDirection.zoomIn.formattedShortLabel(recommendedZoomFactor: 2.0), "切2倍更干净")
+        XCTAssertEqual(MoveDirection.zoomIn.formattedShortLabel(recommendedZoomFactor: nil), "切2倍更干净")
+        XCTAssertEqual(MoveDirection.zoomOut.formattedShortLabel(recommendedZoomFactor: 0.5), "切0.5倍广角")
+        XCTAssertEqual(MoveDirection.zoomOut.formattedShortLabel(recommendedZoomFactor: 1.0), "切1倍")
+        XCTAssertEqual(MoveDirection.zoomOut.formattedShortLabel(recommendedZoomFactor: nil), "换广角")
+        XCTAssertEqual(MoveDirection.left.formattedShortLabel(recommendedZoomFactor: 2.0), "往左移")
 
-        // Legacy JSON without `guidance`: score >= 85 synthesizes `.aligned`; score < 85 stays nil
+        // Legacy JSON without `guidance`: score >= 88 & empty defects synthesizes `.aligned`; < 88 or with defects stays nil
         let legacyAligned = try decoder.decode(
             DirectorDecision.self,
             from: Data(#"{"sceneType":"street","compositionScore":88,"tip":"不错"}"#.utf8)
@@ -428,11 +437,43 @@ final class ColorRecipeCodecTests: XCTestCase {
         XCTAssertEqual(legacyAligned.guidance?.isAligned, true)
         XCTAssertEqual(legacyAligned.guidance?.shortLabel, "完美")
 
-        let legacyUnaligned = try decoder.decode(
+        let legacyBelowThreshold = try decoder.decode(
             DirectorDecision.self,
-            from: Data(#"{"sceneType":"street","compositionScore":72,"tip":"调整一下"}"#.utf8)
+            from: Data(#"{"sceneType":"street","compositionScore":87,"tip":"不错"}"#.utf8)
         )
-        XCTAssertNil(legacyUnaligned.guidance)
+        XCTAssertNil(legacyBelowThreshold.guidance)
+
+        let legacyWithDefects = try decoder.decode(
+            DirectorDecision.self,
+            from: Data(#"{"sceneType":"street","compositionScore":95,"defects":["左侧有窗框遮挡"],"reasonShort":"避开左侧窗框"}"#.utf8)
+        )
+        XCTAssertEqual(legacyWithDefects.defects, ["左侧有窗框遮挡"])
+        XCTAssertEqual(legacyWithDefects.reasonShort, "避开左侧窗框")
+        XCTAssertNil(legacyWithDefects.guidance)
+
+        // Smart zoom guidance decoding & recommendedZoomFactor clamping
+        let zoomJSON = """
+        {
+          "defects": ["边缘有窗框杂物"],
+          "reasonShort": "切2倍画面更干净",
+          "compositionScore": 62,
+          "guidance": {
+            "direction": "zoomIn",
+            "amount": "medium",
+            "recommendedZoomFactor": 2.0,
+            "shortLabel": "切2倍更干净",
+            "isAligned": false
+          }
+        }
+        """
+        let zoomDecision = try decoder.decode(DirectorDecision.self, from: Data(zoomJSON.utf8)).clamped()
+        XCTAssertEqual(zoomDecision.defects, ["边缘有窗框杂物"])
+        XCTAssertEqual(zoomDecision.reasonShort, "切2倍画面更干净")
+        XCTAssertEqual(zoomDecision.guidance?.direction, .zoomIn)
+        XCTAssertEqual(zoomDecision.guidance?.recommendedZoomFactor, 2.0)
+
+        let clampedZoom = SpatialGuidance(direction: .zoomIn, recommendedZoomFactor: 50.0).clamped()
+        XCTAssertEqual(clampedZoom.recommendedZoomFactor, 10.0)
     }
 
     func testColorRecipeInterpolatedAndIgnoringGeometry() {
@@ -462,7 +503,9 @@ final class ColorRecipeCodecTests: XCTestCase {
                 grainAmount: 0.20,
                 grainSize: 1.40,
                 halationAmount: 0.30,
-                vignetteIntensity: 0.40
+                vignetteIntensity: 0.40,
+                lutID: "cinestill_800t",
+                lutIntensity: 0.90
             ),
             local: LocalAdjustments(
                 subjectExposure: 0.40,
@@ -505,9 +548,17 @@ final class ColorRecipeCodecTests: XCTestCase {
         XCTAssertEqual(half.film.grainSize, 1.20, accuracy: 1e-9)
         XCTAssertEqual(half.film.halationAmount, 0.15, accuracy: 1e-9)
         XCTAssertEqual(half.film.vignetteIntensity, 0.20, accuracy: 1e-9)
+        XCTAssertEqual(half.film.lutID, "cinestill_800t")
+        XCTAssertEqual(half.film.lutIntensity, 0.45, accuracy: 1e-9)
         XCTAssertEqual(half.local.subjectExposure, 0.20, accuracy: 1e-9)
         XCTAssertEqual(half.local.backgroundBlurRadius, 5.0, accuracy: 1e-9)
         XCTAssertEqual(half.geometry, styled.geometry)
+
+        // Zero-intensity LUT counts as identity; strength <= 0 clears lutID
+        let zeroLUTRecipe = ColorRecipe(film: FilmAdjustments(lutID: "fuji_classic_chrome", lutIntensity: 0.0))
+        XCTAssertTrue(zeroLUTRecipe.film.isIdentity)
+        XCTAssertTrue(zeroLUTRecipe.isIdentity)
+        XCTAssertNil(styled.interpolated(strength: 0.0).film.lutID)
 
         // ignoringGeometry strips crop/rotation while retaining color grading
         let noGeo = styled.ignoringGeometry()
@@ -524,10 +575,28 @@ final class ColorRecipeCodecTests: XCTestCase {
         XCTAssertEqual(presets.count, 6)
         XCTAssertEqual(
             presets.map(\.name),
-            ["原图", "清透人像", "美食增香", "温柔日落", "复古胶片", "高级黑白"]
+            ["原图", "富士经典", "柯达暖调", "理光街头", "港风青橙", "徕卡黑白"]
+        )
+        XCTAssertEqual(
+            presets.map { $0.recipe.film.lutID },
+            [nil, "fuji_classic_chrome", "kodak_portra_400", "ricoh_positive", "cinestill_800t", "leica_monochrom"]
         )
         XCTAssertEqual(presets[0].id, UserPresetDTO.originalPresetID)
         XCTAssertEqual(presets[0].recipe, .identity)
+        XCTAssertTrue(presets[0].recipe.isIdentity)
+        XCTAssertEqual(presets[2].recipe.film.halationAmount, 0.10, accuracy: 1e-6)
+        XCTAssertEqual(presets[4].recipe.film.halationAmount, 0.24, accuracy: 1e-6)
+        XCTAssertEqual(presets[5].recipe.film.lutIntensity, 1.0, accuracy: 1e-6)
+
+        // All 5 LUT-driven presets keep Stage-2 global tone neutral so the 3D LUT owns color/contrast cleanly
+        for lutPreset in presets.dropFirst() {
+            XCTAssertEqual(lutPreset.recipe.global.contrast, 1.0, accuracy: 1e-6)
+            XCTAssertEqual(lutPreset.recipe.global.blacks, 0.0, accuracy: 1e-6)
+            XCTAssertEqual(lutPreset.recipe.global.whites, 0.0, accuracy: 1e-6)
+            XCTAssertTrue((-0.06...0.0).contains(lutPreset.recipe.global.highlights))
+            XCTAssertLessThanOrEqual(lutPreset.recipe.film.vignetteIntensity, 0.14)
+            XCTAssertTrue((0.08...0.16).contains(lutPreset.recipe.film.grainAmount))
+        }
 
         // Strictly monotonic createdAt timestamps + unique deterministic UUIDs
         XCTAssertEqual(Set(presets.map(\.id)).count, 6)

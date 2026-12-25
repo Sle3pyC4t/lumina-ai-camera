@@ -1217,16 +1217,38 @@ final class DeepSeekClientTests: XCTestCase {
     func testPromptsEnforceV2SpatialGuidanceAndBanPhotographyJargon() throws {
         let directorPrompt = PromptBuilder.directorSystemPrompt
 
-        // Must declare structured SpatialGuidance fields & auto-align threshold
+        // Must declare structured Defect-First + SpatialGuidance + Smart Zoom fields & >= 88 threshold
         for requiredToken in [
+            "defects", "reasonShort", "recommendedZoomFactor",
+            "zoomIn", "zoomOut",
             "guidance", "shortLabel", "isAligned",
             "currentSubjectPoint", "targetPoint",
             "pitchDeltaDegrees", "rollDeltaDegrees", "yawDeltaDegrees",
-            "compositionScore >= 82"
+            "compositionScore >= 88", "12–18°"
         ] {
             XCTAssertTrue(
                 directorPrompt.contains(requiredToken),
                 "directorSystemPrompt missing token: \(requiredToken)"
+            )
+        }
+        // Tiny 4.5° anchor must be eliminated
+        XCTAssertFalse(
+            directorPrompt.contains("4.5"),
+            "directorSystemPrompt must not anchor the model to tiny 4.5° shifts"
+        )
+        // `defects` MUST come before `compositionScore` and `guidance` in the schema
+        let schemaMarker = try XCTUnwrap(directorPrompt.range(of: "REQUIRED JSON SCHEMA"))
+        let schemaSection = String(directorPrompt[schemaMarker.upperBound...])
+        let defectsIdx = try XCTUnwrap(schemaSection.range(of: "\"defects\"")).lowerBound
+        let scoreIdx = try XCTUnwrap(schemaSection.range(of: "\"compositionScore\"")).lowerBound
+        let guidanceIdx = try XCTUnwrap(schemaSection.range(of: "\"guidance\"")).lowerBound
+        XCTAssertTrue(defectsIdx < scoreIdx && scoreIdx < guidanceIdx)
+
+        // Darkroom prompt must expose the 5 pro 3D LUT IDs
+        for lutID in ["fuji_classic_chrome", "kodak_portra_400", "ricoh_positive", "cinestill_800t", "leica_monochrom"] {
+            XCTAssertTrue(
+                PromptBuilder.darkroomSystemPrompt.contains(lutID),
+                "darkroomSystemPrompt missing 3D LUT id: \(lutID)"
             )
         }
 
@@ -1254,8 +1276,15 @@ final class DeepSeekClientTests: XCTestCase {
         )
         let exampleGuidance = try XCTUnwrap(directorExample.guidance)
         XCTAssertEqual(directorExample.tip, exampleGuidance.shortLabel)
+        XCTAssertFalse(directorExample.defects.isEmpty)
+        XCTAssertFalse(exampleGuidance.isAligned)
+        XCTAssertTrue(abs(exampleGuidance.yawDeltaDegrees) >= 10.0)
         XCTAssertFalse(PromptBuilder.containsBannedJargon(exampleGuidance.shortLabel))
         XCTAssertFalse(PromptBuilder.containsBannedJargon(directorExample.tip))
+        if let reason = directorExample.reasonShort {
+            XCTAssertFalse(PromptBuilder.containsBannedJargon(reason))
+            XCTAssertLessThanOrEqual(reason.count, 10)
+        }
         XCTAssertNil(directorExample.hardware.zoomFactor)
 
         let darkroomExampleMarker = try XCTUnwrap(PromptBuilder.darkroomSystemPrompt.range(of: "EXAMPLE OUTPUT:"))
@@ -1263,6 +1292,7 @@ final class DeepSeekClientTests: XCTestCase {
             ColorRecipe.self,
             from: String(PromptBuilder.darkroomSystemPrompt[darkroomExampleMarker.upperBound...])
         )
+        XCTAssertEqual(darkroomExample.film.lutID, "fuji_classic_chrome")
         XCTAssertFalse(PromptBuilder.containsBannedJargon(darkroomExample.styleName))
         XCTAssertFalse(PromptBuilder.containsBannedJargon(darkroomExample.explanation))
 
@@ -1597,5 +1627,546 @@ final class DeepSeekClientTests: XCTestCase {
         let afterFullReset = await coordinator.currentSessionSnapshot()
         XCTAssertTrue(afterFullReset.isEmpty)
         XCTAssertNil(afterFullReset.activeUserPreference)
+    }
+
+    // MARK: - 12. V2.2 Defect-First Guard, Smart Zoom & Verify-on-Align
+
+    func testDefectFirstAntiSycophantGuardNeverMarksFlawedFrameAligned() async throws {
+        let img = try makeSyntheticPNGData(width: 400, height: 300)
+
+        // Sycophant model lists a concrete defect yet tries to rubber-stamp score 91 + holdStill + "完美"
+        let sycophantJSON = """
+        {
+          "defects": ["左侧有窗框遮挡"],
+          "compositionScore": 91,
+          "reasonShort": "三分法构图曝光不错",
+          "sceneType": "window_street",
+          "tip": "完美",
+          "guidance": {
+            "direction": "holdStill",
+            "amount": "none",
+            "shortLabel": "完美",
+            "isAligned": true
+          },
+          "hardware": { "mode": "autoWithBias" }
+        }
+        """
+
+        let (client, _) = makeMockClient { request, _ in
+            return try Self.makeChatCompletionResponse(content: sycophantJSON, url: request.url!)
+        }
+
+        let decision = try await client.analyzeViewfinder(
+            imageData: img,
+            telemetry: .neutral,
+            capabilities: .iPhone16Main,
+            userIntent: nil
+        )
+
+        XCTAssertEqual(decision.defects, ["左侧有窗框遮挡"])
+        XCTAssertLessThanOrEqual(decision.compositionScore, 79)
+        let guidance = try XCTUnwrap(decision.guidance)
+        XCTAssertFalse(guidance.isAligned, "Flawed frame with active defects must NEVER be aligned")
+        XCTAssertNotEqual(guidance.direction, .holdStill)
+        XCTAssertNotEqual(guidance.shortLabel, "完美")
+        XCTAssertNotEqual(decision.tip, "完美")
+        XCTAssertNil(decision.reasonShort, "Jargon-containing reasonShort must be stripped")
+
+        // Verify overly long plain-Chinese reasonShort is cleanly capped at 12 chars
+        let longReasonJSON = """
+        {
+          "defects": ["边缘有路灯杆"],
+          "compositionScore": 68,
+          "reasonShort": "把右边杂乱的路灯杆完全移出画面之外",
+          "sceneType": "street",
+          "tip": "往左移",
+          "guidance": {
+            "direction": "left",
+            "amount": "medium",
+            "yawDeltaDegrees": -14.0,
+            "shortLabel": "往左移",
+            "isAligned": false
+          },
+          "hardware": { "mode": "autoWithBias" }
+        }
+        """
+        let (longReasonClient, _) = makeMockClient { request, _ in
+            return try Self.makeChatCompletionResponse(content: longReasonJSON, url: request.url!)
+        }
+        let capped = try await longReasonClient.analyzeViewfinder(
+            imageData: img,
+            telemetry: .neutral,
+            capabilities: .iPhone16Main,
+            userIntent: nil
+        )
+        let reason = try XCTUnwrap(capped.reasonShort)
+        XCTAssertEqual(reason.count, 12)
+
+        // Verify DirectorSessionMemory.stabilize refuses to rubber-stamp active defects on round 0/1,
+        // but permits settling on verificationRound >= 2
+        var memory = DirectorSessionMemory()
+        let t0 = Date(timeIntervalSince1970: 1_735_500_000)
+        memory.record(
+            decision: DirectorDecision(
+                sceneType: "window_street",
+                compositionScore: 65,
+                tip: "往左移",
+                guidance: SpatialGuidance(direction: .left, amount: .small, yawDeltaDegrees: -8.0, shortLabel: "往左移", isAligned: false),
+                defects: ["左侧有窗框遮挡"]
+            ),
+            now: t0
+        )
+
+        let oppositeWithDefect = DirectorDecision(
+            sceneType: "window_street",
+            compositionScore: 70,
+            tip: "往右移",
+            guidance: SpatialGuidance(direction: .right, amount: .small, yawDeltaDegrees: 8.0, shortLabel: "往右移", isAligned: false),
+            defects: ["右侧还有窗框"]
+        )
+        let round1 = memory.stabilize(decision: oppositeWithDefect, now: t0.addingTimeInterval(2.0), verificationRound: 1)
+        XCTAssertEqual(round1.guidance?.direction, .right)
+        XCTAssertEqual(round1.guidance?.isAligned, false)
+
+        let round2 = memory.stabilize(decision: oppositeWithDefect, now: t0.addingTimeInterval(2.0), verificationRound: 2)
+        XCTAssertEqual(round2.guidance?.direction, .holdStill)
+        XCTAssertEqual(round2.guidance?.isAligned, true)
+    }
+
+    func testSmartZoomRecommendationSyncsGuidanceAndHardware() async throws {
+        let img = try makeSyntheticPNGData(width: 400, height: 300)
+        let zoomJSON = """
+        {
+          "defects": ["边缘有杂乱窗框", "远处人物太小"],
+          "compositionScore": 62,
+          "reasonShort": "去掉杂乱边缘",
+          "sceneType": "street_bus",
+          "tip": "切2倍更干净",
+          "guidance": {
+            "direction": "zoomIn",
+            "amount": "medium",
+            "shortLabel": "切2倍更干净",
+            "isAligned": false,
+            "recommendedZoomFactor": 2.0
+          },
+          "hardware": {
+            "mode": "autoWithBias",
+            "zoomFactor": null,
+            "evBias": -0.3
+          },
+          "suggestedPresetName": "理光街头"
+        }
+        """
+
+        let (client, _) = makeMockClient { request, _ in
+            return try Self.makeChatCompletionResponse(content: zoomJSON, url: request.url!)
+        }
+
+        let decision = try await client.analyzeViewfinder(
+            imageData: img,
+            telemetry: .neutral,
+            capabilities: .iPhone18ProMain,
+            userIntent: nil
+        )
+
+        let guidance = try XCTUnwrap(decision.guidance)
+        XCTAssertEqual(guidance.direction, .zoomIn)
+        XCTAssertEqual(guidance.shortLabel, "切2倍更干净")
+        XCTAssertEqual(guidance.recommendedZoomFactor, 2.0)
+        XCTAssertEqual(decision.hardware.zoomFactor, 2.0, "hardware.zoomFactor should auto-sync from recommendedZoomFactor")
+        XCTAssertEqual(decision.reasonShort, "去掉杂乱边缘")
+        XCTAssertEqual(decision.tip, "切2倍更干净")
+        XCTAssertFalse(guidance.isAligned)
+    }
+
+    func testVerifyOnAlignPassInjectsPriorDefectsAndConfirmsCleanFrame() async throws {
+        let capturedBodies = LockedBox<[Data]>([])
+        let callIndex = LockedBox<Int>(0)
+
+        let initialJSON = """
+        {
+          "defects": ["左侧有窗框遮挡"],
+          "compositionScore": 64,
+          "reasonShort": "避开左侧窗框",
+          "sceneType": "window_street",
+          "tip": "往右移",
+          "guidance": {
+            "direction": "right",
+            "amount": "medium",
+            "yawDeltaDegrees": 14.0,
+            "shortLabel": "往右移",
+            "isAligned": false
+          },
+          "hardware": { "mode": "autoWithBias", "evBias": -0.3 }
+        }
+        """
+
+        let verifiedJSON = """
+        {
+          "defects": [],
+          "compositionScore": 91,
+          "reasonShort": "干净了，正好拍",
+          "sceneType": "window_street",
+          "tip": "完美",
+          "guidance": {
+            "direction": "holdStill",
+            "amount": "none",
+            "pitchDeltaDegrees": 0.0,
+            "rollDeltaDegrees": 0.0,
+            "yawDeltaDegrees": 0.0,
+            "shortLabel": "完美",
+            "isAligned": true
+          },
+          "hardware": { "mode": "autoWithBias", "evBias": -0.3 }
+        }
+        """
+
+        let (client, _) = makeMockClient { request, body in
+            var list = capturedBodies.get()
+            list.append(body)
+            capturedBodies.set(list)
+            let idx = callIndex.get()
+            callIndex.set(idx + 1)
+            return try Self.makeChatCompletionResponse(
+                content: idx == 0 ? initialJSON : verifiedJSON,
+                url: request.url!
+            )
+        }
+
+        let clock = LockedBox<Date>(Date(timeIntervalSince1970: 1_735_600_000))
+        let coordinator = DirectorRequestCoordinator(client: client, nowProvider: { clock.get() })
+        let img = try makeSyntheticPNGData(width: 400, height: 300)
+
+        let initial = try await coordinator.requestAnalysis(
+            imageData: img,
+            telemetry: .neutral,
+            capabilities: .iPhone18ProMain
+        )
+        XCTAssertEqual(initial.defects, ["左侧有窗框遮挡"])
+        XCTAssertEqual(initial.guidance?.direction, .right)
+
+        clock.set(clock.get().addingTimeInterval(2.5))
+        let verified = try await coordinator.verifyAlignment(
+            imageData: img,
+            telemetry: .neutral,
+            capabilities: .iPhone18ProMain,
+            verificationRound: 1
+        )
+        XCTAssertTrue(verified.defects.isEmpty)
+        XCTAssertEqual(verified.compositionScore, 91)
+        XCTAssertEqual(verified.guidance?.direction, .holdStill)
+        XCTAssertEqual(verified.guidance?.isAligned, true)
+        XCTAssertEqual(verified.guidance?.shortLabel, "完美")
+        XCTAssertEqual(verified.reasonShort, "干净了，正好拍")
+
+        let bodies = capturedBodies.get()
+        XCTAssertEqual(bodies.count, 2)
+        let verifyReq = try JSONDecoder().decode(DeepSeekChatRequest.self, from: bodies[1])
+        guard case .parts(let parts) = verifyReq.messages[1].content,
+              case .text(let promptText) = parts[0] else {
+            return XCTFail("Expected multimodal parts for verification pass")
+        }
+        XCTAssertTrue(promptText.contains("VERIFY-ON-ALIGN"))
+        XCTAssertTrue(promptText.contains("左侧有窗框遮挡"))
+        let imageCount = parts.filter {
+            if case .imageURL = $0 { return true }
+            return false
+        }.count
+        XCTAssertEqual(imageCount, 1)
+    }
+
+    // MARK: - 13. V2.2 Final QA Regression Tests (#111/#115)
+
+    func testOppositeZoom12SecondCooldownBlocksPingPongRegardlessOfDefects() {
+        var memory = DirectorSessionMemory()
+        let t0 = Date(timeIntervalSince1970: 1_735_700_000)
+
+        let zoomInDecision = DirectorDecision(
+            sceneType: "window_street",
+            compositionScore: 64,
+            tip: "切2倍更干净",
+            hardware: HardwareControlCommand(mode: .autoWithBias, zoomFactor: 2.0),
+            guidance: SpatialGuidance(
+                direction: .zoomIn,
+                amount: .medium,
+                shortLabel: "切2倍更干净",
+                isAligned: false,
+                recommendedZoomFactor: 2.0
+            ),
+            defects: ["左侧有窗框遮挡"],
+            reasonShort: "去掉杂乱边缘"
+        )
+        memory.record(decision: zoomInDecision, now: t0)
+        XCTAssertEqual(memory.snapshot(now: t0).recentTurns.last?.zoomFactor, 2.0)
+
+        // 3s later with active defect AND slightly shifted sceneType -> blocked from mechanical zoomOut ping-pong!
+        let zoomOutWithDefect = DirectorDecision(
+            sceneType: "street_bus",
+            compositionScore: 66,
+            tip: "切0.5倍广角",
+            hardware: HardwareControlCommand(mode: .autoWithBias, zoomFactor: 0.5),
+            guidance: SpatialGuidance(
+                direction: .zoomOut,
+                amount: .medium,
+                shortLabel: "切0.5倍广角",
+                isAligned: false,
+                recommendedZoomFactor: 0.5
+            ),
+            defects: ["画面太挤"],
+            reasonShort: "装下完整画面"
+        )
+        let blockedWithDefect = memory.stabilize(decision: zoomOutWithDefect, now: t0.addingTimeInterval(3.0))
+        XCTAssertEqual(blockedWithDefect.guidance?.direction, .back)
+        XCTAssertEqual(blockedWithDefect.guidance?.shortLabel, "退后点")
+        XCTAssertNil(blockedWithDefect.guidance?.recommendedZoomFactor)
+        XCTAssertNil(blockedWithDefect.hardware.zoomFactor)
+
+        // 3s later with NO defects -> cleanly settles to aligned "完美" with clean reason
+        let zoomOutClean = DirectorDecision(
+            sceneType: "street_bus",
+            compositionScore: 76,
+            tip: "换广角",
+            hardware: HardwareControlCommand(mode: .autoWithBias, zoomFactor: 0.5),
+            guidance: SpatialGuidance(
+                direction: .zoomOut,
+                amount: .small,
+                shortLabel: "换广角",
+                isAligned: false,
+                recommendedZoomFactor: 0.5
+            ),
+            defects: []
+        )
+        let blockedClean = memory.stabilize(decision: zoomOutClean, now: t0.addingTimeInterval(3.0))
+        XCTAssertEqual(blockedClean.guidance?.direction, .holdStill)
+        XCTAssertEqual(blockedClean.guidance?.isAligned, true)
+        XCTAssertEqual(blockedClean.reasonShort, "画面不错，可以拍")
+        XCTAssertNil(blockedClean.hardware.zoomFactor)
+
+        // 13s later (past 12s cooldown) -> zoomOut allowed again
+        let afterCooldown = memory.stabilize(decision: zoomOutWithDefect, now: t0.addingTimeInterval(13.0))
+        XCTAssertEqual(afterCooldown.guidance?.direction, .zoomOut)
+        XCTAssertEqual(afterCooldown.hardware.zoomFactor, 0.5)
+    }
+
+    func testImpossibleZoomRejectedAndDynamicZoomLabelsFormatted() async throws {
+        let img = try makeSyntheticPNGData(width: 400, height: 300)
+
+        // 1) Front camera ([1.0]) cannot zoomIn -> converts to `.closer` with nil zoom
+        let frontCamProfile = CameraCapabilityProfile(
+            deviceClass: "Front Camera",
+            availableZoomFactors: [1.0],
+            minISO: 34,
+            maxISO: 1600,
+            minShutterSeconds: 1.0 / 20_000.0,
+            maxShutterSeconds: 1.0,
+            supportsVariableAperture: false,
+            supportedApertureStops: [],
+            fixedAperture: 1.9,
+            supportsProRAW: false
+        )
+        let zoomIn2xJSON = """
+        {
+          "defects": ["人物太远"],
+          "compositionScore": 65,
+          "reasonShort": "离近一点更清楚",
+          "sceneType": "selfie",
+          "tip": "切2倍更干净",
+          "guidance": {
+            "direction": "zoomIn",
+            "amount": "medium",
+            "shortLabel": "切2倍更干净",
+            "isAligned": false,
+            "recommendedZoomFactor": 2.0
+          },
+          "hardware": { "mode": "autoWithBias", "zoomFactor": 2.0 }
+        }
+        """
+        let (frontClient, _) = makeMockClient { request, _ in
+            return try Self.makeChatCompletionResponse(content: zoomIn2xJSON, url: request.url!)
+        }
+        let frontDecision = try await frontClient.analyzeViewfinder(
+            imageData: img,
+            telemetry: CameraTelemetry(zoomFactor: 1.0),
+            capabilities: frontCamProfile,
+            userIntent: nil
+        )
+        XCTAssertEqual(frontDecision.guidance?.direction, .closer)
+        XCTAssertEqual(frontDecision.guidance?.shortLabel, "凑近点")
+        XCTAssertNil(frontDecision.guidance?.recommendedZoomFactor)
+        XCTAssertNil(frontDecision.hardware.zoomFactor)
+
+        // 2) Already at max zoom (2.0x on iPhone 16) -> zoomIn rejected to `.closer`
+        let alreadyMax = try await frontClient.analyzeViewfinder(
+            imageData: img,
+            telemetry: CameraTelemetry(zoomFactor: 2.0),
+            capabilities: .iPhone16Main,
+            userIntent: nil
+        )
+        XCTAssertEqual(alreadyMax.guidance?.direction, .closer)
+        XCTAssertNil(alreadyMax.hardware.zoomFactor)
+
+        // 3) iPhone 18 Pro recommending 4.0x with stale "切2倍更干净" -> dynamically formatted to "切4倍更干净"
+        let zoom4xJSON = """
+        {
+          "defects": ["远处建筑太小"],
+          "compositionScore": 64,
+          "reasonShort": "拉近拍建筑细节",
+          "sceneType": "architecture",
+          "tip": "切2倍更干净",
+          "guidance": {
+            "direction": "zoomIn",
+            "amount": "medium",
+            "shortLabel": "切2倍更干净",
+            "isAligned": false,
+            "recommendedZoomFactor": 4.0
+          },
+          "hardware": { "mode": "autoWithBias", "zoomFactor": null }
+        }
+        """
+        let (proClient, _) = makeMockClient { request, _ in
+            return try Self.makeChatCompletionResponse(content: zoom4xJSON, url: request.url!)
+        }
+        let proDecision = try await proClient.analyzeViewfinder(
+            imageData: img,
+            telemetry: CameraTelemetry(zoomFactor: 1.0),
+            capabilities: .iPhone18ProMain,
+            userIntent: nil
+        )
+        XCTAssertEqual(proDecision.guidance?.direction, .zoomIn)
+        XCTAssertEqual(proDecision.guidance?.recommendedZoomFactor, 4.0)
+        XCTAssertEqual(proDecision.hardware.zoomFactor, 4.0)
+        XCTAssertEqual(proDecision.guidance?.shortLabel, "切4倍更干净")
+        XCTAssertEqual(proDecision.tip, "切4倍更干净")
+    }
+
+    func testSceneChangeGuardRound2CleanupDefectFallbacksAndExpandedJargon() async throws {
+        // 1) Scene change within 2s must NOT falsely lock in "完美"
+        var memory = DirectorSessionMemory()
+        let t0 = Date(timeIntervalSince1970: 1_735_800_000)
+        memory.record(
+            decision: DirectorDecision(
+                sceneType: "portrait",
+                compositionScore: 72,
+                tip: "往左移",
+                guidance: SpatialGuidance(direction: .left, amount: .small, yawDeltaDegrees: -8.0, shortLabel: "往左移", isAligned: false)
+            ),
+            now: t0
+        )
+        let newSceneOpposite = DirectorDecision(
+            sceneType: "cafe_food",
+            compositionScore: 73,
+            tip: "往右移",
+            guidance: SpatialGuidance(direction: .right, amount: .small, yawDeltaDegrees: 8.0, shortLabel: "往右移", isAligned: false)
+        )
+        let afterSceneSwitch = memory.stabilize(decision: newSceneOpposite, now: t0.addingTimeInterval(2.0))
+        XCTAssertEqual(afterSceneSwitch.guidance?.direction, .right)
+        XCTAssertEqual(afterSceneSwitch.guidance?.isAligned, false)
+
+        // 2) Same scene round-2 forced stabilization MUST clear defects & replace contradictory subtitle
+        let sameSceneDefect = DirectorDecision(
+            sceneType: "portrait",
+            compositionScore: 73,
+            tip: "往右移",
+            guidance: SpatialGuidance(direction: .right, amount: .small, yawDeltaDegrees: 8.0, shortLabel: "往右移", isAligned: false),
+            defects: ["右侧还有窗框"],
+            reasonShort: "避开右侧窗框"
+        )
+        let round2Clean = memory.stabilize(decision: sameSceneDefect, now: t0.addingTimeInterval(2.0), verificationRound: 2)
+        XCTAssertEqual(round2Clean.guidance?.direction, .holdStill)
+        XCTAssertEqual(round2Clean.guidance?.isAligned, true)
+        XCTAssertTrue(round2Clean.defects.isEmpty)
+        XCTAssertEqual(round2Clean.reasonShort, "画面不错，可以拍")
+
+        // 3) Defect-derived fallback direction + sycophantic reason replacement (when guidance == nil or holdStill)
+        let img = try makeSyntheticPNGData(width: 400, height: 300)
+        let tiltedNilGuidanceJSON = """
+        {
+          "defects": ["画面明显歪了"],
+          "compositionScore": 85,
+          "reasonShort": "干净了，正好拍",
+          "sceneType": "seaside",
+          "tip": "完美",
+          "guidance": null,
+          "hardware": { "mode": "autoWithBias" }
+        }
+        """
+        let (tiltClient, _) = makeMockClient { request, _ in
+            return try Self.makeChatCompletionResponse(content: tiltedNilGuidanceJSON, url: request.url!)
+        }
+        let tilted = try await tiltClient.analyzeViewfinder(
+            imageData: img,
+            telemetry: .neutral,
+            capabilities: .iPhone16Main,
+            userIntent: nil
+        )
+        XCTAssertEqual(tilted.guidance?.direction, .levelRight)
+        XCTAssertEqual(tilted.guidance?.shortLabel, "拿正一点")
+        XCTAssertEqual(tilted.guidance?.isAligned, false)
+        XCTAssertEqual(tilted.reasonShort, "画面明显歪了")
+        XCTAssertLessThanOrEqual(tilted.compositionScore, 79)
+
+        // 4) Expanded banned jargon list catches all newly added synonyms
+        for term in ["水平线", "焦距", "光圈", "快门", "测光", "对焦", "合焦", "EV", "K值", "畸变"] {
+            XCTAssertTrue(PromptBuilder.containsBannedJargon("调整\(term)一下"), "Missing banned jargon: \(term)")
+        }
+    }
+
+    func testShutterCapturedAndResetSessionCancelInFlightRequests() async throws {
+        let (client, _) = makeMockClient { request, _ in
+            try await Task.sleep(nanoseconds: 2_000_000_000)
+            return try Self.makeChatCompletionResponse(
+                content: #"{"defects":[],"compositionScore":90,"sceneType":"street","tip":"完美","guidance":{"direction":"holdStill","amount":"none","shortLabel":"完美","isAligned":true},"hardware":{"mode":"autoWithBias"}}"#,
+                url: request.url!
+            )
+        }
+
+        let coordinator = DirectorRequestCoordinator(client: client)
+        let img = try makeSyntheticPNGData(width: 320, height: 240)
+
+        // 1) recordShutterCaptured() cancels in-flight request & prevents zombie memory pollution
+        let inFlightBeforeShutter = Task<DirectorDecision, Error> {
+            try await coordinator.requestAnalysis(
+                imageData: img,
+                telemetry: .neutral,
+                capabilities: .iPhone16Main,
+                userIntent: "暖色调"
+            )
+        }
+        try await Task.sleep(nanoseconds: 40_000_000)
+        await coordinator.recordShutterCaptured()
+
+        do {
+            _ = try await inFlightBeforeShutter.value
+            XCTFail("Expected in-flight request to be cancelled by recordShutterCaptured()")
+        } catch let error as DeepSeekError {
+            XCTAssertEqual(error, .cancelled)
+        } catch is CancellationError {
+            // Acceptable
+        }
+        let afterShutter = await coordinator.currentSessionSnapshot()
+        XCTAssertTrue(afterShutter.recentTurns.isEmpty)
+
+        // 2) resetSession() cancels in-flight request & wipes everything
+        let inFlightBeforeReset = Task<DirectorDecision, Error> {
+            try await coordinator.requestAnalysis(
+                imageData: img,
+                telemetry: .neutral,
+                capabilities: .iPhone16Main,
+                userIntent: "黑白"
+            )
+        }
+        try await Task.sleep(nanoseconds: 40_000_000)
+        await coordinator.resetSession()
+
+        do {
+            _ = try await inFlightBeforeReset.value
+            XCTFail("Expected in-flight request to be cancelled by resetSession()")
+        } catch let error as DeepSeekError {
+            XCTAssertEqual(error, .cancelled)
+        } catch is CancellationError {
+            // Acceptable
+        }
+        let afterReset = await coordinator.currentSessionSnapshot()
+        XCTAssertTrue(afterReset.isEmpty)
     }
 }

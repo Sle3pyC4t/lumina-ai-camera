@@ -9,7 +9,8 @@ public protocol DeepSeekClientProtocol: Sendable {
         telemetry: CameraTelemetry,
         capabilities: CameraCapabilityProfile,
         userIntent: String?,
-        sessionContext: DirectorSessionSnapshot?
+        sessionContext: DirectorSessionSnapshot?,
+        isVerificationPass: Bool
     ) async throws -> DirectorDecision
 
     func generateColorRecipe(
@@ -39,14 +40,16 @@ public extension DeepSeekClientProtocol {
         imageData: Data,
         telemetry: CameraTelemetry,
         capabilities: CameraCapabilityProfile,
-        userIntent: String? = nil
+        userIntent: String? = nil,
+        sessionContext: DirectorSessionSnapshot? = nil
     ) async throws -> DirectorDecision {
         try await analyzeViewfinder(
             imageData: imageData,
             telemetry: telemetry,
             capabilities: capabilities,
             userIntent: userIntent,
-            sessionContext: nil
+            sessionContext: sessionContext,
+            isVerificationPass: false
         )
     }
 
@@ -152,7 +155,8 @@ public actor DeepSeekClient: DeepSeekClientProtocol {
         telemetry: CameraTelemetry,
         capabilities: CameraCapabilityProfile,
         userIntent: String? = nil,
-        sessionContext: DirectorSessionSnapshot? = nil
+        sessionContext: DirectorSessionSnapshot? = nil,
+        isVerificationPass: Bool = false
     ) async throws -> DirectorDecision {
         try checkCancellation()
 
@@ -162,7 +166,8 @@ public actor DeepSeekClient: DeepSeekClientProtocol {
             telemetry: telemetry,
             capabilities: capabilities,
             userIntent: userIntent,
-            sessionContext: sessionContext
+            sessionContext: sessionContext,
+            isVerificationPass: isVerificationPass
         )
 
         // CRITICAL: DeepSeek V4.1 Flash has thinking enabled by default;
@@ -181,7 +186,7 @@ public actor DeepSeekClient: DeepSeekClientProtocol {
             timeout: configuration.directorTimeout
         )
         let decoded: DirectorDecision = try decodeSanitizedJSON(DirectorDecision.self, from: rawContent)
-        return normalizeDirectorDecision(decoded)
+        return normalizeDirectorDecision(decoded, telemetry: telemetry, capabilities: capabilities)
     }
 
     // MARK: - Protocol B (Initial): Darkroom Color Grading
@@ -488,10 +493,62 @@ public actor DeepSeekClient: DeepSeekClientProtocol {
         return nil
     }
 
-    private func normalizeDirectorDecision(_ rawDecision: DirectorDecision) -> DirectorDecision {
+    private func normalizeDirectorDecision(
+        _ rawDecision: DirectorDecision,
+        telemetry: CameraTelemetry,
+        capabilities: CameraCapabilityProfile
+    ) -> DirectorDecision {
         var decision = rawDecision.clamped()
+        let hasDefects = !decision.defects.isEmpty
+
+        // Sanitize `reasonShort`: strip banned photography jargon, replace sycophantic reasons when
+        // defects remain, and cap at 12 Chinese chars.
+        if let rawReason = decision.reasonShort?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !rawReason.isEmpty {
+            if PromptBuilder.containsBannedJargon(rawReason) {
+                decision.reasonShort = nil
+            } else if hasDefects && Self.isSycophanticReason(rawReason) {
+                decision.reasonShort = Self.firstCleanDefectSnippet(from: decision.defects, maxChars: 10)
+            } else if rawReason.count > 12 {
+                decision.reasonShort = String(rawReason.prefix(12))
+            } else {
+                decision.reasonShort = rawReason
+            }
+        } else {
+            decision.reasonShort = nil
+        }
+
+        if hasDefects {
+            // V2.2 Anti-Sycophant Hard Guard: flawed frames MUST be capped <= 79 and NEVER aligned.
+            decision.compositionScore = min(decision.compositionScore, 79)
+        }
+
+        // If active defects remain and AI omitted `guidance` completely, synthesize a sensible
+        // defect-derived fallback guidance so the HUD never silently drops guidance.
+        if hasDefects && decision.guidance == nil {
+            let fallbackDirection = Self.inferFallbackDirection(from: decision.defects)
+            decision.guidance = SpatialGuidance(
+                direction: fallbackDirection,
+                amount: .small,
+                shortLabel: fallbackDirection.defaultShortLabel,
+                isAligned: false
+            )
+            if decision.reasonShort == nil {
+                decision.reasonShort = Self.firstCleanDefectSnippet(from: decision.defects, maxChars: 10)
+            }
+        }
 
         if var guidance = decision.guidance {
+            // Validate `.zoomIn` / `.zoomOut` against current `telemetry.zoomFactor` & `capabilities.availableZoomFactors`.
+            if guidance.direction == .zoomIn || guidance.direction == .zoomOut {
+                Self.validateAndFormatSmartZoom(
+                    guidance: &guidance,
+                    hardware: &decision.hardware,
+                    telemetry: telemetry,
+                    capabilities: capabilities
+                )
+            }
+
             let tinyAngles = abs(guidance.pitchDeltaDegrees) < 2.5
                 && abs(guidance.rollDeltaDegrees) < 2.0
                 && abs(guidance.yawDeltaDegrees) < 3.0
@@ -504,15 +561,50 @@ public actor DeepSeekClient: DeepSeekClientProtocol {
                 let dy = abs(target.y - current.y)
                 return max(dx, dy) >= 0.04
             }()
+            let isNonRotationalMove = guidance.direction == .closer
+                || guidance.direction == .back
+                || guidance.direction == .up
+                || guidance.direction == .down
+                || guidance.direction == .zoomIn
+                || guidance.direction == .zoomOut
 
-            if guidance.direction == .holdStill
+            if hasDefects {
+                // NEVER allow aligned / "完美" when concrete visual defects remain!
+                guidance.isAligned = false
+                if guidance.direction == .holdStill {
+                    let fallbackDirection = Self.inferFallbackDirection(from: decision.defects)
+                    guidance.direction = fallbackDirection
+                    guidance.recommendedZoomFactor = nil
+                    if guidance.amount == .none {
+                        guidance.amount = .small
+                    }
+                    guidance.shortLabel = fallbackDirection.defaultShortLabel
+                } else if guidance.direction == .zoomIn || guidance.direction == .zoomOut {
+                    guidance.shortLabel = guidance.direction.formattedShortLabel(
+                        recommendedZoomFactor: guidance.recommendedZoomFactor
+                    )
+                } else {
+                    let label = guidance.shortLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if label.isEmpty
+                        || label.count > 6
+                        || label == MoveDirection.holdStill.defaultShortLabel
+                        || PromptBuilder.containsBannedJargon(label) {
+                        guidance.shortLabel = guidance.direction.defaultShortLabel
+                    }
+                }
+            } else if guidance.direction == .holdStill
                 || guidance.isAligned
-                || decision.compositionScore >= 82
-                || (tinyAngles && !hasSpatialOffset && guidance.direction != .closer && guidance.direction != .back && guidance.direction != .up && guidance.direction != .down) {
+                || decision.compositionScore >= 88
+                || (tinyAngles && !hasSpatialOffset && !isNonRotationalMove) {
                 guidance.direction = .holdStill
                 guidance.amount = .none
                 guidance.isAligned = true
+                guidance.recommendedZoomFactor = nil
                 guidance.shortLabel = MoveDirection.holdStill.defaultShortLabel
+            } else if guidance.direction == .zoomIn || guidance.direction == .zoomOut {
+                guidance.shortLabel = guidance.direction.formattedShortLabel(
+                    recommendedZoomFactor: guidance.recommendedZoomFactor
+                )
             } else {
                 let label = guidance.shortLabel.trimmingCharacters(in: .whitespacesAndNewlines)
                 if label.isEmpty
@@ -525,7 +617,7 @@ public actor DeepSeekClient: DeepSeekClientProtocol {
             let clampedGuidance = guidance.clamped()
             decision.guidance = clampedGuidance
             decision.tip = clampedGuidance.shortLabel
-        } else if decision.compositionScore >= 82 {
+        } else if !hasDefects && decision.compositionScore >= 88 {
             decision.guidance = .aligned
             decision.tip = MoveDirection.holdStill.defaultShortLabel
         } else if PromptBuilder.containsBannedJargon(decision.tip) {
@@ -533,6 +625,99 @@ public actor DeepSeekClient: DeepSeekClientProtocol {
         }
 
         return decision
+    }
+
+    private static func validateAndFormatSmartZoom(
+        guidance: inout SpatialGuidance,
+        hardware: inout HardwareControlCommand,
+        telemetry: CameraTelemetry,
+        capabilities: CameraCapabilityProfile
+    ) {
+        let currentZoom = telemetry.zoomFactor
+        let requestedZoom = guidance.recommendedZoomFactor ?? hardware.zoomFactor
+
+        switch guidance.direction {
+        case .zoomIn:
+            let higherStops = capabilities.availableZoomFactors.filter { $0 > currentZoom + 0.15 }
+            guard !higherStops.isEmpty else {
+                // Impossible/no-op zoomIn (e.g. front camera [1.0] or already at max stop) -> convert to `.closer`.
+                guidance.direction = .closer
+                guidance.recommendedZoomFactor = nil
+                hardware.zoomFactor = nil
+                guidance.shortLabel = MoveDirection.closer.defaultShortLabel
+                return
+            }
+            let resolvedStop: Double
+            if let requestedZoom, requestedZoom > currentZoom + 0.15 {
+                resolvedStop = higherStops.min(by: { abs($0 - requestedZoom) < abs($1 - requestedZoom) }) ?? higherStops[0]
+            } else {
+                resolvedStop = higherStops[0]
+            }
+            guidance.recommendedZoomFactor = resolvedStop
+            hardware.zoomFactor = resolvedStop
+            guidance.shortLabel = MoveDirection.zoomIn.formattedShortLabel(recommendedZoomFactor: resolvedStop)
+
+        case .zoomOut:
+            let lowerStops = capabilities.availableZoomFactors.filter { $0 < currentZoom - 0.15 }
+            guard !lowerStops.isEmpty else {
+                // Impossible/no-op zoomOut (e.g. front camera [1.0] or already at widest stop) -> convert to `.back`.
+                guidance.direction = .back
+                guidance.recommendedZoomFactor = nil
+                hardware.zoomFactor = nil
+                guidance.shortLabel = MoveDirection.back.defaultShortLabel
+                return
+            }
+            let resolvedStop: Double
+            if let requestedZoom, requestedZoom < currentZoom - 0.15 {
+                resolvedStop = lowerStops.min(by: { abs($0 - requestedZoom) < abs($1 - requestedZoom) }) ?? lowerStops.last!
+            } else {
+                resolvedStop = lowerStops.last!
+            }
+            guidance.recommendedZoomFactor = resolvedStop
+            hardware.zoomFactor = resolvedStop
+            guidance.shortLabel = MoveDirection.zoomOut.formattedShortLabel(recommendedZoomFactor: resolvedStop)
+
+        default:
+            break
+        }
+    }
+
+    private static func inferFallbackDirection(from defects: [String]) -> MoveDirection {
+        let combined = defects.joined(separator: " ").lowercased()
+        if combined.contains("歪") || combined.contains("斜") || combined.contains("倾")
+            || combined.contains("tilt") || combined.contains("crooked") {
+            return .levelRight
+        }
+        if combined.contains("窗") || combined.contains("边缘") || combined.contains("遮挡")
+            || combined.contains("太远") || combined.contains("太小")
+            || combined.contains("window") || combined.contains("edge") {
+            return .closer
+        }
+        if combined.contains("太近") || combined.contains("太挤") || combined.contains("裁")
+            || combined.contains("切掉") || combined.contains("cramped") {
+            return .back
+        }
+        if combined.contains("暗") || combined.contains("乱") || combined.contains("背光")
+            || combined.contains("dark") || combined.contains("clutter") {
+            return .right
+        }
+        return .right
+    }
+
+    private static func isSycophanticReason(_ reason: String) -> Bool {
+        let lower = reason.lowercased()
+        let sycophanticTerms = ["干净了", "完美", "正好拍", "可以拍", "已避开", "很棒", "很好", "perfect", "aligned"]
+        return sycophanticTerms.contains { lower.contains($0) }
+    }
+
+    private static func firstCleanDefectSnippet(from defects: [String], maxChars: Int) -> String? {
+        for defect in defects {
+            let trimmed = defect.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty && !PromptBuilder.containsBannedJargon(trimmed) {
+                return trimmed.count > maxChars ? String(trimmed.prefix(maxChars)) : trimmed
+            }
+        }
+        return nil
     }
 
     private func decodeSanitizedJSON<T: Decodable>(_ type: T.Type, from rawContent: String) throws -> T {
@@ -589,6 +774,42 @@ public actor DirectorRequestCoordinator {
         capabilities: CameraCapabilityProfile,
         userIntent: String? = nil
     ) async throws -> DirectorDecision {
+        try await runAnalysis(
+            imageData: imageData,
+            telemetry: telemetry,
+            capabilities: capabilities,
+            userIntent: userIntent,
+            isVerificationPass: false,
+            verificationRound: 0
+        )
+    }
+
+    /// Executes a Verify-on-Align visual check after the user moves into the motion reticle
+    /// sweet spot, verifying whether prior defects are truly resolved before locking in `"完美"`.
+    public func verifyAlignment(
+        imageData: Data,
+        telemetry: CameraTelemetry,
+        capabilities: CameraCapabilityProfile,
+        verificationRound: Int = 1
+    ) async throws -> DirectorDecision {
+        try await runAnalysis(
+            imageData: imageData,
+            telemetry: telemetry,
+            capabilities: capabilities,
+            userIntent: nil,
+            isVerificationPass: true,
+            verificationRound: max(1, verificationRound)
+        )
+    }
+
+    private func runAnalysis(
+        imageData: Data,
+        telemetry: CameraTelemetry,
+        capabilities: CameraCapabilityProfile,
+        userIntent: String?,
+        isVerificationPass: Bool,
+        verificationRound: Int
+    ) async throws -> DirectorDecision {
         latestGeneration &+= 1
         let generation = latestGeneration
 
@@ -606,7 +827,8 @@ public actor DirectorRequestCoordinator {
                 telemetry: telemetry,
                 capabilities: capabilities,
                 userIntent: userIntent,
-                sessionContext: contextToSend
+                sessionContext: contextToSend,
+                isVerificationPass: isVerificationPass
             )
         }
         currentTask = task
@@ -622,7 +844,11 @@ public actor DirectorRequestCoordinator {
                 throw DeepSeekError.cancelled
             }
             let completionTime = nowProvider()
-            let stabilized = sessionMemory.stabilize(decision: rawDecision, now: completionTime)
+            let stabilized = sessionMemory.stabilize(
+                decision: rawDecision,
+                now: completionTime,
+                verificationRound: verificationRound
+            )
             sessionMemory.record(decision: stabilized, userIntent: userIntent, now: completionTime)
             clearTaskIfMatching(generation: generation)
             return stabilized
@@ -635,14 +861,17 @@ public actor DirectorRequestCoordinator {
         }
     }
 
-    /// Clears framing turn history after a photo is captured while retaining any active
-    /// spoken/text style preference for consecutive shots.
+    /// Cancels any in-flight director task and clears framing turn history after a photo is captured
+    /// while retaining any active spoken/text style preference for consecutive shots.
     public func recordShutterCaptured() {
+        cancelCurrent()
         sessionMemory.recordShutterCaptured()
     }
 
-    /// Resets session framing history (and clears active user preference unless `preserveUserPreference` is true).
+    /// Cancels any in-flight director task and resets session framing history
+    /// (also clearing active user preference unless `preserveUserPreference` is true).
     public func resetSession(preserveUserPreference: Bool = false) {
+        cancelCurrent()
         sessionMemory.reset(preserveUserPreference: preserveUserPreference)
     }
 

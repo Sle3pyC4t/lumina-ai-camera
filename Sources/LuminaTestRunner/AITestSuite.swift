@@ -962,16 +962,36 @@ public enum AITestSuite {
         runner.run("DeepSeekClientTests.promptsEnforceV2SpatialGuidanceAndBanJargon") {
             let directorPrompt = PromptBuilder.directorSystemPrompt
             for requiredToken in [
+                "defects", "reasonShort", "recommendedZoomFactor",
+                "zoomIn", "zoomOut",
                 "guidance", "shortLabel", "isAligned",
                 "currentSubjectPoint", "targetPoint",
                 "pitchDeltaDegrees", "rollDeltaDegrees", "yawDeltaDegrees",
-                "compositionScore >= 82"
+                "compositionScore >= 88", "12–18°"
             ] {
                 try assertTrue(
                     directorPrompt.contains(requiredToken),
                     "directorSystemPrompt missing token: \(requiredToken)"
                 )
             }
+            try assertFalse(
+                directorPrompt.contains("4.5"),
+                "directorSystemPrompt must not anchor tiny 4.5° shifts"
+            )
+            let schemaMarker = try assertNotNil(directorPrompt.range(of: "REQUIRED JSON SCHEMA"))
+            let schemaSection = String(directorPrompt[schemaMarker.upperBound...])
+            let defectsIdx = try assertNotNil(schemaSection.range(of: "\"defects\"")).lowerBound
+            let scoreIdx = try assertNotNil(schemaSection.range(of: "\"compositionScore\"")).lowerBound
+            let guidanceIdx = try assertNotNil(schemaSection.range(of: "\"guidance\"")).lowerBound
+            try assertTrue(defectsIdx < scoreIdx && scoreIdx < guidanceIdx)
+
+            for lutID in ["fuji_classic_chrome", "kodak_portra_400", "ricoh_positive", "cinestill_800t", "leica_monochrom"] {
+                try assertTrue(
+                    PromptBuilder.darkroomSystemPrompt.contains(lutID),
+                    "darkroomSystemPrompt missing 3D LUT id: \(lutID)"
+                )
+            }
+
             for jargon in PromptBuilder.bannedPhotographyJargon {
                 try assertTrue(
                     directorPrompt.contains(jargon),
@@ -992,8 +1012,15 @@ public enum AITestSuite {
             )
             let exampleGuidance = try assertNotNil(directorExample.guidance)
             try assertEqual(directorExample.tip, exampleGuidance.shortLabel)
+            try assertFalse(directorExample.defects.isEmpty)
+            try assertFalse(exampleGuidance.isAligned)
+            try assertTrue(abs(exampleGuidance.yawDeltaDegrees) >= 10.0)
             try assertFalse(PromptBuilder.containsBannedJargon(exampleGuidance.shortLabel))
             try assertFalse(PromptBuilder.containsBannedJargon(directorExample.tip))
+            if let reason = directorExample.reasonShort {
+                try assertFalse(PromptBuilder.containsBannedJargon(reason))
+                try assertLessThanOrEqual(reason.count, 10)
+            }
             try assertNil(directorExample.hardware.zoomFactor)
 
             let darkroomMarker = try assertNotNil(PromptBuilder.darkroomSystemPrompt.range(of: "EXAMPLE OUTPUT:"))
@@ -1001,6 +1028,7 @@ public enum AITestSuite {
                 ColorRecipe.self,
                 from: String(PromptBuilder.darkroomSystemPrompt[darkroomMarker.upperBound...])
             )
+            try assertEqual(darkroomExample.film.lutID, "fuji_classic_chrome")
             try assertFalse(PromptBuilder.containsBannedJargon(darkroomExample.styleName))
             try assertFalse(PromptBuilder.containsBannedJargon(darkroomExample.explanation))
 
@@ -1320,6 +1348,534 @@ public enum AITestSuite {
             let afterFullReset = await coordinator.currentSessionSnapshot()
             try assertTrue(afterFullReset.isEmpty)
             try assertNil(afterFullReset.activeUserPreference)
+        }
+
+        await runner.runAsync("DeepSeekClientTests.defectFirstAntiSycophantGuardNeverMarksFlawedFrameAligned") {
+            let img = try makeSyntheticPNGData(width: 400, height: 300)
+
+            let sycophantJSON = """
+            {
+              "defects": ["左侧有窗框遮挡"],
+              "compositionScore": 91,
+              "reasonShort": "三分法构图曝光不错",
+              "sceneType": "window_street",
+              "tip": "完美",
+              "guidance": {
+                "direction": "holdStill",
+                "amount": "none",
+                "shortLabel": "完美",
+                "isAligned": true
+              },
+              "hardware": { "mode": "autoWithBias" }
+            }
+            """
+            let (client, host, _) = makeMockClient { request, _ in
+                return try makeChatCompletionResponse(content: sycophantJSON, url: request.url!)
+            }
+            defer { AIMockURLProtocol.unregisterHandler(for: host) }
+
+            let decision = try await client.analyzeViewfinder(
+                imageData: img,
+                telemetry: .neutral,
+                capabilities: .iPhone16Main,
+                userIntent: nil
+            )
+            try assertEqual(decision.defects, ["左侧有窗框遮挡"])
+            try assertLessThanOrEqual(decision.compositionScore, 79)
+            let guidance = try assertNotNil(decision.guidance)
+            try assertFalse(guidance.isAligned, "Flawed frame with active defects must NEVER be aligned")
+            try assertNotEqual(guidance.direction, .holdStill)
+            try assertNotEqual(guidance.shortLabel, "完美")
+            try assertNotEqual(decision.tip, "完美")
+            try assertNil(decision.reasonShort)
+
+            let longReasonJSON = """
+            {
+              "defects": ["边缘有路灯杆"],
+              "compositionScore": 68,
+              "reasonShort": "把右边杂乱的路灯杆完全移出画面之外",
+              "sceneType": "street",
+              "tip": "往左移",
+              "guidance": {
+                "direction": "left",
+                "amount": "medium",
+                "yawDeltaDegrees": -14.0,
+                "shortLabel": "往左移",
+                "isAligned": false
+              },
+              "hardware": { "mode": "autoWithBias" }
+            }
+            """
+            let (longClient, longHost, _) = makeMockClient { request, _ in
+                return try makeChatCompletionResponse(content: longReasonJSON, url: request.url!)
+            }
+            defer { AIMockURLProtocol.unregisterHandler(for: longHost) }
+
+            let capped = try await longClient.analyzeViewfinder(
+                imageData: img,
+                telemetry: .neutral,
+                capabilities: .iPhone16Main,
+                userIntent: nil
+            )
+            let reason = try assertNotNil(capped.reasonShort)
+            try assertEqual(reason.count, 12)
+
+            var memory = DirectorSessionMemory()
+            let t0 = Date(timeIntervalSince1970: 1_735_500_000)
+            memory.record(
+                decision: DirectorDecision(
+                    sceneType: "window_street",
+                    compositionScore: 65,
+                    tip: "往左移",
+                    guidance: SpatialGuidance(direction: .left, amount: .small, yawDeltaDegrees: -8.0, shortLabel: "往左移", isAligned: false),
+                    defects: ["左侧有窗框遮挡"]
+                ),
+                now: t0
+            )
+            let oppositeWithDefect = DirectorDecision(
+                sceneType: "window_street",
+                compositionScore: 70,
+                tip: "往右移",
+                guidance: SpatialGuidance(direction: .right, amount: .small, yawDeltaDegrees: 8.0, shortLabel: "往右移", isAligned: false),
+                defects: ["右侧还有窗框"]
+            )
+            let round1 = memory.stabilize(decision: oppositeWithDefect, now: t0.addingTimeInterval(2.0), verificationRound: 1)
+            try assertEqual(round1.guidance?.direction, .right)
+            try assertEqual(round1.guidance?.isAligned, false)
+
+            let round2 = memory.stabilize(decision: oppositeWithDefect, now: t0.addingTimeInterval(2.0), verificationRound: 2)
+            try assertEqual(round2.guidance?.direction, .holdStill)
+            try assertEqual(round2.guidance?.isAligned, true)
+        }
+
+        await runner.runAsync("DeepSeekClientTests.smartZoomRecommendationSyncsGuidanceAndHardware") {
+            let img = try makeSyntheticPNGData(width: 400, height: 300)
+            let zoomJSON = """
+            {
+              "defects": ["边缘有杂乱窗框", "远处人物太小"],
+              "compositionScore": 62,
+              "reasonShort": "去掉杂乱边缘",
+              "sceneType": "street_bus",
+              "tip": "切2倍更干净",
+              "guidance": {
+                "direction": "zoomIn",
+                "amount": "medium",
+                "shortLabel": "切2倍更干净",
+                "isAligned": false,
+                "recommendedZoomFactor": 2.0
+              },
+              "hardware": {
+                "mode": "autoWithBias",
+                "zoomFactor": null,
+                "evBias": -0.3
+              },
+              "suggestedPresetName": "理光街头"
+            }
+            """
+            let (client, host, _) = makeMockClient { request, _ in
+                return try makeChatCompletionResponse(content: zoomJSON, url: request.url!)
+            }
+            defer { AIMockURLProtocol.unregisterHandler(for: host) }
+
+            let decision = try await client.analyzeViewfinder(
+                imageData: img,
+                telemetry: .neutral,
+                capabilities: .iPhone18ProMain,
+                userIntent: nil
+            )
+            let guidance = try assertNotNil(decision.guidance)
+            try assertEqual(guidance.direction, .zoomIn)
+            try assertEqual(guidance.shortLabel, "切2倍更干净")
+            try assertEqual(guidance.recommendedZoomFactor, 2.0)
+            try assertEqual(decision.hardware.zoomFactor, 2.0)
+            try assertEqual(decision.reasonShort, "去掉杂乱边缘")
+            try assertEqual(decision.tip, "切2倍更干净")
+            try assertFalse(guidance.isAligned)
+        }
+
+        await runner.runAsync("DeepSeekClientTests.verifyOnAlignPassInjectsPriorDefectsAndConfirmsCleanFrame") {
+            let capturedBodies = AILockedBox<[Data]>([])
+            let callIndex = AILockedBox<Int>(0)
+
+            let initialJSON = """
+            {
+              "defects": ["左侧有窗框遮挡"],
+              "compositionScore": 64,
+              "reasonShort": "避开左侧窗框",
+              "sceneType": "window_street",
+              "tip": "往右移",
+              "guidance": {
+                "direction": "right",
+                "amount": "medium",
+                "yawDeltaDegrees": 14.0,
+                "shortLabel": "往右移",
+                "isAligned": false
+              },
+              "hardware": { "mode": "autoWithBias", "evBias": -0.3 }
+            }
+            """
+
+            let verifiedJSON = """
+            {
+              "defects": [],
+              "compositionScore": 91,
+              "reasonShort": "干净了，正好拍",
+              "sceneType": "window_street",
+              "tip": "完美",
+              "guidance": {
+                "direction": "holdStill",
+                "amount": "none",
+                "pitchDeltaDegrees": 0.0,
+                "rollDeltaDegrees": 0.0,
+                "yawDeltaDegrees": 0.0,
+                "shortLabel": "完美",
+                "isAligned": true
+              },
+              "hardware": { "mode": "autoWithBias", "evBias": -0.3 }
+            }
+            """
+
+            let (client, host, _) = makeMockClient { request, body in
+                var list = capturedBodies.get()
+                list.append(body)
+                capturedBodies.set(list)
+                let idx = callIndex.get()
+                callIndex.set(idx + 1)
+                return try makeChatCompletionResponse(
+                    content: idx == 0 ? initialJSON : verifiedJSON,
+                    url: request.url!
+                )
+            }
+            defer { AIMockURLProtocol.unregisterHandler(for: host) }
+
+            let clock = AILockedBox<Date>(Date(timeIntervalSince1970: 1_735_600_000))
+            let coordinator = DirectorRequestCoordinator(client: client, nowProvider: { clock.get() })
+            let img = try makeSyntheticPNGData(width: 400, height: 300)
+
+            let initial = try await coordinator.requestAnalysis(
+                imageData: img,
+                telemetry: .neutral,
+                capabilities: .iPhone18ProMain
+            )
+            try assertEqual(initial.defects, ["左侧有窗框遮挡"])
+            try assertEqual(initial.guidance?.direction, .right)
+
+            clock.set(clock.get().addingTimeInterval(2.5))
+            let verified = try await coordinator.verifyAlignment(
+                imageData: img,
+                telemetry: .neutral,
+                capabilities: .iPhone18ProMain,
+                verificationRound: 1
+            )
+            try assertTrue(verified.defects.isEmpty)
+            try assertEqual(verified.compositionScore, 91)
+            try assertEqual(verified.guidance?.direction, .holdStill)
+            try assertEqual(verified.guidance?.isAligned, true)
+            try assertEqual(verified.guidance?.shortLabel, "完美")
+            try assertEqual(verified.reasonShort, "干净了，正好拍")
+
+            let bodies = capturedBodies.get()
+            try assertEqual(bodies.count, 2)
+            let verifyReq = try JSONDecoder().decode(DeepSeekChatRequest.self, from: bodies[1])
+            guard case .parts(let parts) = verifyReq.messages[1].content,
+                  case .text(let promptText) = parts[0] else {
+                try fail("Expected multimodal parts for verification pass")
+            }
+            try assertTrue(promptText.contains("VERIFY-ON-ALIGN"))
+            try assertTrue(promptText.contains("左侧有窗框遮挡"))
+            let imageCount = parts.filter {
+                if case .imageURL = $0 { return true }
+                return false
+            }.count
+            try assertEqual(imageCount, 1)
+        }
+
+        runner.run("DeepSeekClientTests.oppositeZoom12SecondCooldownBlocksPingPongRegardlessOfDefects") {
+            var memory = DirectorSessionMemory()
+            let t0 = Date(timeIntervalSince1970: 1_735_700_000)
+
+            let zoomInDecision = DirectorDecision(
+                sceneType: "window_street",
+                compositionScore: 64,
+                tip: "切2倍更干净",
+                hardware: HardwareControlCommand(mode: .autoWithBias, zoomFactor: 2.0),
+                guidance: SpatialGuidance(
+                    direction: .zoomIn,
+                    amount: .medium,
+                    shortLabel: "切2倍更干净",
+                    isAligned: false,
+                    recommendedZoomFactor: 2.0
+                ),
+                defects: ["左侧有窗框遮挡"],
+                reasonShort: "去掉杂乱边缘"
+            )
+            memory.record(decision: zoomInDecision, now: t0)
+            try assertEqual(memory.snapshot(now: t0).recentTurns.last?.zoomFactor, 2.0)
+
+            let zoomOutWithDefect = DirectorDecision(
+                sceneType: "street_bus",
+                compositionScore: 66,
+                tip: "切0.5倍广角",
+                hardware: HardwareControlCommand(mode: .autoWithBias, zoomFactor: 0.5),
+                guidance: SpatialGuidance(
+                    direction: .zoomOut,
+                    amount: .medium,
+                    shortLabel: "切0.5倍广角",
+                    isAligned: false,
+                    recommendedZoomFactor: 0.5
+                ),
+                defects: ["画面太挤"],
+                reasonShort: "装下完整画面"
+            )
+            let blockedWithDefect = memory.stabilize(decision: zoomOutWithDefect, now: t0.addingTimeInterval(3.0))
+            try assertEqual(blockedWithDefect.guidance?.direction, .back)
+            try assertEqual(blockedWithDefect.guidance?.shortLabel, "退后点")
+            try assertNil(blockedWithDefect.guidance?.recommendedZoomFactor)
+            try assertNil(blockedWithDefect.hardware.zoomFactor)
+
+            let zoomOutClean = DirectorDecision(
+                sceneType: "street_bus",
+                compositionScore: 76,
+                tip: "换广角",
+                hardware: HardwareControlCommand(mode: .autoWithBias, zoomFactor: 0.5),
+                guidance: SpatialGuidance(
+                    direction: .zoomOut,
+                    amount: .small,
+                    shortLabel: "换广角",
+                    isAligned: false,
+                    recommendedZoomFactor: 0.5
+                ),
+                defects: []
+            )
+            let blockedClean = memory.stabilize(decision: zoomOutClean, now: t0.addingTimeInterval(3.0))
+            try assertEqual(blockedClean.guidance?.direction, .holdStill)
+            try assertEqual(blockedClean.guidance?.isAligned, true)
+            try assertEqual(blockedClean.reasonShort, "画面不错，可以拍")
+            try assertNil(blockedClean.hardware.zoomFactor)
+
+            let afterCooldown = memory.stabilize(decision: zoomOutWithDefect, now: t0.addingTimeInterval(13.0))
+            try assertEqual(afterCooldown.guidance?.direction, .zoomOut)
+            try assertEqual(afterCooldown.hardware.zoomFactor, 0.5)
+        }
+
+        await runner.runAsync("DeepSeekClientTests.impossibleZoomRejectedAndDynamicZoomLabelsFormatted") {
+            let img = try makeSyntheticPNGData(width: 400, height: 300)
+
+            let frontCamProfile = CameraCapabilityProfile(
+                deviceClass: "Front Camera",
+                availableZoomFactors: [1.0],
+                minISO: 34,
+                maxISO: 1600,
+                minShutterSeconds: 1.0 / 20_000.0,
+                maxShutterSeconds: 1.0,
+                supportsVariableAperture: false,
+                supportedApertureStops: [],
+                fixedAperture: 1.9,
+                supportsProRAW: false
+            )
+            let zoomIn2xJSON = """
+            {
+              "defects": ["人物太远"],
+              "compositionScore": 65,
+              "reasonShort": "离近一点更清楚",
+              "sceneType": "selfie",
+              "tip": "切2倍更干净",
+              "guidance": {
+                "direction": "zoomIn",
+                "amount": "medium",
+                "shortLabel": "切2倍更干净",
+                "isAligned": false,
+                "recommendedZoomFactor": 2.0
+              },
+              "hardware": { "mode": "autoWithBias", "zoomFactor": 2.0 }
+            }
+            """
+            let (frontClient, frontHost, _) = makeMockClient { request, _ in
+                return try makeChatCompletionResponse(content: zoomIn2xJSON, url: request.url!)
+            }
+            defer { AIMockURLProtocol.unregisterHandler(for: frontHost) }
+
+            let frontDecision = try await frontClient.analyzeViewfinder(
+                imageData: img,
+                telemetry: CameraTelemetry(zoomFactor: 1.0),
+                capabilities: frontCamProfile,
+                userIntent: nil
+            )
+            try assertEqual(frontDecision.guidance?.direction, .closer)
+            try assertEqual(frontDecision.guidance?.shortLabel, "凑近点")
+            try assertNil(frontDecision.guidance?.recommendedZoomFactor)
+            try assertNil(frontDecision.hardware.zoomFactor)
+
+            let alreadyMax = try await frontClient.analyzeViewfinder(
+                imageData: img,
+                telemetry: CameraTelemetry(zoomFactor: 2.0),
+                capabilities: .iPhone16Main,
+                userIntent: nil
+            )
+            try assertEqual(alreadyMax.guidance?.direction, .closer)
+            try assertNil(alreadyMax.hardware.zoomFactor)
+
+            let zoom4xJSON = """
+            {
+              "defects": ["远处建筑太小"],
+              "compositionScore": 64,
+              "reasonShort": "拉近拍建筑细节",
+              "sceneType": "architecture",
+              "tip": "切2倍更干净",
+              "guidance": {
+                "direction": "zoomIn",
+                "amount": "medium",
+                "shortLabel": "切2倍更干净",
+                "isAligned": false,
+                "recommendedZoomFactor": 4.0
+              },
+              "hardware": { "mode": "autoWithBias", "zoomFactor": null }
+            }
+            """
+            let (proClient, proHost, _) = makeMockClient { request, _ in
+                return try makeChatCompletionResponse(content: zoom4xJSON, url: request.url!)
+            }
+            defer { AIMockURLProtocol.unregisterHandler(for: proHost) }
+
+            let proDecision = try await proClient.analyzeViewfinder(
+                imageData: img,
+                telemetry: CameraTelemetry(zoomFactor: 1.0),
+                capabilities: .iPhone18ProMain,
+                userIntent: nil
+            )
+            try assertEqual(proDecision.guidance?.direction, .zoomIn)
+            try assertEqual(proDecision.guidance?.recommendedZoomFactor, 4.0)
+            try assertEqual(proDecision.hardware.zoomFactor, 4.0)
+            try assertEqual(proDecision.guidance?.shortLabel, "切4倍更干净")
+            try assertEqual(proDecision.tip, "切4倍更干净")
+        }
+
+        await runner.runAsync("DeepSeekClientTests.sceneChangeGuardRound2CleanupDefectFallbacksAndJargon") {
+            var memory = DirectorSessionMemory()
+            let t0 = Date(timeIntervalSince1970: 1_735_800_000)
+            memory.record(
+                decision: DirectorDecision(
+                    sceneType: "portrait",
+                    compositionScore: 72,
+                    tip: "往左移",
+                    guidance: SpatialGuidance(direction: .left, amount: .small, yawDeltaDegrees: -8.0, shortLabel: "往左移", isAligned: false)
+                ),
+                now: t0
+            )
+            let newSceneOpposite = DirectorDecision(
+                sceneType: "cafe_food",
+                compositionScore: 73,
+                tip: "往右移",
+                guidance: SpatialGuidance(direction: .right, amount: .small, yawDeltaDegrees: 8.0, shortLabel: "往右移", isAligned: false)
+            )
+            let afterSceneSwitch = memory.stabilize(decision: newSceneOpposite, now: t0.addingTimeInterval(2.0))
+            try assertEqual(afterSceneSwitch.guidance?.direction, .right)
+            try assertEqual(afterSceneSwitch.guidance?.isAligned, false)
+
+            let sameSceneDefect = DirectorDecision(
+                sceneType: "portrait",
+                compositionScore: 73,
+                tip: "往右移",
+                guidance: SpatialGuidance(direction: .right, amount: .small, yawDeltaDegrees: 8.0, shortLabel: "往右移", isAligned: false),
+                defects: ["右侧还有窗框"],
+                reasonShort: "避开右侧窗框"
+            )
+            let round2Clean = memory.stabilize(decision: sameSceneDefect, now: t0.addingTimeInterval(2.0), verificationRound: 2)
+            try assertEqual(round2Clean.guidance?.direction, .holdStill)
+            try assertEqual(round2Clean.guidance?.isAligned, true)
+            try assertTrue(round2Clean.defects.isEmpty)
+            try assertEqual(round2Clean.reasonShort, "画面不错，可以拍")
+
+            let img = try makeSyntheticPNGData(width: 400, height: 300)
+            let tiltedNilGuidanceJSON = """
+            {
+              "defects": ["画面明显歪了"],
+              "compositionScore": 85,
+              "reasonShort": "干净了，正好拍",
+              "sceneType": "seaside",
+              "tip": "完美",
+              "guidance": null,
+              "hardware": { "mode": "autoWithBias" }
+            }
+            """
+            let (tiltClient, tiltHost, _) = makeMockClient { request, _ in
+                return try makeChatCompletionResponse(content: tiltedNilGuidanceJSON, url: request.url!)
+            }
+            defer { AIMockURLProtocol.unregisterHandler(for: tiltHost) }
+
+            let tilted = try await tiltClient.analyzeViewfinder(
+                imageData: img,
+                telemetry: .neutral,
+                capabilities: .iPhone16Main,
+                userIntent: nil
+            )
+            try assertEqual(tilted.guidance?.direction, .levelRight)
+            try assertEqual(tilted.guidance?.shortLabel, "拿正一点")
+            try assertEqual(tilted.guidance?.isAligned, false)
+            try assertEqual(tilted.reasonShort, "画面明显歪了")
+            try assertLessThanOrEqual(tilted.compositionScore, 79)
+
+            for term in ["水平线", "焦距", "光圈", "快门", "测光", "对焦", "合焦", "EV", "K值", "畸变"] {
+                try assertTrue(PromptBuilder.containsBannedJargon("调整\(term)一下"), "Missing banned jargon: \(term)")
+            }
+        }
+
+        await runner.runAsync("DeepSeekClientTests.shutterCapturedAndResetSessionCancelInFlightRequests") {
+            let (client, host, _) = makeMockClient { request, _ in
+                try await Task.sleep(nanoseconds: 2_000_000_000)
+                return try makeChatCompletionResponse(
+                    content: #"{"defects":[],"compositionScore":90,"sceneType":"street","tip":"完美","guidance":{"direction":"holdStill","amount":"none","shortLabel":"完美","isAligned":true},"hardware":{"mode":"autoWithBias"}}"#,
+                    url: request.url!
+                )
+            }
+            defer { AIMockURLProtocol.unregisterHandler(for: host) }
+
+            let coordinator = DirectorRequestCoordinator(client: client)
+            let img = try makeSyntheticPNGData(width: 320, height: 240)
+
+            let inFlightBeforeShutter = Task<DirectorDecision, Error> {
+                try await coordinator.requestAnalysis(
+                    imageData: img,
+                    telemetry: .neutral,
+                    capabilities: .iPhone16Main,
+                    userIntent: "暖色调"
+                )
+            }
+            try await Task.sleep(nanoseconds: 40_000_000)
+            await coordinator.recordShutterCaptured()
+
+            do {
+                _ = try await inFlightBeforeShutter.value
+                try fail("Expected in-flight request to be cancelled by recordShutterCaptured()")
+            } catch let error as DeepSeekError {
+                try assertEqual(error, .cancelled)
+            } catch is CancellationError {
+                // Acceptable
+            }
+            let afterShutter = await coordinator.currentSessionSnapshot()
+            try assertTrue(afterShutter.recentTurns.isEmpty)
+
+            let inFlightBeforeReset = Task<DirectorDecision, Error> {
+                try await coordinator.requestAnalysis(
+                    imageData: img,
+                    telemetry: .neutral,
+                    capabilities: .iPhone16Main,
+                    userIntent: "黑白"
+                )
+            }
+            try await Task.sleep(nanoseconds: 40_000_000)
+            await coordinator.resetSession()
+
+            do {
+                _ = try await inFlightBeforeReset.value
+                try fail("Expected in-flight request to be cancelled by resetSession()")
+            } catch let error as DeepSeekError {
+                try assertEqual(error, .cancelled)
+            } catch is CancellationError {
+                // Acceptable
+            }
+            let afterReset = await coordinator.currentSessionSnapshot()
+            try assertTrue(afterReset.isEmpty)
         }
     }
 

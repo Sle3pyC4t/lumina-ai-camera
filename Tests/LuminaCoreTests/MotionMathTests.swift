@@ -220,4 +220,190 @@ final class MotionMathTests: XCTestCase {
         let dExpire = machine.update(orientation: anchor, now: 215.1)
         XCTAssertTrue(dExpire.shouldAutoDismiss)
     }
+
+    func testGuidanceStateMachineVerifyOnAlignAndZoomStyles() {
+        var machine = GuidanceStateMachine()
+        let anchor = PortraitCameraOrientation(pitchDegrees: 0, rollDegrees: 0, headingDegrees: 0)
+
+        // Smart zoom cues render with `.distance` visual style
+        let zoomIn = SpatialGuidance(direction: .zoomIn, amount: .medium, shortLabel: "切2倍更干净", isAligned: false, recommendedZoomFactor: 2.0)
+        let z0 = machine.setTarget(zoomIn, anchor: anchor, now: 0.0)
+        XCTAssertEqual(z0.visualStyle, .distance)
+        XCTAssertEqual(z0.liveDirection, .zoomIn)
+        XCTAssertFalse(z0.needsVisualVerification)
+
+        let zoomOut = SpatialGuidance(direction: .zoomOut, amount: .medium, shortLabel: "换广角", isAligned: false, recommendedZoomFactor: 0.5)
+        let z1 = machine.setTarget(zoomOut, anchor: anchor, now: 1.0)
+        XCTAssertEqual(z1.visualStyle, .distance)
+        XCTAssertEqual(z1.liveDirection, .zoomOut)
+
+        // Verify-on-Align flow: dwell triggers one-shot `needsVisualVerification = true` while holding `isAligned = false`
+        let panRight = SpatialGuidance(
+            direction: .right,
+            amount: .medium,
+            pitchDeltaDegrees: 0,
+            rollDeltaDegrees: 0,
+            yawDeltaDegrees: 14.0,
+            shortLabel: "往右移",
+            isAligned: false
+        )
+        let s0 = machine.setTarget(panRight, anchor: anchor, now: 10.0, requiresVisualVerification: true)
+        XCTAssertFalse(s0.isAligned)
+        XCTAssertFalse(s0.needsVisualVerification)
+
+        let alignedOrientation = PortraitCameraOrientation(pitchDegrees: 0, rollDegrees: 0, headingDegrees: 13.0)
+        let sEnter = machine.update(orientation: alignedOrientation, now: 10.20)
+        XCTAssertFalse(sEnter.isAligned)
+        XCTAssertFalse(sEnter.needsVisualVerification)
+
+        // Dwell completed (0.13s >= 0.12s): emits one-shot verification trigger, NOT green aligned yet!
+        let sTrigger = machine.update(orientation: alignedOrientation, now: 10.33)
+        XCTAssertTrue(sTrigger.needsVisualVerification)
+        XCTAssertFalse(sTrigger.isAligned)
+        XCTAssertFalse(sTrigger.justLockedIn)
+
+        // Next 60Hz tick while waiting for AI (within 4.0s window): one-shot trigger cleared, still awaiting confirmation
+        let sWaiting = machine.update(orientation: alignedOrientation, now: 11.0)
+        XCTAssertFalse(sWaiting.needsVisualVerification)
+        XCTAssertFalse(sWaiting.isAligned)
+        XCTAssertFalse(sWaiting.shouldAutoDismiss)
+
+        // AI confirms frame is clean -> snaps green `isAligned = true` + `justLockedIn = true` + `.aligned`
+        let sConfirmed = machine.confirmVisualVerificationAligned(shortLabel: "完美")
+        XCTAssertTrue(sConfirmed.isAligned)
+        XCTAssertTrue(sConfirmed.justLockedIn)
+        XCTAssertFalse(sConfirmed.needsVisualVerification)
+        XCTAssertEqual(sConfirmed.visualStyle, .aligned)
+        XCTAssertEqual(sConfirmed.liveDirection, .holdStill)
+        XCTAssertEqual(sConfirmed.liveShortLabel, "完美")
+
+        // Subsequent tick inside hold band keeps `isAligned = true`, `justLockedIn = false`
+        let sSteady = machine.update(orientation: alignedOrientation, now: 11.1)
+        XCTAssertTrue(sSteady.isAligned)
+        XCTAssertFalse(sSteady.justLockedIn)
+        XCTAssertFalse(sSteady.needsVisualVerification)
+
+        // Post-confirm: drifting past 6° and returning to sweet spot MUST re-lock directly without infinite re-verification!
+        let driftedOut = PortraitCameraOrientation(pitchDegrees: 0, rollDegrees: 0, headingDegrees: 5.0)
+        let sOut = machine.update(orientation: driftedOut, now: 11.5)
+        XCTAssertFalse(sOut.isAligned)
+        _ = machine.update(orientation: alignedOrientation, now: 11.7)
+        let sRelocked = machine.update(orientation: alignedOrientation, now: 11.85)
+        XCTAssertTrue(sRelocked.isAligned)
+        XCTAssertTrue(sRelocked.justLockedIn)
+        XCTAssertFalse(sRelocked.needsVisualVerification)
+    }
+
+    func testFrontCameraOrientationAndVerificationAbortGuards() {
+        let upright = RotationMatrix3x3.rotationX(degrees: 90.0)
+
+        // 1. Front camera pitch is negated relative to rear (tilting top back -> rear up +12°, front down -12°)
+        let tiltBack = RotationMatrix3x3.rotationX(degrees: 102.0)
+        let gTiltBack = GravityVector3(x: -tiltBack.m31, y: -tiltBack.m32, z: -tiltBack.m33)
+        let rearBack = MotionMath.extractOrientation(rotationMatrix: tiltBack, gravity: gTiltBack, isFrontCamera: false)
+        let frontBack = MotionMath.extractOrientation(rotationMatrix: tiltBack, gravity: gTiltBack, isFrontCamera: true)
+        XCTAssertEqual(rearBack.pitchDegrees, 12.0, accuracy: 1e-6)
+        XCTAssertEqual(frontBack.pitchDegrees, -12.0, accuracy: 1e-6)
+
+        // Front camera yaw & roll are mirrored so selfie guidance & horizon match the user's true direction
+        let frontPanRight = RotationMatrix3x3.rotationZ(degrees: 15.0) * upright
+        let gPanRight = GravityVector3(x: -frontPanRight.m31, y: -frontPanRight.m32, z: -frontPanRight.m33)
+        let oFrontRight = MotionMath.extractOrientation(rotationMatrix: frontPanRight, gravity: gPanRight, isFrontCamera: true)
+        XCTAssertEqual(oFrontRight.headingDegrees, 15.0, accuracy: 1e-6)
+
+        let rollCW = upright * RotationMatrix3x3.rotationZ(degrees: -10.0)
+        let gRollCW = GravityVector3(x: -rollCW.m31, y: -rollCW.m32, z: -rollCW.m33)
+        let oFrontRoll = MotionMath.extractOrientation(rotationMatrix: rollCW, gravity: gRollCW, isFrontCamera: true)
+        XCTAssertEqual(oFrontRoll.rollDegrees, -10.0, accuracy: 1e-6)
+
+        // 2. cancelVisualVerification resumes tracking without wiping target
+        var machine = GuidanceStateMachine()
+        let anchor = PortraitCameraOrientation(pitchDegrees: 0, rollDegrees: 0, headingDegrees: 0)
+        let panRight = SpatialGuidance(direction: .right, amount: .medium, yawDeltaDegrees: 14.0, shortLabel: "往右移", isAligned: false)
+        _ = machine.setTarget(panRight, anchor: anchor, now: 0.0, requiresVisualVerification: true)
+        let atTarget = PortraitCameraOrientation(pitchDegrees: 0, rollDegrees: 0, headingDegrees: 13.5)
+        _ = machine.update(orientation: atTarget, now: 0.1)
+        let trig = machine.update(orientation: atTarget, now: 0.25)
+        XCTAssertTrue(trig.needsVisualVerification)
+
+        machine.cancelVisualVerification()
+        XCTAssertTrue(machine.hasActiveGuidance)
+        let resumed = machine.update(orientation: anchor, now: 0.35)
+        XCTAssertTrue(resumed.hasActiveGuidance)
+        XCTAssertFalse(resumed.shouldAutoDismiss)
+
+        // 3. >12° drift during awaiting verification aborts cleanly with shouldAutoDismiss = true
+        _ = machine.update(orientation: atTarget, now: 1.0)
+        let trig2 = machine.update(orientation: atTarget, now: 1.15)
+        XCTAssertTrue(trig2.needsVisualVerification)
+        let driftedFar = PortraitCameraOrientation(pitchDegrees: 0, rollDegrees: 0, headingDegrees: 0.0) // 14° away > 12°
+        let abortDrift = machine.update(orientation: driftedFar, now: 1.25)
+        XCTAssertTrue(abortDrift.shouldAutoDismiss)
+        XCTAssertFalse(machine.hasActiveGuidance)
+
+        // 4. Lowering phone (!isUprightForHorizon) during verification aborts cleanly
+        _ = machine.setTarget(panRight, anchor: anchor, now: 5.0, requiresVisualVerification: true)
+        _ = machine.update(orientation: atTarget, now: 5.1)
+        _ = machine.update(orientation: atTarget, now: 5.25)
+        let loweredPhone = PortraitCameraOrientation(pitchDegrees: -70, rollDegrees: 0, headingDegrees: 13.5, isUprightForHorizon: false)
+        let abortLowered = machine.update(orientation: loweredPhone, now: 5.35)
+        XCTAssertTrue(abortLowered.shouldAutoDismiss)
+        XCTAssertFalse(machine.hasActiveGuidance)
+
+        // 5. Hard 4.0s wall-clock timeout during verification aborts cleanly
+        _ = machine.setTarget(panRight, anchor: anchor, now: 10.0, requiresVisualVerification: true)
+        _ = machine.update(orientation: atTarget, now: 10.1)
+        _ = machine.update(orientation: atTarget, now: 10.25)
+        let stillWaiting = machine.update(orientation: atTarget, now: 14.0) // 3.75s < 4.0s
+        XCTAssertFalse(stillWaiting.shouldAutoDismiss)
+        let abortTimeout = machine.update(orientation: atTarget, now: 14.30) // 4.05s >= 4.0s
+        XCTAssertTrue(abortTimeout.shouldAutoDismiss)
+        XCTAssertFalse(machine.hasActiveGuidance)
+    }
+
+    func testLandscapeAndPortraitInterfaceOrientationRollAndHeading() {
+        let upright = RotationMatrix3x3.rotationX(degrees: 90.0)
+
+        // Helper: rotate upright phone by baseRollDeg (0° portrait, +90° landscapeRight, -90° landscapeLeft)
+        // plus user CW tilt (+tiltCWDeg rotates screen clockwise = -tiltCWDeg about +Z_dev), plus panRightDeg.
+        func sample(
+            interfaceOrientation: CameraInterfaceOrientation,
+            baseZDeg: Double,
+            tiltCWDeg: Double,
+            panRightDeg: Double = 0.0
+        ) -> PortraitCameraOrientation {
+            let m = RotationMatrix3x3.rotationZ(degrees: -panRightDeg)
+                * upright
+                * RotationMatrix3x3.rotationZ(degrees: baseZDeg - tiltCWDeg)
+            let g = GravityVector3(x: -m.m31, y: -m.m32, z: -m.m33)
+            return MotionMath.extractOrientation(
+                rotationMatrix: m,
+                gravity: g,
+                interfaceOrientation: interfaceOrientation
+            )
+        }
+
+        // 1. Portrait (baseZ = 0°)
+        XCTAssertEqual(sample(interfaceOrientation: .portrait, baseZDeg: 0, tiltCWDeg: 0).rollDegrees, 0.0, accuracy: 1e-6)
+        XCTAssertEqual(sample(interfaceOrientation: .portrait, baseZDeg: 0, tiltCWDeg: 10).rollDegrees, 10.0, accuracy: 1e-6)
+        XCTAssertEqual(sample(interfaceOrientation: .portrait, baseZDeg: 0, tiltCWDeg: -10).rollDegrees, -10.0, accuracy: 1e-6)
+
+        // 2. LandscapeRight (Dynamic Island left, USB-C right -> phone rotated +90° CCW around +Z_dev; gravity = (-1, 0, 0))
+        let lrLevel = sample(interfaceOrientation: .landscapeRight, baseZDeg: 90, tiltCWDeg: 0, panRightDeg: 15)
+        XCTAssertEqual(lrLevel.rollDegrees, 0.0, accuracy: 1e-6)
+        XCTAssertEqual(lrLevel.headingDegrees, 15.0, accuracy: 1e-6)
+        XCTAssertEqual(lrLevel.pitchDegrees, 0.0, accuracy: 1e-6)
+        XCTAssertTrue(lrLevel.isUprightForHorizon)
+        XCTAssertEqual(sample(interfaceOrientation: .landscapeRight, baseZDeg: 90, tiltCWDeg: 10, panRightDeg: 15).rollDegrees, 10.0, accuracy: 1e-6)
+        XCTAssertEqual(sample(interfaceOrientation: .landscapeRight, baseZDeg: 90, tiltCWDeg: -10, panRightDeg: 15).rollDegrees, -10.0, accuracy: 1e-6)
+
+        // 3. LandscapeLeft (Dynamic Island right, USB-C left -> phone rotated -90° CW around +Z_dev; gravity = (+1, 0, 0))
+        let llLevel = sample(interfaceOrientation: .landscapeLeft, baseZDeg: -90, tiltCWDeg: 0, panRightDeg: -20)
+        XCTAssertEqual(llLevel.rollDegrees, 0.0, accuracy: 1e-6)
+        XCTAssertEqual(llLevel.headingDegrees, -20.0, accuracy: 1e-6)
+        XCTAssertEqual(llLevel.pitchDegrees, 0.0, accuracy: 1e-6)
+        XCTAssertTrue(llLevel.isUprightForHorizon)
+        XCTAssertEqual(sample(interfaceOrientation: .landscapeLeft, baseZDeg: -90, tiltCWDeg: 10, panRightDeg: -20).rollDegrees, 10.0, accuracy: 1e-6)
+        XCTAssertEqual(sample(interfaceOrientation: .landscapeLeft, baseZDeg: -90, tiltCWDeg: -10, panRightDeg: -20).rollDegrees, -10.0, accuracy: 1e-6)
+    }
 }

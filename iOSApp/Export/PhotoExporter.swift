@@ -3,6 +3,7 @@ import Foundation
 import ImageIO
 import LuminaCore
 @preconcurrency import Photos
+@preconcurrency import UIKit
 import UniformTypeIdentifiers
 
 // MARK: - Export Errors & Results
@@ -167,32 +168,34 @@ public actor PhotoExportActor {
         isRAW: Bool,
         uniformTypeIdentifier: String? = nil
     ) async throws -> String {
-        try await ensurePhotoLibraryAuthorization()
+        try await withBackgroundExportTask(name: "com.lumina.export.saveOriginal") {
+            try await ensurePhotoLibraryAuthorization()
 
-        let resolvedUTI: String
-        if let customUTI = uniformTypeIdentifier, !customUTI.isEmpty {
-            resolvedUTI = customUTI
-        } else if let detectedUTI = Self.detectUniformTypeIdentifier(from: imageData) {
-            resolvedUTI = detectedUTI
-        } else if isRAW {
-            resolvedUTI = UTType("com.adobe.raw-image")?.identifier ?? UTType.rawImage.identifier
-        } else {
-            resolvedUTI = UTType.heic.identifier
-        }
+            let resolvedUTI: String
+            if let customUTI = uniformTypeIdentifier, !customUTI.isEmpty {
+                resolvedUTI = customUTI
+            } else if let detectedUTI = Self.detectUniformTypeIdentifier(from: imageData) {
+                resolvedUTI = detectedUTI
+            } else if isRAW {
+                resolvedUTI = UTType("com.adobe.raw-image")?.identifier ?? UTType.rawImage.identifier
+            } else {
+                resolvedUTI = UTType.heic.identifier
+            }
 
-        let identifierBox = LockedResultBox<String?>(nil)
-        try await Self.performPhotoLibraryChanges {
-            let request = PHAssetCreationRequest.forAsset()
-            let options = PHAssetResourceCreationOptions()
-            options.uniformTypeIdentifier = resolvedUTI
-            request.addResource(with: .photo, data: imageData, options: options)
-            identifierBox.set(request.placeholderForCreatedAsset?.localIdentifier)
-        }
+            let identifierBox = LockedResultBox<String?>(nil)
+            try await Self.performPhotoLibraryChanges {
+                let request = PHAssetCreationRequest.forAsset()
+                let options = PHAssetResourceCreationOptions()
+                options.uniformTypeIdentifier = resolvedUTI
+                request.addResource(with: .photo, data: imageData, options: options)
+                identifierBox.set(request.placeholderForCreatedAsset?.localIdentifier)
+            }
 
-        guard let localIdentifier = identifierBox.get(), !localIdentifier.isEmpty else {
-            throw PhotoExportError.assetCreationFailed
+            guard let localIdentifier = identifierBox.get(), !localIdentifier.isEmpty else {
+                throw PhotoExportError.assetCreationFailed
+            }
+            return localIdentifier
         }
-        return localIdentifier
     }
 
     // MARK: - 2. Non-Destructive Edit via PHContentEditingOutput + PHAdjustmentData
@@ -209,68 +212,70 @@ public actor PhotoExportActor {
         virtualApertureBlurRadius: Double = 0.0,
         compressionQuality: Double = 0.95
     ) async throws -> PhotoExportResult {
-        try await ensurePhotoLibraryAuthorization()
+        try await withBackgroundExportTask(name: "com.lumina.export.nonDestructiveEdit") {
+            try await ensurePhotoLibraryAuthorization()
 
-        let asset = try fetchAsset(localIdentifier: localIdentifier)
-        let editingInput = try await requestContentEditingInput(for: asset)
-        let sanitizedRecipe = recipe.clamped()
+            let asset = try fetchAsset(localIdentifier: localIdentifier)
+            let editingInput = try await requestContentEditingInput(for: asset)
+            let sanitizedRecipe = recipe.clamped()
 
-        let adjustmentPayload: Data
-        do {
-            adjustmentPayload = try jsonEncoder.encode(sanitizedRecipe)
-        } catch {
-            throw PhotoExportError.encodingAdjustmentDataFailed
-        }
-
-        let resolvedSourceData: Data
-        let resolvedIsRAW: Bool
-        if let providedData = sourceImageData, !providedData.isEmpty {
-            resolvedSourceData = providedData
-            resolvedIsRAW = isRAW
-        } else if let fullURL = editingInput.fullSizeImageURL {
+            let adjustmentPayload: Data
             do {
-                resolvedSourceData = try Data(contentsOf: fullURL, options: .mappedIfSafe)
+                adjustmentPayload = try jsonEncoder.encode(sanitizedRecipe)
             } catch {
-                throw PhotoExportError.failedToReadSourceData
+                throw PhotoExportError.encodingAdjustmentDataFailed
             }
-            resolvedIsRAW = isRAW || Self.urlIndicatesRAW(fullURL)
-        } else {
-            throw PhotoExportError.fullSizeImageURLMissing
-        }
 
-        let output = PHContentEditingOutput(contentEditingInput: editingInput)
-        output.adjustmentData = PHAdjustmentData(
-            formatIdentifier: Self.adjustmentFormatIdentifier,
-            formatVersion: Self.adjustmentFormatVersion,
-            data: adjustmentPayload
-        )
+            let resolvedSourceData: Data
+            let resolvedIsRAW: Bool
+            if let providedData = sourceImageData, !providedData.isEmpty {
+                resolvedSourceData = providedData
+                resolvedIsRAW = isRAW || Self.dataIndicatesRAW(providedData)
+            } else if let fullURL = editingInput.fullSizeImageURL {
+                do {
+                    resolvedSourceData = try Data(contentsOf: fullURL, options: .mappedIfSafe)
+                } catch {
+                    throw PhotoExportError.failedToReadSourceData
+                }
+                resolvedIsRAW = isRAW || Self.urlIndicatesRAW(fullURL) || Self.dataIndicatesRAW(resolvedSourceData)
+            } else {
+                throw PhotoExportError.fullSizeImageURLMissing
+            }
 
-        // Render full-resolution Display P3 JPEG inside autoreleasepool to bound peak RAM on 48MP ProRAW.
-        try autoreleasepool {
-            let renderedJPEG = try gradingEngine.renderAndExport(
-                imageData: resolvedSourceData,
-                isRAW: resolvedIsRAW,
-                recipe: sanitizedRecipe,
-                masks: masks,
-                depthData: depthData,
-                virtualApertureBlurRadius: virtualApertureBlurRadius,
-                format: .jpeg,
-                compressionQuality: compressionQuality,
-                preserveMetadata: true
+            let output = PHContentEditingOutput(contentEditingInput: editingInput)
+            output.adjustmentData = PHAdjustmentData(
+                formatIdentifier: Self.adjustmentFormatIdentifier,
+                formatVersion: Self.adjustmentFormatVersion,
+                data: adjustmentPayload
             )
-            try renderedJPEG.write(to: output.renderedContentURL, options: .atomic)
-        }
 
-        try await Self.performPhotoLibraryChanges {
-            let changeRequest = PHAssetChangeRequest(for: asset)
-            changeRequest.contentEditingOutput = output
-        }
+            // Render full-resolution Display P3 JPEG inside autoreleasepool to bound peak RAM on 48MP ProRAW.
+            try autoreleasepool {
+                let renderedJPEG = try gradingEngine.renderAndExport(
+                    imageData: resolvedSourceData,
+                    isRAW: resolvedIsRAW,
+                    recipe: sanitizedRecipe,
+                    masks: masks,
+                    depthData: depthData,
+                    virtualApertureBlurRadius: virtualApertureBlurRadius,
+                    format: .jpeg,
+                    compressionQuality: compressionQuality,
+                    preserveMetadata: true
+                )
+                try renderedJPEG.write(to: output.renderedContentURL, options: .atomic)
+            }
 
-        return PhotoExportResult(
-            phAssetLocalID: localIdentifier,
-            isNonDestructiveEdit: true,
-            appliedRecipe: sanitizedRecipe
-        )
+            try await Self.performPhotoLibraryChanges {
+                let changeRequest = PHAssetChangeRequest(for: asset)
+                changeRequest.contentEditingOutput = output
+            }
+
+            return PhotoExportResult(
+                phAssetLocalID: localIdentifier,
+                isNonDestructiveEdit: true,
+                appliedRecipe: sanitizedRecipe
+            )
+        }
     }
 
     // MARK: - 3. Save Original + Optional Immediate Non-Destructive Edit
@@ -281,30 +286,32 @@ public actor PhotoExportActor {
         _ photo: CapturedPhoto,
         overrideRecipe: ColorRecipe? = nil
     ) async throws -> PhotoExportResult {
-        let targetRecipe = (overrideRecipe ?? photo.appliedRecipe).clamped()
-        let localID = try await saveOriginalPhoto(
-            imageData: photo.imageData,
-            isRAW: photo.isRAW
-        )
+        try await withBackgroundExportTask(name: "com.lumina.export.saveCapturedPhoto") {
+            let targetRecipe = (overrideRecipe ?? photo.appliedRecipe).clamped()
+            let localID = try await saveOriginalPhoto(
+                imageData: photo.imageData,
+                isRAW: photo.isRAW
+            )
 
-        let needsGrading = !targetRecipe.isIdentity || photo.virtualApertureBlurRadius > 0.05
-        guard needsGrading else {
-            return PhotoExportResult(
-                phAssetLocalID: localID,
-                isNonDestructiveEdit: false,
-                appliedRecipe: .identity
+            let needsGrading = !targetRecipe.isIdentity || photo.virtualApertureBlurRadius > 0.05
+            guard needsGrading else {
+                return PhotoExportResult(
+                    phAssetLocalID: localID,
+                    isNonDestructiveEdit: false,
+                    appliedRecipe: .identity
+                )
+            }
+
+            return try await applyNonDestructiveEdit(
+                toAssetLocalID: localID,
+                sourceImageData: photo.imageData,
+                isRAW: photo.isRAW,
+                recipe: targetRecipe,
+                masks: photo.semanticMasks,
+                depthData: photo.depthDataImage,
+                virtualApertureBlurRadius: photo.virtualApertureBlurRadius
             )
         }
-
-        return try await applyNonDestructiveEdit(
-            toAssetLocalID: localID,
-            sourceImageData: photo.imageData,
-            isRAW: photo.isRAW,
-            recipe: targetRecipe,
-            masks: photo.semanticMasks,
-            depthData: photo.depthDataImage,
-            virtualApertureBlurRadius: photo.virtualApertureBlurRadius
-        )
     }
 
     // MARK: - 4. Save Graded Photo as New Copy
@@ -321,42 +328,44 @@ public actor PhotoExportActor {
         format: GradingExportFormat = .heic,
         compressionQuality: Double = 0.94
     ) async throws -> PhotoExportResult {
-        try await ensurePhotoLibraryAuthorization()
+        try await withBackgroundExportTask(name: "com.lumina.export.saveAsNewCopy") {
+            try await ensurePhotoLibraryAuthorization()
 
-        let sanitizedRecipe = recipe.clamped()
-        let exportedData: Data = try autoreleasepool {
-            try gradingEngine.renderAndExport(
-                imageData: imageData,
-                isRAW: isRAW,
-                recipe: sanitizedRecipe,
-                masks: masks,
-                depthData: depthData,
-                virtualApertureBlurRadius: virtualApertureBlurRadius,
-                format: format,
-                compressionQuality: compressionQuality,
-                preserveMetadata: true
+            let sanitizedRecipe = recipe.clamped()
+            let exportedData: Data = try autoreleasepool {
+                try gradingEngine.renderAndExport(
+                    imageData: imageData,
+                    isRAW: isRAW,
+                    recipe: sanitizedRecipe,
+                    masks: masks,
+                    depthData: depthData,
+                    virtualApertureBlurRadius: virtualApertureBlurRadius,
+                    format: format,
+                    compressionQuality: compressionQuality,
+                    preserveMetadata: true
+                )
+            }
+
+            let uti = Self.detectUniformTypeIdentifier(from: exportedData) ?? (format.utTypeIdentifier as String)
+            let identifierBox = LockedResultBox<String?>(nil)
+            try await Self.performPhotoLibraryChanges {
+                let request = PHAssetCreationRequest.forAsset()
+                let options = PHAssetResourceCreationOptions()
+                options.uniformTypeIdentifier = uti
+                request.addResource(with: .photo, data: exportedData, options: options)
+                identifierBox.set(request.placeholderForCreatedAsset?.localIdentifier)
+            }
+
+            guard let newLocalID = identifierBox.get(), !newLocalID.isEmpty else {
+                throw PhotoExportError.assetCreationFailed
+            }
+
+            return PhotoExportResult(
+                phAssetLocalID: newLocalID,
+                isNonDestructiveEdit: false,
+                appliedRecipe: sanitizedRecipe
             )
         }
-
-        let uti = format.utTypeIdentifier as String
-        let identifierBox = LockedResultBox<String?>(nil)
-        try await Self.performPhotoLibraryChanges {
-            let request = PHAssetCreationRequest.forAsset()
-            let options = PHAssetResourceCreationOptions()
-            options.uniformTypeIdentifier = uti
-            request.addResource(with: .photo, data: exportedData, options: options)
-            identifierBox.set(request.placeholderForCreatedAsset?.localIdentifier)
-        }
-
-        guard let newLocalID = identifierBox.get(), !newLocalID.isEmpty else {
-            throw PhotoExportError.assetCreationFailed
-        }
-
-        return PhotoExportResult(
-            phAssetLocalID: newLocalID,
-            isNonDestructiveEdit: false,
-            appliedRecipe: sanitizedRecipe
-        )
     }
 
     // MARK: - 5. Read Saved Recipe & Revert to Original
@@ -388,7 +397,7 @@ public actor PhotoExportActor {
         return LoadedPhotoAsset(
             phAssetLocalID: localIdentifier,
             imageData: data,
-            isRAW: Self.urlIndicatesRAW(fullURL),
+            isRAW: Self.urlIndicatesRAW(fullURL) || Self.dataIndicatesRAW(data),
             savedRecipe: decodedRecipe
         )
     }
@@ -467,7 +476,23 @@ public actor PhotoExportActor {
                     by: CGAffineTransform(translationX: -result.extent.origin.x, y: -result.extent.origin.y)
                 )
             }
-            return result
+
+            // Materialize ONCE into a rasterized upright Display P3 CGImage (#112 P1-3 fix) so
+            // lazy `CIRAWFilter` never re-demosaics 48MP RAW on every Darkroom thumbnail & slider tick!
+            let materializedCG = try gradingEngine.createCGImage(from: result)
+            return CIImage(cgImage: materializedCG)
+        }
+    }
+
+    /// Encodes a fast AI upload JPEG directly from a materialized working `CIImage` so Darkroom AI
+    /// never re-decodes 48MP–75MB ProRAW bytes (#109 P1-18).
+    public func makeAIUploadJPEG(
+        from workingBaseCIImage: CIImage,
+        preset: ImageEncodingPreset = .darkroom
+    ) throws -> EncodedImageResult {
+        try autoreleasepool {
+            let cgImage = try gradingEngine.createCGImage(from: workingBaseCIImage)
+            return try ImageEncoder.encode(cgImage: cgImage, preset: preset)
         }
     }
 
@@ -517,7 +542,42 @@ public actor PhotoExportActor {
         )
     }
 
-    // MARK: - Private PhotoKit Helpers
+    // MARK: - Private Background Task & PhotoKit Helpers
+
+    /// Protects multi-second 48MP ProRAW rendering & PhotoKit writes when the user switches apps (#112 P0-B).
+    private func withBackgroundExportTask<T: Sendable>(
+        name: String,
+        _ operation: () async throws -> T
+    ) async throws -> T {
+        let taskIDBox = LockedResultBox<UIBackgroundTaskIdentifier>(.invalid)
+        let startedID: UIBackgroundTaskIdentifier = await MainActor.run {
+            let id = UIApplication.shared.beginBackgroundTask(withName: name) {
+                MainActor.assumeIsolated {
+                    let expiredID = taskIDBox.get()
+                    if expiredID != .invalid {
+                        taskIDBox.set(.invalid)
+                        UIApplication.shared.endBackgroundTask(expiredID)
+                    }
+                }
+            }
+            taskIDBox.set(id)
+            return id
+        }
+
+        defer {
+            if startedID != .invalid {
+                Task { @MainActor in
+                    let activeID = taskIDBox.get()
+                    if activeID != .invalid {
+                        taskIDBox.set(.invalid)
+                        UIApplication.shared.endBackgroundTask(activeID)
+                    }
+                }
+            }
+        }
+
+        return try await operation()
+    }
 
     private nonisolated static func performPhotoLibraryChanges(
         _ changes: @escaping @Sendable () -> Void
@@ -578,6 +638,15 @@ public actor PhotoExportActor {
         }
         let identifier = typeCF as String
         return identifier.isEmpty ? nil : identifier
+    }
+
+    private static func dataIndicatesRAW(_ imageData: Data) -> Bool {
+        guard let utiString = detectUniformTypeIdentifier(from: imageData) else { return false }
+        if let utType = UTType(utiString), utType.conforms(to: .rawImage) {
+            return true
+        }
+        let lower = utiString.lowercased()
+        return lower.contains("raw") || lower.contains("dng")
     }
 
     private static func urlIndicatesRAW(_ url: URL) -> Bool {

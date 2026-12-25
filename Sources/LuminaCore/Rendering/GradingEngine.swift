@@ -385,6 +385,16 @@ public final class GradingEngine: @unchecked Sendable {
             skipWhiteBalance: rawHandledWhiteBalance
         )
 
+        // Stage 2.5: 33×33×33 3D Film Color LUT (CIColorCubeWithColorSpace)
+        if let lutID = recipe.film.lutID, recipe.film.lutIntensity > 0.0005 {
+            current = FilmLUTEngine.applyLUT(
+                id: lutID,
+                intensity: recipe.film.lutIntensity,
+                to: current,
+                extent: safeExtent
+            )
+        }
+
         // Stage 3: Split Tone
         current = FilmEffects.applySplitTone(
             current,
@@ -597,10 +607,29 @@ public final class GradingEngine: @unchecked Sendable {
         }
 
         // 4. Contrast & Saturation
-        if abs(global.contrast - 1.0) > 1e-4 || abs(global.saturation) > 1e-4 {
+        // Contrast uses a perceptual CIToneCurve anchored strictly at (0,0), (0.5,0.5), (1,1)
+        // instead of linear-space CIColorControls (which pivots around linear 0.5 = 0.735 perceptual,
+        // crushing shadows when contrast > 1 and washing out pure blacks when contrast < 1).
+        if abs(global.contrast - 1.0) > 1e-4 {
+            let delta = (global.contrast - 1.0) * 0.22
+            let p1Y = min(max(0.25 - delta, 0.04), 0.44)
+            let p3Y = min(max(0.75 + delta, 0.56), 0.96)
+            let contrastCurve = CIFilter.toneCurve()
+            contrastCurve.inputImage = current
+            contrastCurve.point0 = CGPoint(x: 0.0, y: 0.0)
+            contrastCurve.point1 = CGPoint(x: 0.25, y: p1Y)
+            contrastCurve.point2 = CGPoint(x: 0.50, y: 0.50)
+            contrastCurve.point3 = CGPoint(x: 0.75, y: p3Y)
+            contrastCurve.point4 = CGPoint(x: 1.0, y: 1.0)
+            if let out = contrastCurve.outputImage {
+                current = out.cropped(to: extent)
+            }
+        }
+
+        if abs(global.saturation) > 1e-4 {
             let controls = CIFilter.colorControls()
             controls.inputImage = current
-            controls.contrast = Float(global.contrast)
+            controls.contrast = 1.0
             controls.saturation = Float(max(0.0, 1.0 + global.saturation))
             controls.brightness = 0.0
             if let out = controls.outputImage {

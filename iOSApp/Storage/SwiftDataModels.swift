@@ -266,23 +266,33 @@ public enum LuminaModelContainer {
     public static func makeContainerAsync(inMemory: Bool = false) async -> ModelContainer {
         await Task.detached(priority: .utility) {
             let container = makeResilientContainer(inMemory: inMemory)
-            seedBuiltInPresetsIfNeeded(in: container)
+            seedBuiltInPresetsIfNeeded(in: container, inMemory: inMemory)
             return container
         }.value
     }
 
     private static let builtInSchemaVersionKey = "lumina.presets.builtinSchemaVersion"
-    private static let currentBuiltInSchemaVersion = 2
-    private static let legacyV1BuiltInNames: Set<String> = [
+    private static let currentBuiltInSchemaVersion = 3
+    private static let legacyBuiltInNames: Set<String> = [
+        // Legacy V1 names
         "富士 Classic Chrome",
         "日落暖金胶片",
-        "雨夜青橙电影"
+        "雨夜青橙电影",
+        // Legacy V2 (pre-3D-LUT) names
+        "清透人像",
+        "美食增香",
+        "温柔日落",
+        "复古胶片",
+        "高级黑白"
     ]
 
-    /// Seeds `UserPresetDTO.builtInPresets` on first launch and seamlessly migrates legacy V1
-    /// built-in presets (`富士 Classic Chrome` / `日落暖金胶片` / `雨夜青橙电影`) to V2's 6
-    /// everyday plain-Chinese looks while strictly preserving all user-created custom presets.
-    public static func seedBuiltInPresetsIfNeeded(in container: ModelContainer) {
+    /// Seeds `UserPresetDTO.builtInPresets` on first launch and seamlessly migrates legacy V1/V2
+    /// built-in presets to V2.2's 6 Pro 3D LUT film presets (`原图`, `富士经典`, `柯达暖调`,
+    /// `理光街头`, `港风青橙`, `徕卡黑白`) while strictly preserving all user-created custom presets.
+    public static func seedBuiltInPresetsIfNeeded(
+        in container: ModelContainer,
+        inMemory: Bool = false
+    ) {
         let context = ModelContext(container)
         let existing: [UserPresetEntity] = (try? context.fetch(FetchDescriptor<UserPresetEntity>())) ?? []
         var existingByID: [UUID: UserPresetEntity] = [:]
@@ -293,8 +303,11 @@ public enum LuminaModelContainer {
 
         let defaults = UserDefaults.standard
         let storedVersion = defaults.integer(forKey: builtInSchemaVersionKey)
-        let hasLegacyV1Preset = existing.contains { legacyV1BuiltInNames.contains($0.name) }
-        let needsFullReconcile = existing.isEmpty || storedVersion < currentBuiltInSchemaVersion || hasLegacyV1Preset
+        let builtInIDs = Set(UserPresetDTO.builtInPresets.map(\.id))
+        let hasLegacyBuiltIn = existing.contains {
+            builtInIDs.contains($0.id) && legacyBuiltInNames.contains($0.name)
+        }
+        let needsFullReconcile = existing.isEmpty || storedVersion < currentBuiltInSchemaVersion || hasLegacyBuiltIn
 
         var didMutate = false
 
@@ -303,6 +316,8 @@ public enum LuminaModelContainer {
                 if let entity = existingByID[builtIn.id] {
                     entity.name = builtIn.name
                     entity.recipe = builtIn.recipe
+                    // Clear stale V1/V2 cached thumbnails so PresetLibraryView renders fresh 3D LUT previews (#112 P2-1).
+                    entity.thumbnailData = nil
                     entity.isPinnedToViewfinder = builtIn.isPinnedToViewfinder
                     entity.createdAt = builtIn.createdAt
                     entity.updatedAt = builtIn.updatedAt
@@ -312,7 +327,6 @@ public enum LuminaModelContainer {
                     didMutate = true
                 }
             }
-            defaults.set(currentBuiltInSchemaVersion, forKey: builtInSchemaVersionKey)
         } else if existingByID[UserPresetDTO.originalPresetID] == nil,
                   let originalPreset = UserPresetDTO.builtInPresets.first(where: { $0.id == UserPresetDTO.originalPresetID }) {
             // Always guarantee the pinned "原图" passthrough preset exists.
@@ -321,7 +335,17 @@ public enum LuminaModelContainer {
         }
 
         if didMutate {
-            try? context.save()
+            do {
+                try context.save()
+                // Only advance schema version AFTER persistent SQLite save succeeds (#112 P2-1).
+                if needsFullReconcile && !inMemory {
+                    defaults.set(currentBuiltInSchemaVersion, forKey: builtInSchemaVersionKey)
+                }
+            } catch {
+                // Leave schema version untouched so migration retries cleanly on next launch.
+            }
+        } else if needsFullReconcile && !inMemory {
+            defaults.set(currentBuiltInSchemaVersion, forKey: builtInSchemaVersionKey)
         }
     }
 }

@@ -145,7 +145,7 @@ public struct PresetLibraryView: View {
                             onTogglePin(livePreset)
                         }
                     )
-                    .presentationDetents([.medium])
+                    .presentationDetents([.medium, .large])
                 }
             }
         }
@@ -168,7 +168,7 @@ public struct PresetLibraryView: View {
                 .frame(maxWidth: .infinity)
                 .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
 
-                // Quick pin toggle star
+                // Quick pin toggle star with full 44×44pt Apple HIG hit area so taps never hit card dismissal
                 Button {
                     onTogglePin(preset)
                 } label: {
@@ -176,10 +176,11 @@ public struct PresetLibraryView: View {
                         .font(.system(size: 12, weight: .semibold))
                         .foregroundStyle(preset.isPinnedToViewfinder ? Color("AccentColor") : .white.opacity(0.85))
                         .padding(7)
-                        .background(.black.opacity(0.52), in: Circle())
+                        .background(.black.opacity(0.56), in: Circle())
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .padding(8)
                 .accessibilityLabel(preset.isPinnedToViewfinder ? "取消固定到拍照滤镜条" : "固定到拍照滤镜条")
 
                 if isActive {
@@ -306,6 +307,8 @@ private actor PresetThumbnailRenderer {
 
 @MainActor
 private struct PresetThumbnailView: View {
+    @Environment(\.scenePhase) private var scenePhase
+
     let preset: UserPresetDTO
     let sampleImage: UIImage?
 
@@ -325,19 +328,22 @@ private struct PresetThumbnailView: View {
                 PresetColorSignatureSwatch(recipe: preset.recipe)
             }
         }
-        .task(id: preset.id) {
+        .task(id: "\(preset.id.uuidString)-\(scenePhase == .active)") {
+            guard scenePhase == .active else { return }
             await renderThumbnailIfPossible()
         }
     }
 
     private func renderThumbnailIfPossible() async {
-        guard preset.thumbnailData == nil,
+        guard scenePhase == .active,
+              renderedImage == nil,
+              preset.thumbnailData == nil,
               let baseUIImage = sampleImage,
               let cgImage = baseUIImage.cgImage else {
             return
         }
         let graded = await PresetThumbnailRenderer.shared.render(cgImage: cgImage, recipe: preset.recipe)
-        if !Task.isCancelled, let graded {
+        if !Task.isCancelled, scenePhase == .active, let graded {
             self.renderedImage = graded
         }
     }
@@ -361,11 +367,48 @@ public struct PresetColorSignatureSwatch: View {
     }
 
     private func signatureColors(for recipe: ColorRecipe) -> [Color] {
+        if let lutID = recipe.film.lutID, recipe.film.lutIntensity > 0.01 {
+            switch lutID {
+            case "fuji_classic_chrome":
+                return [
+                    Color(red: 0.16, green: 0.30, blue: 0.36),
+                    Color(red: 0.44, green: 0.49, blue: 0.43),
+                    Color(red: 0.78, green: 0.28, blue: 0.26)
+                ]
+            case "kodak_portra_400":
+                return [
+                    Color(red: 0.38, green: 0.30, blue: 0.28),
+                    Color(red: 0.85, green: 0.68, blue: 0.48),
+                    Color(red: 0.96, green: 0.87, blue: 0.72)
+                ]
+            case "ricoh_positive":
+                return [
+                    Color(red: 0.10, green: 0.18, blue: 0.38),
+                    Color(red: 0.24, green: 0.42, blue: 0.68),
+                    Color(red: 0.90, green: 0.42, blue: 0.22)
+                ]
+            case "cinestill_800t":
+                return [
+                    Color(red: 0.05, green: 0.34, blue: 0.42),
+                    Color(red: 0.14, green: 0.56, blue: 0.58),
+                    Color(red: 0.96, green: 0.56, blue: 0.22)
+                ]
+            case "leica_monochrom":
+                return [
+                    Color(white: 0.07),
+                    Color(white: 0.42),
+                    Color(white: 0.92)
+                ]
+            default:
+                break
+            }
+        }
+
         if recipe.isIdentity {
             return [Color(white: 0.22), Color(white: 0.44)]
         }
         if recipe.global.saturation <= -0.85 {
-            return [Color(white: 0.12), Color(white: 0.72)]
+            return [Color(white: 0.10), Color(white: 0.82)]
         }
         let shadowHue = recipe.splitTone.shadowSaturation > 0.04
             ? recipe.splitTone.shadowHue / 360.0
@@ -401,49 +444,50 @@ private struct PresetDetailPreviewSheet: View {
 
     var body: some View {
         NavigationStack {
-            VStack(spacing: 16) {
-                PresetThumbnailView(preset: preset, sampleImage: sampleImage)
-                    .frame(height: 220)
-                    .frame(maxWidth: .infinity)
-                    .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
-
-                VStack(alignment: .leading, spacing: 6) {
-                    Text(preset.name)
-                        .font(.title3.weight(.bold))
-                    if !preset.recipe.explanation.isEmpty {
-                        Text(preset.recipe.explanation)
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-                    }
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-
-                Spacer(minLength: 0)
-
-                HStack(spacing: 12) {
-                    Button(action: onTogglePin) {
-                        Label(
-                            preset.isPinnedToViewfinder ? "已固定常用" : "固定常用",
-                            systemImage: preset.isPinnedToViewfinder ? "star.fill" : "star"
-                        )
+            ScrollView {
+                VStack(spacing: 16) {
+                    PresetThumbnailView(preset: preset, sampleImage: sampleImage)
+                        .frame(height: 200)
                         .frame(maxWidth: .infinity)
-                        .padding(.vertical, 4)
-                    }
-                    .buttonStyle(.bordered)
-                    .tint(preset.isPinnedToViewfinder ? Color("AccentColor") : .white)
+                        .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
 
-                    Button(action: onApply) {
-                        Label("使用滤镜", systemImage: "checkmark")
-                            .fontWeight(.semibold)
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 4)
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(preset.name)
+                            .font(.title3.weight(.bold))
+                        if !preset.recipe.explanation.isEmpty {
+                            Text(preset.recipe.explanation)
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                        }
                     }
-                    .buttonStyle(.borderedProminent)
-                    .tint(Color("AccentColor"))
-                    .foregroundStyle(.black)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                    HStack(spacing: 12) {
+                        Button(action: onTogglePin) {
+                            Label(
+                                preset.isPinnedToViewfinder ? "已固定常用" : "固定常用",
+                                systemImage: preset.isPinnedToViewfinder ? "star.fill" : "star"
+                            )
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 6)
+                        }
+                        .buttonStyle(.bordered)
+                        .tint(preset.isPinnedToViewfinder ? Color("AccentColor") : .white)
+
+                        Button(action: onApply) {
+                            Label("使用滤镜", systemImage: "checkmark")
+                                .fontWeight(.semibold)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 6)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(Color("AccentColor"))
+                        .foregroundStyle(.black)
+                    }
+                    .padding(.top, 4)
                 }
+                .padding(16)
             }
-            .padding(16)
             .navigationTitle("滤镜预览")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {

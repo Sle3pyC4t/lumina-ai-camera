@@ -86,6 +86,12 @@ public final class MotionGuidanceTracker: ObservableObject {
     @Published public private(set) var activeVisualStyle: GuidanceVisualStyle = .none
     /// True when an active AI `SpatialGuidance` target is currently being tracked on screen.
     @Published public private(set) var hasActiveGuidance: Bool = false
+    /// True while user has reached the sweet spot and a Verify-on-Align AI frame check is in flight (~0.6s).
+    @Published public private(set) var isAwaitingVerification: Bool = false
+    /// Short plain-Chinese reason explaining *why* AI is guiding (e.g., `"避开左侧窗框"` / `"窗框已避开"`).
+    @Published public private(set) var liveReasonShort: String? = nil
+    /// Recommended optical zoom factor when AI suggests `.zoomIn` / `.zoomOut` (e.g., `2.0`).
+    @Published public private(set) var recommendedZoomFactor: Double? = nil
 
     /// Normalized horizontal target reticle offset (`-1.0 ... +1.0`; `0.0` = centered in ring; `+` = pan right).
     @Published public private(set) var dotOffsetX: Double = 0.0
@@ -115,6 +121,42 @@ public final class MotionGuidanceTracker: ObservableObject {
     /// Enables or mutes lock-in haptic taps.
     @Published public var hapticsEnabled: Bool = true
 
+    /// Active UI interface orientation (`portrait` / `landscapeLeft` / `landscapeRight`) driving
+    /// exact landscape horizon level, directional arrows, and reticle alignment.
+    @Published public var interfaceOrientation: CameraInterfaceOrientation = .portrait {
+        didSet {
+            guard interfaceOrientation != oldValue else { return }
+            orientationLock.lock()
+            protectedInterfaceOrientation = interfaceOrientation
+            orientationLock.unlock()
+            // Snap horizon smoothing cleanly on 90° rotation and clear any stale cross-orientation AI target.
+            hasHorizonSample = false
+            if stateMachine.hasActiveGuidance {
+                clearGuidance()
+            }
+        }
+    }
+
+    /// True when the front-facing selfie camera is active so pitch, yaw, and roll signs match the mirrored preview (#109 P0-4).
+    @Published public var isFrontCamera: Bool = false {
+        didSet {
+            guard isFrontCamera != oldValue else { return }
+            orientationLock.lock()
+            protectedIsFrontCamera = isFrontCamera
+            orientationLock.unlock()
+            hasHorizonSample = false
+            hasReliableHeading = false
+            if stateMachine.hasActiveGuidance {
+                clearGuidance()
+            }
+        }
+    }
+
+    /// Invoked on `@MainActor` the instant the user enters and dwells inside the target sweet spot
+    /// when `requiresVisualVerification` is enabled, prompting the viewfinder to capture a fresh
+    /// verification frame for AI confirmation.
+    public var onReadyForVisualVerification: (() -> Void)?
+
     // MARK: - Private Motion, State Machine & Haptics
 
     private static let hapticCooldownSeconds: TimeInterval = 0.9
@@ -129,6 +171,9 @@ public final class MotionGuidanceTracker: ObservableObject {
     }()
 
     private var stateMachine: GuidanceStateMachine
+    private let orientationLock = NSLock()
+    private nonisolated(unsafe) var protectedInterfaceOrientation: CameraInterfaceOrientation = .portrait
+    private nonisolated(unsafe) var protectedIsFrontCamera: Bool = false
     private var latestOrientation: PortraitCameraOrientation?
     private var lastReliableHeadingDegrees: Double = 0.0
     private var hasReliableHeading: Bool = false
@@ -167,8 +212,13 @@ public final class MotionGuidanceTracker: ObservableObject {
             using: .xArbitraryZVertical,
             to: motionQueue
         ) { [weak self] motion, _ in
-            guard let motion = motion else { return }
-            let rawOrientation = Self.extractOrientation(from: motion)
+            guard let self = self, let motion = motion else { return }
+            let (activeInterface, frontCamera) = self.currentSensorContextSnapshot()
+            let rawOrientation = Self.extractOrientation(
+                from: motion,
+                interfaceOrientation: activeInterface,
+                isFrontCamera: frontCamera
+            )
             let timestamp = ProcessInfo.processInfo.systemUptime
             Task { @MainActor [weak self] in
                 self?.processOrientationSample(rawOrientation, at: timestamp)
@@ -198,7 +248,14 @@ public final class MotionGuidanceTracker: ObservableObject {
             )
         }
         if let motion = motionManager.deviceMotion {
-            let stabilized = stabilizeHeading(Self.extractOrientation(from: motion))
+            let (activeInterface, frontCamera) = currentSensorContextSnapshot()
+            let stabilized = stabilizeHeading(
+                Self.extractOrientation(
+                    from: motion,
+                    interfaceOrientation: activeInterface,
+                    isFrontCamera: frontCamera
+                )
+            )
             latestOrientation = stabilized
             return MotionAttitudeSnapshot(
                 orientation: stabilized,
@@ -208,17 +265,43 @@ public final class MotionGuidanceTracker: ObservableObject {
         return nil
     }
 
+    /// Computes the maximum angular drift in degrees (`max(|Δyaw|, |Δpitch|, |Δroll|)`) between
+    /// `anchor` (captured when a frame was dispatched to AI) and the latest live sensor orientation,
+    /// allowing the viewfinder to discard stale responses when the phone moved `>28°` over LTE (#111 Gate 2 #3).
+    public func angularDriftDegrees(from anchor: MotionAttitudeSnapshot) -> Double {
+        guard let current = latestOrientation else { return 0.0 }
+        let dYaw = abs(MotionMath.shortestAngleDeltaDegrees(from: anchor.yawDegrees, to: current.headingDegrees))
+        let dPitch = abs(current.pitchDegrees - anchor.pitchDegrees)
+        let dRoll = abs(current.rollDegrees - anchor.rollDegrees)
+        return max(dYaw, max(dPitch, dRoll))
+    }
+
     /// Installs a new AI `SpatialGuidance` target relative to the frame capture `anchor` attitude
     /// and begins driving calm, anti-flicker 60fps alignment cues.
+    ///
+    /// - Parameters:
+    ///   - guidance: Spatial instruction from DeepSeek Director (passing `nil` clears active guidance).
+    ///   - anchor: Orientation snapshot captured at the moment the frame was grabbed.
+    ///   - zoomFactor: Active display zoom factor (used for point-to-angle projection if needed).
+    ///   - reasonShort: Concise plain-Chinese reason (e.g. `"避开左侧窗框"`) shown under the action cue.
+    ///   - requiresVisualVerification: When `true` (default for non-aligned cues), entering the sweet spot
+    ///     triggers a light single tick + `onReadyForVisualVerification` instead of immediately declaring `"完美"`.
     public func applyGuidance(
         _ guidance: SpatialGuidance?,
         anchor: MotionAttitudeSnapshot?,
-        zoomFactor: Double = 1.0
+        zoomFactor: Double = 1.0,
+        reasonShort: String? = nil,
+        requiresVisualVerification: Bool = true
     ) {
         guard let guidance = guidance else {
             clearGuidance()
             return
         }
+
+        let trimmedReason = reasonShort?.trimmingCharacters(in: .whitespacesAndNewlines)
+        liveReasonShort = (trimmedReason?.isEmpty == false) ? trimmedReason : nil
+        recommendedZoomFactor = guidance.recommendedZoomFactor
+        isAwaitingVerification = false
 
         let now = ProcessInfo.processInfo.systemUptime
         let anchorOrientation = anchor?.portraitOrientation
@@ -231,20 +314,56 @@ public final class MotionGuidanceTracker: ObservableObject {
             anchor: anchorOrientation,
             current: currentOrientation,
             zoomFactor: zoomFactor,
-            now: now
+            now: now,
+            requiresVisualVerification: requiresVisualVerification
         )
         publishAlignmentState(nextState)
     }
 
+    /// Confirms AI visual verification passed (or timed out safely after 2.5s): clears verification state,
+    /// snaps to emerald lock-in (`isAligned = true`), updates optional reason, and fires celebratory double-detent haptic.
+    public func confirmVerificationAligned(
+        reasonShort: String? = nil,
+        shortLabel: String = "完美"
+    ) {
+        isAwaitingVerification = false
+        if let reason = reasonShort?.trimmingCharacters(in: .whitespacesAndNewlines), !reason.isEmpty {
+            liveReasonShort = reason
+        }
+        recommendedZoomFactor = nil
+
+        let nextState = stateMachine.confirmVisualVerificationAligned(shortLabel: shortLabel)
+        publishAlignmentState(nextState)
+    }
+
+    /// Clears pending visual verification state cleanly (e.g., on network failure or before applying a follow-up adjustment) (#112 P0-A).
+    public func clearVerificationPending() {
+        isAwaitingVerification = false
+        stateMachine.cancelVisualVerification()
+    }
+
     /// Clears active spatial guidance cleanly (after shutter, user `✕` tap, Auto-Guide OFF, or 15s auto-expire).
     public func clearGuidance() {
+        isAwaitingVerification = false
+        liveReasonShort = nil
+        recommendedZoomFactor = nil
         stateMachine.clear()
         publishAlignmentState(.idle)
     }
 
     // MARK: - 60Hz Sensor Fusion -> Gimbal-Lock-Free MotionMath
 
-    private nonisolated static func extractOrientation(from motion: CMDeviceMotion) -> PortraitCameraOrientation {
+    private nonisolated func currentSensorContextSnapshot() -> (CameraInterfaceOrientation, Bool) {
+        orientationLock.lock()
+        defer { orientationLock.unlock() }
+        return (protectedInterfaceOrientation, protectedIsFrontCamera)
+    }
+
+    private nonisolated static func extractOrientation(
+        from motion: CMDeviceMotion,
+        interfaceOrientation: CameraInterfaceOrientation,
+        isFrontCamera: Bool
+    ) -> PortraitCameraOrientation {
         let rm = motion.attitude.rotationMatrix
         let matrix = RotationMatrix3x3(
             m11: rm.m11, m12: rm.m12, m13: rm.m13,
@@ -253,7 +372,12 @@ public final class MotionGuidanceTracker: ObservableObject {
         )
         let g = motion.gravity
         let gravity = GravityVector3(x: g.x, y: g.y, z: g.z)
-        return MotionMath.extractPortraitOrientation(rotationMatrix: matrix, gravity: gravity)
+        return MotionMath.extractOrientation(
+            rotationMatrix: matrix,
+            gravity: gravity,
+            interfaceOrientation: interfaceOrientation,
+            isFrontCamera: isFrontCamera
+        )
     }
 
     /// Preserves the last reliable heading whenever the phone points nearly straight up/down (`!isHeadingReliable`).
@@ -322,12 +446,19 @@ public final class MotionGuidanceTracker: ObservableObject {
         alignmentProgress = state.alignmentProgress
         isAligned = state.isAligned
 
-        if state.justLockedIn {
+        if state.needsVisualVerification {
+            isAwaitingVerification = true
+            triggerVerificationReadyTick()
+            onReadyForVisualVerification?()
+        } else if state.justLockedIn {
+            isAwaitingVerification = false
             triggerLockInHaptic()
+        } else if !state.hasActiveGuidance {
+            isAwaitingVerification = false
         }
     }
 
-    // MARK: - CoreHaptics Double-Detent Lock-In Feedback
+    // MARK: - CoreHaptics Feedback (Single Light Verification Tick vs Double-Detent Lock-In)
 
     private func prepareHapticEngine() {
         guard CHHapticEngine.capabilitiesForHardware().supportsHaptics else { return }
@@ -351,6 +482,36 @@ public final class MotionGuidanceTracker: ObservableObject {
         try? engine.start()
     }
 
+    /// Subtle single light tap when the user enters the target sweet spot and AI verification begins.
+    private func triggerVerificationReadyTick() {
+        guard hapticsEnabled else { return }
+
+        if let engine = hapticEngine, CHHapticEngine.capabilitiesForHardware().supportsHaptics {
+            do {
+                try engine.start()
+                let lightTap = CHHapticEvent(
+                    eventType: .hapticTransient,
+                    parameters: [
+                        CHHapticEventParameter(parameterID: .hapticIntensity, value: 0.42),
+                        CHHapticEventParameter(parameterID: .hapticSharpness, value: 0.65)
+                    ],
+                    relativeTime: 0.0
+                )
+                let pattern = try CHHapticPattern(events: [lightTap], parameters: [])
+                let player = try engine.makePlayer(with: pattern)
+                try player.start(atTime: CHHapticTimeImmediate)
+                return
+            } catch {
+                // Fall back to UIImpactFeedbackGenerator below.
+            }
+        }
+
+        let generator = UIImpactFeedbackGenerator(style: .light)
+        generator.prepare()
+        generator.impactOccurred(intensity: 0.6)
+    }
+
+    /// Celebratory crisp double-detent haptic when AI confirms the shot is clean and locked in!
     private func triggerLockInHaptic() {
         guard hapticsEnabled else { return }
         let now = ProcessInfo.processInfo.systemUptime

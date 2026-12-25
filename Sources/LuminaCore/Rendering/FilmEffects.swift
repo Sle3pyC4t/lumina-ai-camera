@@ -183,9 +183,23 @@ public enum FilmEffects {
         let scale = clamp(size, 0.5, 3.0)
 
         let randomGen = CIFilter.randomGenerator()
-        guard var noise = randomGen.outputImage else {
+        guard let rawRandom = randomGen.outputImage else {
             return image
         }
+
+        // CRITICAL: CIRandomGenerator outputs premultiplied-interpreted random (R, G, B, A) where A ~ Uniform(0, 1).
+        // Sampling R/G/B via CIColorMatrix or CIColorClamp triggers Core Image unpremultiplication (R/A -> mean ~0.75!).
+        // Projecting the un-divided alpha channel (w) into opaque grayscale (w, w, w, 1.0) FIRST guarantees
+        // exact 0.500 zero-mean noise with A == 1.0 everywhere.
+        let extractOpaqueNoise = CIFilter.colorMatrix()
+        extractOpaqueNoise.inputImage = rawRandom
+        let alphaChannel = CIVector(x: 0, y: 0, z: 0, w: 1)
+        extractOpaqueNoise.rVector = alphaChannel
+        extractOpaqueNoise.gVector = alphaChannel
+        extractOpaqueNoise.bVector = alphaChannel
+        extractOpaqueNoise.aVector = CIVector(x: 0, y: 0, z: 0, w: 0)
+        extractOpaqueNoise.biasVector = CIVector(x: 0, y: 0, z: 0, w: 1)
+        var noise = extractOpaqueNoise.outputImage ?? rawRandom
 
         // Apply deterministic phase shift and organic clump scaling.
         let unsignedSeed = UInt(bitPattern: seed)
@@ -196,18 +210,18 @@ public enum FilmEffects {
             .transformed(by: CGAffineTransform(scaleX: scale, y: scale))
             .cropped(to: extent)
 
-        if scale > 1.2 {
-            let blur = CIFilter.gaussianBlur()
-            blur.inputImage = noise.clampedToExtent()
-            blur.radius = Float((scale - 1.0) * 0.28)
-            if let softened = blur.outputImage {
-                noise = softened.cropped(to: extent)
-            }
+        // Always apply subtle optical softening so silver-halide grain feels organic
+        // rather than harsh 1px digital salt-and-pepper static.
+        let blurRadius = Float(0.45 * clamp(size, 0.7, 2.0))
+        let blur = CIFilter.gaussianBlur()
+        blur.inputImage = noise.clampedToExtent()
+        blur.radius = blurRadius
+        if let softened = blur.outputImage {
+            noise = softened.cropped(to: extent)
         }
 
-        // Project a single uncorrelated channel into monochrome silver-halide grain centered at perceptual 0.5,
-        // then convert to linear working space so CIOverlayBlendMode sees exact neutral 0.5 in sRGB space.
-        let strength = CGFloat(amt * 0.52)
+        // Scale opaque softened monochrome noise around perceptual neutral 0.50.
+        let strength = CGFloat(amt * 0.42)
         let bias = 0.5 * (1.0 - strength)
         let monoNoise = CIFilter.colorMatrix()
         monoNoise.inputImage = noise
@@ -221,7 +235,6 @@ public enum FilmEffects {
         guard let perceptualGrain = monoNoise.outputImage?.cropped(to: extent) else {
             return image
         }
-        let linearGrain = toLinear(perceptualGrain).cropped(to: extent)
 
         // Compute perceptual midtone bell-curve mask so grain lives primarily in midtones/shadows
         // and tapers gently off specular highlights.
@@ -244,22 +257,24 @@ public enum FilmEffects {
         bellCurve.point4 = CGPoint(x: 1.0, y: 0.12)
         let weightMask = toPerceptual(bellCurve.outputImage ?? rawLuma).cropped(to: extent)
 
-        // Blend linear-encoded neutral grain directly onto linear working-space image via Overlay
-        // (CIOverlayBlendMode internally performs sRGB blend and preserves midtone luminance accurately).
+        // Blend perceptual grain onto perceptual image via Overlay (in working buffer, neutral = 0.50,
+        // preserving exact E[overlay(bg, fg)] == bg across all tones), then return to linear working space.
+        let perceptualImage = toPerceptual(image).cropped(to: extent)
         let overlay = CIFilter.overlayBlendMode()
-        overlay.inputImage = linearGrain
-        overlay.backgroundImage = image
+        overlay.inputImage = perceptualGrain
+        overlay.backgroundImage = perceptualImage
 
-        guard let grained = overlay.outputImage?.cropped(to: extent) else {
+        guard let grainedPerceptual = overlay.outputImage?.cropped(to: extent) else {
             return image
         }
 
         let masked = CIFilter.blendWithMask()
-        masked.inputImage = grained
-        masked.backgroundImage = image
+        masked.inputImage = grainedPerceptual
+        masked.backgroundImage = perceptualImage
         masked.maskImage = weightMask
 
-        return (masked.outputImage ?? grained).cropped(to: extent)
+        let blendedPerceptual = (masked.outputImage ?? grainedPerceptual).cropped(to: extent)
+        return toLinear(blendedPerceptual).cropped(to: extent)
     }
 
     // MARK: - 4. Film Halation (Warm Highlight Bloom)
@@ -283,9 +298,9 @@ public enum FilmEffects {
 
         let extent = image.extent
 
-        // Step 1: Isolate bright specular highlights in linear working space (> ~0.60 linear ≈ 0.80 sRGB)
-        // so physical optical bloom radiates naturally from intense light sources without affecting midtones.
-        let threshold: CGFloat = 0.58
+        // Step 1: Isolate true specular highlights / neon lights in linear working space (> 0.88 linear ≈ 0.945 P3)
+        // so normal sunlit walls, clouds, skin, and white shirts NEVER produce spurious red bleed.
+        let threshold: CGFloat = 0.88
         let gain: CGFloat = 1.0 / (1.0 - threshold)
 
         let highlightExtract = CIFilter.colorMatrix()
@@ -302,8 +317,8 @@ public enum FilmEffects {
         clampFilter.maxComponents = CIVector(x: 4.0, y: 4.0, z: 4.0, w: 1.0)
         let isolated = (clampFilter.outputImage ?? image).cropped(to: extent)
 
-        // Step 2: Warm film crimson-orange emulsion bounce tint scaled by amount.
-        let tintScale = CGFloat(amt * 0.95)
+        // Step 2: Warm film crimson-orange emulsion bounce tint scaled moderately by amount.
+        let tintScale = CGFloat(amt * 0.62)
         let warmTint = CIFilter.colorMatrix()
         warmTint.inputImage = isolated
         warmTint.rVector = CIVector(x: 1.00 * tintScale, y: 0, z: 0, w: 0)
@@ -314,11 +329,10 @@ public enum FilmEffects {
 
         let tintedHighlights = warmTint.outputImage ?? isolated
 
-        // Step 3: Wide soft optical bloom across highlight borders in linear light.
-        // Downscale to 1/4 resolution before blurring and upscale back (~16x fewer pixels on GPU,
-        // identical soft optical falloff at 60fps).
+        // Step 3: Tight optical bloom across specular highlight borders in linear light.
+        // Downscale to 1/4 resolution before blurring and upscale back (~16x fewer pixels on GPU).
         let minDim = Double(min(extent.width, extent.height))
-        let blurRadius = max(0.5, radius ?? max(6.0, min(minDim * 0.035, 56.0)))
+        let blurRadius = max(0.5, radius ?? min(max(minDim * 0.014, 4.0), 22.0))
 
         let bloom: CIImage
         if minDim >= 16.0 {

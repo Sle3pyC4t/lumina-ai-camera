@@ -8,6 +8,7 @@ import SwiftUI
 @MainActor
 public struct SettingsView: View {
     @ObservedObject public var settings: AppSettings
+    @ObservedObject public var updateChecker: AppUpdateChecker
     public let capabilities: CameraCapabilityProfile
     public let deepSeekClient: DeepSeekClient?
     public let onSettingsChanged: (() -> Void)?
@@ -27,11 +28,13 @@ public struct SettingsView: View {
 
     public init(
         settings: AppSettings,
+        updateChecker: AppUpdateChecker = AppUpdateChecker(),
         capabilities: CameraCapabilityProfile,
         deepSeekClient: DeepSeekClient? = nil,
         onSettingsChanged: (() -> Void)? = nil
     ) {
         self.settings = settings
+        self.updateChecker = updateChecker
         self.capabilities = capabilities
         self.deepSeekClient = deepSeekClient
         self.onSettingsChanged = onSettingsChanged
@@ -40,8 +43,12 @@ public struct SettingsView: View {
     public var body: some View {
         NavigationStack {
             Form {
+                if let update = updateChecker.availableUpdate {
+                    updateAvailableSection(update)
+                }
                 aiConnectionSection
                 shootingExperienceSection
+                appUpdateAndInfoSection
                 advancedLinkSection
             }
             .navigationTitle("设置")
@@ -74,7 +81,58 @@ public struct SettingsView: View {
         .preferredColorScheme(.dark)
     }
 
+    // MARK: - Section 0: SideStore One-Tap Update Banner (Shown when a newer release exists)
+
+    private func updateAvailableSection(_ update: AvailableAppUpdate) -> some View {
+        Section {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 8) {
+                    Image(systemName: "arrow.down.circle.fill")
+                        .font(.title3)
+                        .foregroundStyle(Color("AccentColor"))
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("发现新版本 v\(update.version)")
+                            .font(.subheadline.weight(.bold))
+                            .foregroundStyle(.white)
+                        Text("当前版本 \(updateChecker.currentVersionDisplay)")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                }
+
+                if !update.releaseNotes.isEmpty {
+                    Text(update.releaseNotes)
+                        .font(.caption)
+                        .foregroundStyle(.white.opacity(0.82))
+                        .lineLimit(3)
+                }
+
+                Button {
+                    updateChecker.openSideStoreUpdate()
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "sparkles")
+                            .font(.caption.weight(.bold))
+                        Text("发现新版本 v\(update.version) → 一键更新")
+                            .font(.subheadline.weight(.bold))
+                    }
+                    .foregroundStyle(.black)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 10)
+                    .background(Color("AccentColor"), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.vertical, 4)
+        }
+    }
+
     // MARK: - Section 1: AI Connection
+
+    private var hasUnsavedAPIKeyDraft: Bool {
+        apiKeyDraft.trimmingCharacters(in: .whitespacesAndNewlines) != settings.apiKey
+    }
 
     private var aiConnectionSection: some View {
         Section {
@@ -84,7 +142,11 @@ public struct SettingsView: View {
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(.secondary)
                     Spacer()
-                    if case .success(let latencyMs) = connectionResult {
+                    if hasUnsavedAPIKeyDraft {
+                        Label("未保存", systemImage: "pencil.circle.fill")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.orange)
+                    } else if case .success(let latencyMs) = connectionResult {
                         Label("已连接 (\(latencyMs)ms)", systemImage: "checkmark.circle.fill")
                             .font(.caption2.weight(.semibold))
                             .foregroundStyle(.green)
@@ -99,7 +161,7 @@ public struct SettingsView: View {
                     }
                 }
 
-                HStack(spacing: 8) {
+                HStack(spacing: 4) {
                     Group {
                         if revealAPIKey {
                             TextField("输入 DeepSeek API Key (sk-...)", text: $apiKeyDraft)
@@ -118,8 +180,11 @@ public struct SettingsView: View {
                     } label: {
                         Image(systemName: revealAPIKey ? "eye.slash" : "eye")
                             .foregroundStyle(.secondary)
+                            .frame(width: 44, height: 44)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .accessibilityLabel(revealAPIKey ? "隐藏密钥" : "显示密钥")
                 }
             }
 
@@ -195,6 +260,15 @@ public struct SettingsView: View {
 
             Toggle("画面参考网格线", isOn: $settings.showGridOverlay)
 
+            Toggle(isOn: $settings.mirrorFrontCameraPhotos) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("镜像前置照片")
+                    Text("开启后自拍成片与预览镜像一致")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
             Toggle(isOn: $settings.isProMode) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("专业摄影师模式")
@@ -210,7 +284,52 @@ public struct SettingsView: View {
         }
     }
 
-    // MARK: - Section 3: Advanced & Developer Settings Subpage
+    // MARK: - Section 3: App Version & SideStore One-Tap Update
+
+    private var appUpdateAndInfoSection: some View {
+        Section {
+            HStack {
+                Text("当前版本")
+                Spacer()
+                Text(updateChecker.currentVersionDisplay)
+                    .font(.callout.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+
+            Button {
+                Task { await updateChecker.checkForUpdates(silent: false) }
+            } label: {
+                HStack {
+                    if updateChecker.isChecking {
+                        ProgressView()
+                            .padding(.trailing, 4)
+                        Text("正在检查更新…")
+                    } else {
+                        Label("检查更新", systemImage: "arrow.triangle.2.circlepath")
+                    }
+                    Spacer()
+                    if let message = updateChecker.lastCheckMessage, !updateChecker.isChecking {
+                        Text(message)
+                            .font(.caption)
+                            .foregroundStyle(updateChecker.availableUpdate != nil ? Color("AccentColor") : .secondary)
+                    }
+                }
+            }
+            .disabled(updateChecker.isChecking)
+
+            Button {
+                updateChecker.openSideStoreUpdate()
+            } label: {
+                Label("导入 SideStore 源（免电脑一键更新）", systemImage: "arrow.up.forward.app")
+            }
+        } header: {
+            Text("应用更新")
+        } footer: {
+            Text("通过 SideStore 订阅公开源后，新版本发布时可直接点击一键更新，无需连接电脑。")
+        }
+    }
+
+    // MARK: - Section 4: Advanced & Developer Settings Subpage
 
     private var advancedLinkSection: some View {
         Section {

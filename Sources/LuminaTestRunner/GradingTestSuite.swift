@@ -537,7 +537,7 @@ public enum GradingTestSuite {
                         try assertEqual(pbCG.colorSpace?.name as String?, CGColorSpace.displayP3 as String)
                     }
 
-                    if preset.name == "高级黑白" {
+                    if preset.name == "徕卡黑白" {
                         let stats = sampleRegionStats(engine: engine, of: ciOut)
                         if strength == 1.0 {
                             try assertEqual(stats.meanR, stats.meanB, accuracy: 0.025)
@@ -678,6 +678,283 @@ public enum GradingTestSuite {
             try assertFalse(nanOut.extent.isEmpty)
             try assertFalse(nanOut.extent.isInfinite)
             try assertEqual(nanOut.extent, base.extent)
+        }
+
+        // 23. All 5 Pro 33×33×33 3D Film LUTs Distinct Colorimetry on 8-Patch Macbeth Chart
+        runner.run("GradingEngineTests.testAllFive3DLUTsDistinctColorimetryOnMacbethChart") {
+            let chart = CIImage(cgImage: makeMacbethChartCGImage())
+            let origPatches = (0..<8).map { sampleRegionStats(engine: engine, of: chart, rect: macbethPatchRect(index: $0)) }
+
+            var zeroRecipe = ColorRecipe.identity
+            zeroRecipe.film.lutID = BuiltInFilmLUT.cinestill800T.rawValue
+            zeroRecipe.film.lutIntensity = 0.0
+            let zeroOut = engine.renderPreview(ciImage: chart, recipe: zeroRecipe)
+            for idx in 0..<8 {
+                let p = sampleRegionStats(engine: engine, of: zeroOut, rect: macbethPatchRect(index: idx))
+                try assertEqual(p.meanR, origPatches[idx].meanR, accuracy: 0.003)
+                try assertEqual(p.meanG, origPatches[idx].meanG, accuracy: 0.003)
+                try assertEqual(p.meanB, origPatches[idx].meanB, accuracy: 0.003)
+            }
+
+            var lutVectors: [BuiltInFilmLUT: [(r: Float, g: Float, b: Float, luma: Float)]] = [:]
+            for lut in BuiltInFilmLUT.allCases {
+                var recipe = ColorRecipe.identity
+                recipe.film.lutID = lut.rawValue
+                recipe.film.lutIntensity = 1.0
+                let rendered = engine.renderPreview(ciImage: chart, recipe: recipe)
+                try assertEqual(rendered.extent, chart.extent)
+
+                let patches = (0..<8).map { idx -> (r: Float, g: Float, b: Float, luma: Float) in
+                    let s = sampleRegionStats(engine: engine, of: rendered, rect: macbethPatchRect(index: idx))
+                    return (s.meanR, s.meanG, s.meanB, s.meanLuma)
+                }
+                lutVectors[lut] = patches
+            }
+
+            let allLUTs = BuiltInFilmLUT.allCases
+            for i in 0..<allLUTs.count {
+                for j in (i + 1)..<allLUTs.count {
+                    let a = lutVectors[allLUTs[i]]!
+                    let b = lutVectors[allLUTs[j]]!
+                    var distSum: Double = 0
+                    for k in 0..<8 {
+                        let dr = Double(a[k].r - b[k].r)
+                        let dg = Double(a[k].g - b[k].g)
+                        let db = Double(a[k].b - b[k].b)
+                        distSum += sqrt(dr * dr + dg * dg + db * db)
+                    }
+                    let meanRGBDist = distSum / 8.0
+                    try assertGreaterThan(
+                        meanRGBDist,
+                        0.05,
+                        "\(allLUTs[i].rawValue) and \(allLUTs[j].rawValue) must be clearly distinct on Macbeth chart"
+                    )
+                }
+            }
+
+            // leica_monochrom: neutral monochrome + red-orange filter (red >> blue)
+            let leica = lutVectors[.leicaMonochrom]!
+            for k in 0..<8 {
+                try assertEqual(leica[k].r, leica[k].g, accuracy: 0.015)
+                try assertEqual(leica[k].g, leica[k].b, accuracy: 0.015)
+            }
+            try assertGreaterThan(leica[4].luma, leica[5].luma + 0.15)
+
+            // cinestill_800t: teal shadows + warm tungsten highlights
+            let cine = lutVectors[.cinestill800T]!
+            try assertGreaterThan(cine[1].b, cine[1].r + 0.06)
+            try assertGreaterThan(cine[2].r, cine[2].b + 0.06)
+
+            // kodak_portra_400: lifted matte charcoal blacks + warm highlights
+            let portra = lutVectors[.kodakPortra400]!
+            try assertGreaterThan(portra[0].luma, 0.04)
+            try assertLessThan(portra[0].luma, 0.14)
+            try assertGreaterThan(portra[2].r, portra[2].b + 0.02)
+
+            // fuji_classic_chrome: tames bright green while preserving vivid ruby red
+            let fuji = lutVectors[.fujiClassicChrome]!
+            let origGreenChroma = origPatches[3].meanG - max(origPatches[3].meanR, origPatches[3].meanB)
+            let fujiGreenChroma = fuji[3].g - max(fuji[3].r, fuji[3].b)
+            try assertLessThan(fujiGreenChroma, origGreenChroma - 0.12)
+            let fujiRedChroma = fuji[4].r - max(fuji[4].g, fuji[4].b)
+            try assertGreaterThan(fujiRedChroma, 0.55)
+
+            // ricoh_positive: bold contrast punch expanding shadow-to-highlight spread
+            let ricoh = lutVectors[.ricohPositive]!
+            let origSpread = origPatches[2].meanLuma - origPatches[1].meanLuma
+            let ricohSpread = ricoh[2].luma - ricoh[1].luma
+            try assertGreaterThan(ricohSpread, origSpread + 0.05)
+        }
+
+        // 24. Adobe .cube 3D LUT Parser & Custom LUT Registration
+        runner.run("GradingEngineTests.testParseCubeFileAndCustomLUTApplication") {
+            let cubeText = """
+            # Custom Test LUT
+            TITLE "SwapRB"
+            DOMAIN_MIN 0.0 0.0 0.0
+            DOMAIN_MAX 1.0 1.0 1.0
+            LUT_3D_SIZE 2
+
+            0.0 0.0 0.0
+            0.0 0.0 1.0
+            0.0 1.0 0.0
+            0.0 1.0 1.0
+            1.0 0.0 0.0
+            1.0 0.0 1.0
+            1.0 1.0 0.0
+            1.0 1.0 1.0
+            """
+
+            let parsed = try assertNotNil(FilmLUTEngine.parseCubeFile(cubeText))
+            try assertEqual(parsed.dimension, 2)
+            try assertEqual(parsed.data.count, 2 * 2 * 2 * 4 * MemoryLayout<Float>.stride)
+
+            let customID = "test_swap_rb_cube"
+            FilmLUTEngine.registerCustomLUT(id: customID, dimension: parsed.dimension, data: parsed.data)
+
+            let redCI = CIImage(cgImage: makeSolidCGImage(width: 64, height: 64, r: 225, g: 30, b: 30))
+            var recipe = ColorRecipe.identity
+            recipe.film.lutID = customID
+            recipe.film.lutIntensity = 1.0
+
+            let swapped = engine.renderPreview(ciImage: redCI, recipe: recipe)
+            let stats = sampleRegionStats(engine: engine, of: swapped)
+            try assertGreaterThan(stats.meanB, stats.meanR + 0.50)
+
+            try assertNil(FilmLUTEngine.parseCubeFile("LUT_1D_SIZE 16\n0 0 0"))
+            try assertNil(FilmLUTEngine.parseCubeFile("LUT_3D_SIZE 2\n0 0 0\n1 1 1"))
+            try assertNil(FilmLUTEngine.parseCubeFile("not a cube file"))
+        }
+
+        // 25. Perceptual Contrast Preserves Shadows & Pure Black
+        runner.run("GradingEngineTests.testPerceptualContrastPreservesShadowsAndPureBlack") {
+            let gray20 = CIImage(cgImage: makeSolidCGImage(width: 64, height: 64, r: 51, g: 51, b: 51))
+            let pureBlack = CIImage(cgImage: makeSolidCGImage(width: 64, height: 64, r: 0, g: 0, b: 0))
+            let gray75 = CIImage(cgImage: makeSolidCGImage(width: 64, height: 64, r: 191, g: 191, b: 191))
+
+            var highContrast = ColorRecipe.identity
+            highContrast.global.contrast = 1.15
+            let hcShadow = sampleRegionStats(engine: engine, of: engine.renderPreview(ciImage: gray20, recipe: highContrast))
+            let hcHighlight = sampleRegionStats(engine: engine, of: engine.renderPreview(ciImage: gray75, recipe: highContrast))
+            try assertGreaterThan(hcShadow.meanLuma, 0.10)
+            try assertGreaterThan(hcHighlight.meanLuma - hcShadow.meanLuma, 0.56)
+
+            var lowContrast = ColorRecipe.identity
+            lowContrast.global.contrast = 0.95
+            let lcBlack = sampleRegionStats(engine: engine, of: engine.renderPreview(ciImage: pureBlack, recipe: lowContrast))
+            try assertLessThan(lcBlack.meanLuma, 0.02)
+        }
+
+        // 26. Perceptual Zero-Mean Film Grain Preserves Gray50 & Avoids Harsh Static
+        runner.run("GradingEngineTests.testPerceptualFilmGrainPreservesMidtoneAndAvoidsHarshStatic") {
+            let midGray = CIImage(cgImage: makeSolidCGImage(width: 128, height: 128, r: 128, g: 128, b: 128))
+            let baseStats = sampleRegionStats(engine: engine, of: midGray)
+
+            var recipe = ColorRecipe.identity
+            recipe.film.grainAmount = 0.20
+            recipe.film.grainSize = 1.0
+            let out = engine.renderPreview(ciImage: midGray, recipe: recipe)
+            let outStats = sampleRegionStats(engine: engine, of: out)
+
+            try assertEqual(outStats.meanLuma, baseStats.meanLuma, accuracy: 0.008)
+            try assertGreaterThan(outStats.lumaStdDev, 0.004)
+            try assertLessThan(outStats.lumaStdDev, 0.032)
+        }
+
+        // 27. Specular-Only Halation Ignores Beige Wall & Glows on Specular Lights
+        runner.run("GradingEngineTests.testHalationIgnoresBeigeWallAndGlowsOnSpecularLights") {
+            let width = 160
+            let height = 160
+            let colorSpace = CGColorSpace(name: CGColorSpace.displayP3) ?? CGColorSpaceCreateDeviceRGB()
+            var pixels = [UInt8](repeating: 0, count: width * height * 4)
+            for y in 0..<height {
+                for x in 0..<width {
+                    let idx = (y * width + x) * 4
+                    if x < width / 2 {
+                        pixels[idx] = 224; pixels[idx + 1] = 214; pixels[idx + 2] = 194; pixels[idx + 3] = 255
+                    } else {
+                        pixels[idx] = 13; pixels[idx + 1] = 13; pixels[idx + 2] = 13; pixels[idx + 3] = 255
+                    }
+                }
+            }
+            let provider = CGDataProvider(data: Data(pixels) as CFData)!
+            let wallDoorCG = CGImage(
+                width: width,
+                height: height,
+                bitsPerComponent: 8,
+                bitsPerPixel: 32,
+                bytesPerRow: width * 4,
+                space: colorSpace,
+                bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
+                provider: provider,
+                decode: nil,
+                shouldInterpolate: true,
+                intent: .defaultIntent
+            )!
+            let wallDoorCI = CIImage(cgImage: wallDoorCG)
+            let doorwayEdge = CGRect(x: 82, y: 40, width: 14, height: 80)
+            let baseDoorway = sampleRegionStats(engine: engine, of: wallDoorCI, rect: doorwayEdge)
+
+            var halationRecipe = ColorRecipe.identity
+            halationRecipe.film.halationAmount = 0.30
+            let outWallDoor = engine.renderPreview(ciImage: wallDoorCI, recipe: halationRecipe)
+            let gradedDoorway = sampleRegionStats(engine: engine, of: outWallDoor, rect: doorwayEdge)
+            try assertLessThan(gradedDoorway.meanR - baseDoorway.meanR, 0.01)
+
+            let specularCI = CIImage(cgImage: makeBrightSquareOnDarkCGImage(width: 160, height: 160, squareSize: 40))
+            let tightHalo = CGRect(x: 101, y: 70, width: 8, height: 20)
+            let baseSpecHalo = sampleRegionStats(engine: engine, of: specularCI, rect: tightHalo)
+            let outSpec = engine.renderPreview(ciImage: specularCI, recipe: halationRecipe)
+            let gradedSpecHalo = sampleRegionStats(engine: engine, of: outSpec, rect: tightHalo)
+            try assertGreaterThan(gradedSpecHalo.meanR, baseSpecHalo.meanR + 0.02)
+            try assertGreaterThan(gradedSpecHalo.meanR, gradedSpecHalo.meanB + 0.015)
+        }
+
+        // 28. .cube DOMAIN Non-Rescaling, 65³ -> 33³ Trilinear Downsample & CineStill Clean Black/White Anchors
+        runner.run("GradingEngineTests.testCubeDomainNonRescalingAnd65DownsampleAndCleanAnchors") {
+            let domainCube = """
+            TITLE "DomainIdentity"
+            DOMAIN_MIN -0.1 -0.1 -0.1
+            DOMAIN_MAX 1.5 1.5 1.5
+            LUT_3D_SIZE 2
+
+            0.0 0.0 0.0
+            1.0 0.0 0.0
+            0.0 1.0 0.0
+            1.0 1.0 0.0
+            0.0 0.0 1.0
+            1.0 0.0 1.0
+            0.0 1.0 1.0
+            1.0 1.0 1.0
+            """
+            let parsedDomain = try assertNotNil(FilmLUTEngine.parseCubeFile(domainCube))
+            try assertEqual(parsedDomain.dimension, 2)
+            let domainFloats: [Float] = parsedDomain.data.withUnsafeBytes { Array($0.bindMemory(to: Float.self)) }
+            try assertEqual(domainFloats[0], 0.0, accuracy: 0.001)
+            try assertEqual(domainFloats[1], 0.0, accuracy: 0.001)
+            try assertEqual(domainFloats[2], 0.0, accuracy: 0.001)
+            let last = 7 * 4
+            try assertEqual(domainFloats[last], 1.0, accuracy: 0.001)
+            try assertEqual(domainFloats[last + 1], 1.0, accuracy: 0.001)
+            try assertEqual(domainFloats[last + 2], 1.0, accuracy: 0.001)
+
+            var lines: [String] = ["LUT_3D_SIZE 65"]
+            lines.reserveCapacity(65 * 65 * 65 + 1)
+            for b in 0..<65 {
+                let bf = Double(b) / 64.0
+                for g in 0..<65 {
+                    let gf = Double(g) / 64.0
+                    for r in 0..<65 {
+                        let rf = Double(r) / 64.0
+                        lines.append("\(bf) \(gf) \(rf)")
+                    }
+                }
+            }
+            let parsed65 = try assertNotNil(FilmLUTEngine.parseCubeFile(lines.joined(separator: "\n")))
+            try assertEqual(parsed65.dimension, 33)
+            try assertEqual(parsed65.data.count, 33 * 33 * 33 * 4 * MemoryLayout<Float>.stride)
+
+            let redCI = CIImage(cgImage: makeSolidCGImage(width: 32, height: 32, r: 220, g: 30, b: 30))
+            let swapped = FilmLUTEngine.applyCubeData(
+                dimension: parsed65.dimension,
+                data: parsed65.data,
+                intensity: 1.0,
+                to: redCI,
+                extent: redCI.extent
+            )
+            let swappedStats = sampleRegionStats(engine: engine, of: swapped)
+            try assertGreaterThan(swappedStats.meanB, swappedStats.meanR + 0.50)
+
+            var cineRecipe = ColorRecipe.identity
+            cineRecipe.film.lutID = BuiltInFilmLUT.cinestill800T.rawValue
+            cineRecipe.film.lutIntensity = 1.0
+            let pureBlack = CIImage(cgImage: makeSolidCGImage(width: 32, height: 32, r: 0, g: 0, b: 0))
+            let pureWhite = CIImage(cgImage: makeSolidCGImage(width: 32, height: 32, r: 255, g: 255, b: 255))
+            let cineBlack = sampleRegionStats(engine: engine, of: engine.renderPreview(ciImage: pureBlack, recipe: cineRecipe))
+            let cineWhite = sampleRegionStats(engine: engine, of: engine.renderPreview(ciImage: pureWhite, recipe: cineRecipe))
+            try assertLessThan(cineBlack.meanLuma, 0.01)
+            try assertGreaterThan(cineWhite.meanLuma, 0.96)
+            try assertEqual(cineWhite.meanR, cineWhite.meanB, accuracy: 0.02)
         }
     }
 
@@ -950,6 +1227,61 @@ public enum GradingTestSuite {
             )
         }
         return rgba
+    }
+
+    private static func makeMacbethChartCGImage() -> CGImage {
+        let patchW = 80
+        let patchH = 80
+        let width = patchW * 4
+        let height = patchH * 2
+        let colorSpace = CGColorSpace(name: CGColorSpace.displayP3) ?? CGColorSpaceCreateDeviceRGB()
+
+        let topRowPatches: [(UInt8, UInt8, UInt8)] = [
+            (0, 0, 0),
+            (46, 46, 46),
+            (218, 218, 218),
+            (38, 216, 52),
+        ]
+        let bottomRowPatches: [(UInt8, UInt8, UInt8)] = [
+            (224, 38, 38),
+            (38, 92, 228),
+            (210, 158, 128),
+            (230, 198, 52),
+        ]
+
+        var pixels = [UInt8](repeating: 0, count: width * height * 4)
+        for y in 0..<height {
+            let rowPatches = (y < patchH) ? topRowPatches : bottomRowPatches
+            for x in 0..<width {
+                let col = min(3, x / patchW)
+                let (r, g, b) = rowPatches[col]
+                let idx = (y * width + x) * 4
+                pixels[idx] = r
+                pixels[idx + 1] = g
+                pixels[idx + 2] = b
+                pixels[idx + 3] = 255
+            }
+        }
+        let provider = CGDataProvider(data: Data(pixels) as CFData)!
+        return CGImage(
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bitsPerPixel: 32,
+            bytesPerRow: width * 4,
+            space: colorSpace,
+            bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
+            provider: provider,
+            decode: nil,
+            shouldInterpolate: true,
+            intent: .defaultIntent
+        )!
+    }
+
+    private static func macbethPatchRect(index: Int) -> CGRect {
+        let col = index % 4
+        let ciRowY = index < 4 ? 80 : 0
+        return CGRect(x: col * 80 + 16, y: ciRowY + 16, width: 48, height: 48)
     }
 
     private static func sampleRegionStats(
