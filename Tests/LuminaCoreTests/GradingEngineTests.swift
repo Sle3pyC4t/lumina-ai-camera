@@ -1457,4 +1457,93 @@ final class GradingEngineTests: XCTestCase {
         XCTAssertGreaterThan(cineWhite.meanLuma, 0.96, "CineStill 800T pure white must remain clean white")
         XCTAssertEqual(cineWhite.meanR, cineWhite.meanB, accuracy: 0.02)
     }
+
+    // MARK: - 15. V2.3 Portrait-Lock-Immune Upright AI Rotation & Fast Pre-Baked Tiled Grain
+
+    func testOrientPortraitFrameForAIPixelVerified() {
+        // Portrait 120×160 fixture:
+        // - Visual TOP strip (CGImage y < 20, CI y: 140..<160) = BLUE (20, 40, 240)
+        // - Visual RIGHT strip (x >= 100, excluding top-right overlap) = RED (240, 20, 20)
+        let width = 120
+        let height = 160
+        let colorSpace = CGColorSpace(name: CGColorSpace.displayP3) ?? CGColorSpaceCreateDeviceRGB()
+        var pixels = [UInt8](repeating: 0, count: width * height * 4)
+        for y in 0..<height {
+            for x in 0..<width {
+                let idx = (y * width + x) * 4
+                if y < 20 && x < 100 {
+                    pixels[idx] = 20; pixels[idx + 1] = 40; pixels[idx + 2] = 240; pixels[idx + 3] = 255
+                } else if x >= 100 && y >= 20 {
+                    pixels[idx] = 240; pixels[idx + 1] = 20; pixels[idx + 2] = 20; pixels[idx + 3] = 255
+                } else {
+                    pixels[idx] = 128; pixels[idx + 1] = 128; pixels[idx + 2] = 128; pixels[idx + 3] = 255
+                }
+            }
+        }
+        let provider = CGDataProvider(data: Data(pixels) as CFData)!
+        let cg = CGImage(
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bitsPerPixel: 32,
+            bytesPerRow: width * 4,
+            space: colorSpace,
+            bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
+            provider: provider,
+            decode: nil,
+            shouldInterpolate: true,
+            intent: .defaultIntent
+        )!
+        let portraitCI = CIImage(cgImage: cg)
+
+        // 1. Portrait -> unchanged 120×160
+        let outPortrait = GradingEngine.orientPortraitFrameForAI(portraitCI, physicalOrientation: .portrait)
+        XCTAssertEqual(outPortrait.extent, CGRect(x: 0, y: 0, width: 120, height: 160))
+
+        // 2. LandscapeRight (Dynamic Island left, right edge pointing UP):
+        //    Portrait RIGHT (RED) -> Visual TOP (CI y: 102..<118); Portrait TOP (BLUE) -> Visual LEFT (CI x: 2..<18)
+        let outLR = GradingEngine.orientPortraitFrameForAI(portraitCI, physicalOrientation: .landscapeRight)
+        XCTAssertEqual(outLR.extent, CGRect(x: 0, y: 0, width: 160, height: 120))
+        let lrTop = sampleRegionStats(of: outLR, rect: CGRect(x: 30, y: 104, width: 100, height: 12))
+        let lrLeft = sampleRegionStats(of: outLR, rect: CGRect(x: 4, y: 20, width: 12, height: 70))
+        XCTAssertGreaterThan(lrTop.meanR, 0.80, "LandscapeRight must place portrait right (RED) at visual TOP")
+        XCTAssertLessThan(lrTop.meanB, 0.20)
+        XCTAssertGreaterThan(lrLeft.meanB, 0.80, "LandscapeRight must place portrait top (BLUE) at visual LEFT")
+        XCTAssertLessThan(lrLeft.meanR, 0.20)
+
+        // 3. LandscapeLeft (Dynamic Island right, left edge pointing UP):
+        //    Portrait TOP (BLUE) -> Visual RIGHT (CI x: 142..<158); Portrait RIGHT (RED) -> Visual BOTTOM (CI y: 2..<18)
+        let outLL = GradingEngine.orientPortraitFrameForAI(portraitCI, physicalOrientation: .landscapeLeft)
+        XCTAssertEqual(outLL.extent, CGRect(x: 0, y: 0, width: 160, height: 120))
+        let llRight = sampleRegionStats(of: outLL, rect: CGRect(x: 144, y: 20, width: 12, height: 70))
+        let llBottom = sampleRegionStats(of: outLL, rect: CGRect(x: 30, y: 4, width: 100, height: 12))
+        XCTAssertGreaterThan(llRight.meanB, 0.80, "LandscapeLeft must place portrait top (BLUE) at visual RIGHT")
+        XCTAssertLessThan(llRight.meanR, 0.20)
+        XCTAssertGreaterThan(llBottom.meanR, 0.80, "LandscapeLeft must place portrait right (RED) at visual BOTTOM")
+        XCTAssertLessThan(llBottom.meanB, 0.20)
+    }
+
+    func testPrewarmBuiltInLUTsAndTiledGrain100FrameStability() throws {
+        engine.prewarmBuiltInLUTs()
+        for lut in BuiltInFilmLUT.allCases {
+            XCTAssertNotNil(FilmLUTEngine.cubeData(for: lut.rawValue))
+        }
+
+        let fujiRecipe = UserPresetDTO.builtInPresets[1].recipe
+        let frameCI = CIImage(cgImage: makeSolidCGImage(width: 240, height: 320, r: 128, g: 128, b: 128))
+        for frame in 0..<100 {
+            let out = engine.renderPreview(
+                ciImage: frameCI,
+                recipe: fujiRecipe,
+                applyGeometry: false,
+                frameSeed: frame
+            )
+            XCTAssertEqual(out.extent, frameCI.extent)
+            if frame == 0 || frame == 99 {
+                let cg = try engine.createCGImage(from: out)
+                XCTAssertEqual(cg.width, 240)
+                XCTAssertEqual(cg.height, 320)
+            }
+        }
+    }
 }

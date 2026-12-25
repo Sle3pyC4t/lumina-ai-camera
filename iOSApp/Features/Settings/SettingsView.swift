@@ -436,16 +436,13 @@ private struct AdvancedSettingsView: View {
                         }
                 }
 
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack {
-                        Text("自动引导检测间隔")
-                        Spacer()
-                        Text(String(format: "%.1f 秒", settings.autoPatrolInterval))
-                            .font(.callout.monospacedDigit())
-                            .foregroundStyle(Color("AccentColor"))
-                    }
-                    Slider(value: $settings.autoPatrolInterval, in: 1.5...6.0, step: 0.5)
-                        .tint(Color("AccentColor"))
+                HStack(spacing: 8) {
+                    Image(systemName: "sparkles")
+                        .font(.caption)
+                        .foregroundStyle(Color("AccentColor"))
+                    Text("举稳手机 0.5 秒自动分析构图，切新景自动续接")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
 
                 Toggle("修图启用深度思考 (Thinking)", isOn: $settings.enableDarkroomThinking)

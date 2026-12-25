@@ -208,7 +208,7 @@ public final class AppSettings: ObservableObject {
            let parsedMode = DirectorOperatingMode(rawValue: rawMode) {
             self.directorMode = parsedMode
         } else {
-            self.directorMode = .manual
+            self.directorMode = .autoPatrol
         }
 
         let storedInterval = defaults.object(forKey: DefaultsKey.autoPatrolInterval) as? Double
@@ -335,7 +335,7 @@ public final class AppSettings: ObservableObject {
         DeepSeekConfiguration(
             baseURL: resolvedBaseURL,
             model: resolvedModelName,
-            directorTimeout: 12.0,
+            directorTimeout: DeepSeekConfiguration().directorTimeout,
             darkroomTimeout: 25.0,
             burstTimeout: 25.0,
             connectionTestTimeout: 10.0,

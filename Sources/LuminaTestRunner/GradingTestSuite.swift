@@ -956,6 +956,87 @@ public enum GradingTestSuite {
             try assertGreaterThan(cineWhite.meanLuma, 0.96)
             try assertEqual(cineWhite.meanR, cineWhite.meanB, accuracy: 0.02)
         }
+
+        // 29. Pixel-Verified Portrait-Lock-Immune Upright AI Rotation
+        runner.run("GradingEngineTests.testOrientPortraitFrameForAIPixelVerified") {
+            let width = 120
+            let height = 160
+            let colorSpace = CGColorSpace(name: CGColorSpace.displayP3) ?? CGColorSpaceCreateDeviceRGB()
+            var pixels = [UInt8](repeating: 0, count: width * height * 4)
+            for y in 0..<height {
+                for x in 0..<width {
+                    let idx = (y * width + x) * 4
+                    if y < 20 && x < 100 {
+                        pixels[idx] = 20; pixels[idx + 1] = 40; pixels[idx + 2] = 240; pixels[idx + 3] = 255
+                    } else if x >= 100 && y >= 20 {
+                        pixels[idx] = 240; pixels[idx + 1] = 20; pixels[idx + 2] = 20; pixels[idx + 3] = 255
+                    } else {
+                        pixels[idx] = 128; pixels[idx + 1] = 128; pixels[idx + 2] = 128; pixels[idx + 3] = 255
+                    }
+                }
+            }
+            let provider = CGDataProvider(data: Data(pixels) as CFData)!
+            let cg = CGImage(
+                width: width,
+                height: height,
+                bitsPerComponent: 8,
+                bitsPerPixel: 32,
+                bytesPerRow: width * 4,
+                space: colorSpace,
+                bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
+                provider: provider,
+                decode: nil,
+                shouldInterpolate: true,
+                intent: .defaultIntent
+            )!
+            let portraitCI = CIImage(cgImage: cg)
+
+            let outPortrait = GradingEngine.orientPortraitFrameForAI(portraitCI, physicalOrientation: .portrait)
+            try assertEqual(outPortrait.extent, CGRect(x: 0, y: 0, width: 120, height: 160))
+
+            let outLR = GradingEngine.orientPortraitFrameForAI(portraitCI, physicalOrientation: .landscapeRight)
+            try assertEqual(outLR.extent, CGRect(x: 0, y: 0, width: 160, height: 120))
+            let lrTop = sampleRegionStats(engine: engine, of: outLR, rect: CGRect(x: 30, y: 104, width: 100, height: 12))
+            let lrLeft = sampleRegionStats(engine: engine, of: outLR, rect: CGRect(x: 4, y: 20, width: 12, height: 70))
+            try assertGreaterThan(lrTop.meanR, 0.80, "LandscapeRight must put portrait right (RED) at visual TOP")
+            try assertLessThan(lrTop.meanB, 0.20)
+            try assertGreaterThan(lrLeft.meanB, 0.80, "LandscapeRight must put portrait top (BLUE) at visual LEFT")
+            try assertLessThan(lrLeft.meanR, 0.20)
+
+            let outLL = GradingEngine.orientPortraitFrameForAI(portraitCI, physicalOrientation: .landscapeLeft)
+            try assertEqual(outLL.extent, CGRect(x: 0, y: 0, width: 160, height: 120))
+            let llRight = sampleRegionStats(engine: engine, of: outLL, rect: CGRect(x: 144, y: 20, width: 12, height: 70))
+            let llBottom = sampleRegionStats(engine: engine, of: outLL, rect: CGRect(x: 30, y: 4, width: 100, height: 12))
+            try assertGreaterThan(llRight.meanB, 0.80, "LandscapeLeft must put portrait top (BLUE) at visual RIGHT")
+            try assertLessThan(llRight.meanR, 0.20)
+            try assertGreaterThan(llBottom.meanR, 0.80, "LandscapeLeft must put portrait right (RED) at visual BOTTOM")
+            try assertLessThan(llBottom.meanB, 0.20)
+        }
+
+        // 30. Prewarm Built-In LUTs & Pre-Baked Tiled Grain 100-Frame Stability
+        runner.run("GradingEngineTests.testPrewarmBuiltInLUTsAndTiledGrain100FrameStability") {
+            engine.prewarmBuiltInLUTs()
+            for lut in BuiltInFilmLUT.allCases {
+                _ = try assertNotNil(FilmLUTEngine.cubeData(for: lut.rawValue))
+            }
+
+            let fujiRecipe = UserPresetDTO.builtInPresets[1].recipe
+            let frameCI = CIImage(cgImage: makeSolidCGImage(width: 240, height: 320, r: 128, g: 128, b: 128))
+            for frame in 0..<100 {
+                let out = engine.renderPreview(
+                    ciImage: frameCI,
+                    recipe: fujiRecipe,
+                    applyGeometry: false,
+                    frameSeed: frame
+                )
+                try assertEqual(out.extent, frameCI.extent)
+                if frame == 0 || frame == 99 {
+                    let cg = try engine.createCGImage(from: out)
+                    try assertEqual(cg.width, 240)
+                    try assertEqual(cg.height, 320)
+                }
+            }
+        }
     }
 
     // MARK: - Synthetic Fixture Helpers

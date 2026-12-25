@@ -112,6 +112,43 @@ public enum ImageEncoder: Sendable {
         try encode(imageData: imageData, maxEdge: preset.maxEdge, jpegQuality: preset.jpegQuality)
     }
 
+    /// Fast path for already-upright, pre-sized JPEG frames (e.g. from GPU `captureCurrentPreviewForAI`):
+    /// skips redundant decode/re-encode when `imageData` is a valid upright JPEG with
+    /// `max(width, height) <= preset.maxEdge` and reasonable byte size, falling back to full
+    /// downscaling/orientation baking otherwise.
+    public static func encodeOrPassthroughJPEG(
+        imageData: Data,
+        preset: ImageEncodingPreset,
+        maxPassthroughBytes: Int = 250_000
+    ) throws -> EncodedImageResult {
+        guard !imageData.isEmpty else {
+            throw ImageEncoderError.invalidImageData
+        }
+
+        if imageData.count <= maxPassthroughBytes,
+           let source = CGImageSourceCreateWithData(imageData as CFData, nil),
+           CGImageSourceGetCount(source) > 0,
+           let uti = CGImageSourceGetType(source) as String?,
+           uti == UTType.jpeg.identifier,
+           let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+           let width = props[kCGImagePropertyPixelWidth] as? Int,
+           let height = props[kCGImagePropertyPixelHeight] as? Int,
+           width > 0, height > 0,
+           max(width, height) <= preset.maxEdge {
+            let orientation = (props[kCGImagePropertyOrientation] as? Int) ?? 1
+            if orientation == 1 {
+                return EncodedImageResult(
+                    jpegData: imageData,
+                    width: width,
+                    height: height,
+                    dataURI: formatJPEGDataURI(imageData)
+                )
+            }
+        }
+
+        return try encode(imageData: imageData, preset: preset)
+    }
+
     public static func encode(
         cgImage: CGImage,
         preset: ImageEncodingPreset

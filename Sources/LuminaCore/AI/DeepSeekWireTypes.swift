@@ -385,7 +385,7 @@ public struct DeepSeekConfiguration: Sendable, Equatable {
     public init(
         baseURL: URL = DeepSeekConfiguration.defaultBaseURL,
         model: String = DeepSeekConfiguration.defaultModel,
-        directorTimeout: TimeInterval = 12.0,
+        directorTimeout: TimeInterval = 6.5,
         darkroomTimeout: TimeInterval = 25.0,
         burstTimeout: TimeInterval = 25.0,
         connectionTestTimeout: TimeInterval = 10.0,

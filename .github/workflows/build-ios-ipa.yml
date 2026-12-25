@@ -27,7 +27,7 @@ jobs:
         id: version
         run: |
           set -euo pipefail
-          MARKETING_VER="2.2.${GITHUB_RUN_NUMBER}"
+          MARKETING_VER="2.3.${GITHUB_RUN_NUMBER}"
           BUILD_VER="${GITHUB_RUN_NUMBER}"
           TAG="v${MARKETING_VER}"
           SHORT_SHA="${GITHUB_SHA:0:7}"

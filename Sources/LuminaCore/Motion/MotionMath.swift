@@ -115,6 +115,16 @@ public enum CameraInterfaceOrientation: String, Codable, CaseIterable, Equatable
     case landscapeLeft
     /// `UIInterfaceOrientation.landscapeRight`: Dynamic Island on left, USB-C on right, Camera Control on top (`gravity ≈ (-1, 0, 0)` when level).
     case landscapeRight
+
+    /// SwiftUI `.rotationEffect(.degrees(...))` angle to keep portrait-locked UI elements upright
+    /// relative to gravity regardless of iOS Portrait Orientation Lock.
+    public var uiRotationDegrees: Double {
+        switch self {
+        case .portrait: return 0.0
+        case .landscapeRight: return 90.0
+        case .landscapeLeft: return -90.0
+        }
+    }
 }
 
 /// Gimbal-lock-free rear-camera orientation in active screen shooting coordinates.
@@ -208,21 +218,22 @@ public enum MotionMath: Sendable {
         let headingDegrees = isFrontCamera ? wrapDegrees(-rearHeadingDegrees) : rearHeadingDegrees
         let isHeadingReliable = horizMag > 0.25
 
-        let rawRearRoll: Double
+        let rawRoll: Double
         switch interfaceOrientation {
         case .portrait:
             // screenRight = +X, screenDown = -Y
-            rawRearRoll = atan2(gx, -gy) * radToDeg
+            rawRoll = atan2(gx, -gy) * radToDeg
         case .landscapeRight:
             // Dynamic Island left (+Y), USB-C right (-Y), Camera Control top (+X), Volume bottom (-X)
             // screenRight = -Y, screenDown = -X
-            rawRearRoll = atan2(-gy, -gx) * radToDeg
+            rawRoll = atan2(-gy, -gx) * radToDeg
         case .landscapeLeft:
             // Dynamic Island right (+Y), USB-C left (-Y), Volume top (-X), Camera Control bottom (+X)
             // screenRight = +Y, screenDown = +X
-            rawRearRoll = atan2(gy, gx) * radToDeg
+            rawRoll = atan2(gy, gx) * radToDeg
         }
-        let rawRoll = isFrontCamera ? -rawRearRoll : rawRearRoll
+        // Keep physical Earth horizon roll sign for both rear and front cameras so
+        // `.rotationEffect(.degrees(-horizonRollDegrees))` stays level with the real horizon.
         let rollDegrees = clampFinite(rawRoll, to: -45.0...45.0, fallback: 0.0)
         let isUprightForHorizon = abs(gz) < 0.85
 
@@ -262,6 +273,244 @@ public enum MotionMath: Sendable {
     /// Returns the shortest signed angular delta (`to - from`) wrapped cleanly into `[-180, 180]`.
     public static func shortestAngleDeltaDegrees(from current: Double, to target: Double) -> Double {
         wrapDegrees(target - current)
+    }
+}
+
+// MARK: - PhysicalOrientationDetector (Portrait-Lock-Immune Gravity Rotation)
+
+/// Derives discrete physical `CameraInterfaceOrientation` directly from `GravityVector3` with
+/// hysteresis and `0.25s` dwell debounce — 100% immune to iOS Portrait Orientation Lock.
+public struct PhysicalOrientationDetector: Sendable {
+    public struct Configuration: Equatable, Hashable, Sendable {
+        public var dwellSeconds: Double
+        public var flatZThreshold: Double
+        public var landscapeXThreshold: Double
+        public var landscapeMaxAbsY: Double
+        public var portraitYThreshold: Double
+        public var portraitMaxAbsX: Double
+
+        public static let `default` = Configuration()
+
+        public init(
+            dwellSeconds: Double = 0.25,
+            flatZThreshold: Double = 0.75,
+            landscapeXThreshold: Double = 0.68,
+            landscapeMaxAbsY: Double = 0.50,
+            portraitYThreshold: Double = -0.65,
+            portraitMaxAbsX: Double = 0.50
+        ) {
+            self.dwellSeconds = dwellSeconds
+            self.flatZThreshold = flatZThreshold
+            self.landscapeXThreshold = landscapeXThreshold
+            self.landscapeMaxAbsY = landscapeMaxAbsY
+            self.portraitYThreshold = portraitYThreshold
+            self.portraitMaxAbsX = portraitMaxAbsX
+        }
+    }
+
+    public let configuration: Configuration
+    public private(set) var currentOrientation: CameraInterfaceOrientation
+
+    private var pendingCandidate: CameraInterfaceOrientation?
+    private var pendingSince: Double?
+
+    public init(
+        initialOrientation: CameraInterfaceOrientation = .portrait,
+        configuration: Configuration = .default
+    ) {
+        self.currentOrientation = initialOrientation
+        self.configuration = configuration
+    }
+
+    public mutating func reset(to orientation: CameraInterfaceOrientation = .portrait) {
+        currentOrientation = orientation
+        pendingCandidate = nil
+        pendingSince = nil
+    }
+
+    /// Updates orientation from the latest gravity sample at monotonic timestamp `now` (seconds).
+    /// Ignores flat orientations (`|g.z| > 0.75`) and requires `0.25s` continuous dwell before switching.
+    @discardableResult
+    public mutating func update(gravity: GravityVector3, now: Double) -> CameraInterfaceOrientation {
+        guard gravity.x.isFinite, gravity.y.isFinite, gravity.z.isFinite, now.isFinite else {
+            return currentOrientation
+        }
+
+        // Ignore flat table / overhead / downward orientations cleanly.
+        if abs(gravity.z) > configuration.flatZThreshold {
+            pendingCandidate = nil
+            pendingSince = nil
+            return currentOrientation
+        }
+
+        let candidate: CameraInterfaceOrientation?
+        if gravity.x < -configuration.landscapeXThreshold && abs(gravity.y) < configuration.landscapeMaxAbsY {
+            candidate = .landscapeRight
+        } else if gravity.x > configuration.landscapeXThreshold && abs(gravity.y) < configuration.landscapeMaxAbsY {
+            candidate = .landscapeLeft
+        } else if gravity.y < configuration.portraitYThreshold && abs(gravity.x) < configuration.portraitMaxAbsX {
+            candidate = .portrait
+        } else {
+            candidate = nil
+        }
+
+        guard let target = candidate, target != currentOrientation else {
+            pendingCandidate = nil
+            pendingSince = nil
+            return currentOrientation
+        }
+
+        if pendingCandidate == target {
+            if let since = pendingSince, (now - since) >= configuration.dwellSeconds {
+                currentOrientation = target
+                pendingCandidate = nil
+                pendingSince = nil
+            }
+        } else {
+            pendingCandidate = target
+            pendingSince = now
+        }
+
+        return currentOrientation
+    }
+}
+
+// MARK: - SteadyHoldDetector (Hands-Free Auto Guidance Trigger)
+
+/// Detects when the user holds the iPhone steady and upright (`<= 5.0°/s` for `>= 0.55s`)
+/// to automatically trigger hands-free AI framing guidance once per scene.
+/// Never auto-retriggers in the same spot after triggering or dismissal until the user turns `>= 22°`
+/// to a new scene, captures a photo (with a 1.2s post-shutter settle pause), or calls `reset()`.
+public struct SteadyHoldDetector: Sendable {
+    public struct Configuration: Equatable, Hashable, Sendable {
+        public var movingResetDegreesPerSecond: Double
+        public var steadyThresholdDegreesPerSecond: Double
+        public var steadyHoldSeconds: Double
+        public var sceneChangeDegrees: Double
+        public var postShotSettleSeconds: Double
+
+        public static let `default` = Configuration()
+
+        public init(
+            movingResetDegreesPerSecond: Double = 6.0,
+            steadyThresholdDegreesPerSecond: Double = 5.0,
+            steadyHoldSeconds: Double = 0.55,
+            sceneChangeDegrees: Double = 22.0,
+            postShotSettleSeconds: Double = 1.2
+        ) {
+            self.movingResetDegreesPerSecond = movingResetDegreesPerSecond
+            self.steadyThresholdDegreesPerSecond = steadyThresholdDegreesPerSecond
+            self.steadyHoldSeconds = steadyHoldSeconds
+            self.sceneChangeDegrees = sceneChangeDegrees
+            self.postShotSettleSeconds = postShotSettleSeconds
+        }
+    }
+
+    public let configuration: Configuration
+
+    private var previousOrientation: PortraitCameraOrientation?
+    private var previousTimestamp: Double?
+    private var steadySince: Double?
+    private var lastAnchorOrientation: PortraitCameraOrientation?
+    private var postShotBlockedUntil: Double?
+
+    public init(configuration: Configuration = .default) {
+        self.configuration = configuration
+    }
+
+    /// Evaluates the latest motion sample and returns `true` when hands-free auto guidance should trigger.
+    public mutating func update(
+        orientation: PortraitCameraOrientation,
+        now: Double,
+        isBusy: Bool,
+        isAutoEnabled: Bool
+    ) -> Bool {
+        guard now.isFinite else { return false }
+
+        let angularSpeed: Double
+        if let prev = previousOrientation, let prevT = previousTimestamp {
+            let dt = now - prevT
+            if dt > 1e-4 {
+                let dYaw = abs(MotionMath.shortestAngleDeltaDegrees(from: prev.headingDegrees, to: orientation.headingDegrees))
+                let dPitch = abs(orientation.pitchDegrees - prev.pitchDegrees)
+                let dRoll = abs(orientation.rollDegrees - prev.rollDegrees)
+                angularSpeed = max(hypot(dYaw, dPitch), dRoll) / dt
+            } else {
+                angularSpeed = 0.0
+            }
+        } else {
+            angularSpeed = 0.0
+        }
+
+        previousOrientation = orientation
+        previousTimestamp = now
+
+        guard isAutoEnabled else {
+            steadySince = nil
+            return false
+        }
+
+        // Reset steady dwell whenever phone is moving (> 6°/s), lowered/flat (!isUprightForHorizon),
+        // or still inside the short post-shutter settle window (1.2s).
+        if !orientation.isUprightForHorizon || angularSpeed > configuration.movingResetDegreesPerSecond {
+            steadySince = nil
+            return false
+        }
+
+        if let blockedUntil = postShotBlockedUntil, now < blockedUntil {
+            steadySince = nil
+            return false
+        }
+
+        if angularSpeed <= configuration.steadyThresholdDegreesPerSecond, steadySince == nil {
+            steadySince = now
+        }
+
+        guard !isBusy, let since = steadySince, (now - since) >= configuration.steadyHoldSeconds else {
+            return false
+        }
+
+        // 1. Cold start or post-shot (no locked spot) -> fire immediately once!
+        guard let anchor = lastAnchorOrientation else {
+            return true
+        }
+
+        // 2. New scene: ONLY re-trigger after turning >= 22° away from the locked spot.
+        // Never auto-spam the same stationary spot!
+        let sceneDYaw = abs(MotionMath.shortestAngleDeltaDegrees(from: anchor.headingDegrees, to: orientation.headingDegrees))
+        let sceneDPitch = abs(orientation.pitchDegrees - anchor.pitchDegrees)
+        return hypot(sceneDYaw, sceneDPitch) >= configuration.sceneChangeDegrees
+    }
+
+    /// Locks the current spot once an AI analysis triggers so it will not auto-spam the same scene.
+    public mutating func markTriggered(at orientation: PortraitCameraOrientation, now: Double) {
+        lastAnchorOrientation = orientation
+        steadySince = nil
+        postShotBlockedUntil = nil
+    }
+
+    /// Clears the scene lock right after a photo is captured with a 1.2s settle pause before re-arming.
+    public mutating func markShotCaptured(now: Double) {
+        lastAnchorOrientation = nil
+        postShotBlockedUntil = now + configuration.postShotSettleSeconds
+        steadySince = nil
+        previousTimestamp = now
+    }
+
+    /// Locks the dismissed spot (`✕` / exit) so stationary framing never re-triggers until turning >= 22° or shooting.
+    public mutating func markDismissed(at orientation: PortraitCameraOrientation, now: Double) {
+        lastAnchorOrientation = orientation
+        steadySince = nil
+        postShotBlockedUntil = nil
+    }
+
+    /// Resets all velocity, dwell, and scene history cleanly.
+    public mutating func reset() {
+        previousOrientation = nil
+        previousTimestamp = nil
+        steadySince = nil
+        lastAnchorOrientation = nil
+        postShotBlockedUntil = nil
     }
 }
 
@@ -365,6 +614,7 @@ public struct GuidanceStateMachine: Sendable {
         public var holdAlignedDegrees: Double
         public var reticleSpanDegrees: Double
         public var lockInDwellSeconds: Double
+        public var verificationDwellSeconds: Double
         public var rollExplicitThresholdDegrees: Double
         public var rollCurrentTriggerDegrees: Double
         public var enterRollAlignedDegrees: Double
@@ -375,6 +625,9 @@ public struct GuidanceStateMachine: Sendable {
         public var dotSmoothingAlpha: Double
         public var verificationTimeoutSeconds: Double
         public var verificationMaxDriftDegrees: Double
+        public var sceneAbandonDegrees: Double
+        public var alignedTTLSeconds: Double
+        public var alignedExitGraceSeconds: Double
 
         public static let `default` = Configuration()
 
@@ -383,6 +636,7 @@ public struct GuidanceStateMachine: Sendable {
             holdAlignedDegrees: Double = 6.0,
             reticleSpanDegrees: Double = 16.0,
             lockInDwellSeconds: Double = 0.12,
+            verificationDwellSeconds: Double = 0.25,
             rollExplicitThresholdDegrees: Double = 3.0,
             rollCurrentTriggerDegrees: Double = 5.0,
             enterRollAlignedDegrees: Double = 4.0,
@@ -391,13 +645,17 @@ public struct GuidanceStateMachine: Sendable {
             axisSwitchMarginDegrees: Double = 2.5,
             autoExpireSeconds: Double = 15.0,
             dotSmoothingAlpha: Double = 0.30,
-            verificationTimeoutSeconds: Double = 4.0,
-            verificationMaxDriftDegrees: Double = 12.0
+            verificationTimeoutSeconds: Double = 5.5,
+            verificationMaxDriftDegrees: Double = 12.0,
+            sceneAbandonDegrees: Double = 22.0,
+            alignedTTLSeconds: Double = 10.0,
+            alignedExitGraceSeconds: Double = 1.2
         ) {
             self.enterAlignedDegrees = enterAlignedDegrees
             self.holdAlignedDegrees = holdAlignedDegrees
             self.reticleSpanDegrees = reticleSpanDegrees
             self.lockInDwellSeconds = lockInDwellSeconds
+            self.verificationDwellSeconds = verificationDwellSeconds
             self.rollExplicitThresholdDegrees = rollExplicitThresholdDegrees
             self.rollCurrentTriggerDegrees = rollCurrentTriggerDegrees
             self.enterRollAlignedDegrees = enterRollAlignedDegrees
@@ -408,6 +666,9 @@ public struct GuidanceStateMachine: Sendable {
             self.dotSmoothingAlpha = dotSmoothingAlpha
             self.verificationTimeoutSeconds = verificationTimeoutSeconds
             self.verificationMaxDriftDegrees = verificationMaxDriftDegrees
+            self.sceneAbandonDegrees = sceneAbandonDegrees
+            self.alignedTTLSeconds = alignedTTLSeconds
+            self.alignedExitGraceSeconds = alignedExitGraceSeconds
         }
     }
 
@@ -419,6 +680,8 @@ public struct GuidanceStateMachine: Sendable {
 
     private struct ActiveTarget: Sendable {
         let guidance: SpatialGuidance
+        let anchorPitchDegrees: Double
+        let anchorYawDegrees: Double
         let targetPitchDegrees: Double
         let targetRollDegrees: Double
         let targetYawDegrees: Double
@@ -433,6 +696,8 @@ public struct GuidanceStateMachine: Sendable {
     private var activeTarget: ActiveTarget?
     private var isAligned: Bool = false
     private var hasEverLockedIn: Bool = false
+    private var alignedAt: Double?
+    private var alignedDriftOutsideSince: Double?
     private var alignedCandidateSince: Double?
     private var rollGateActive: Bool = false
     private var requiresVisualVerification: Bool = false
@@ -457,6 +722,8 @@ public struct GuidanceStateMachine: Sendable {
         activeTarget = nil
         isAligned = false
         hasEverLockedIn = false
+        alignedAt = nil
+        alignedDriftOutsideSince = nil
         alignedCandidateSince = nil
         rollGateActive = false
         requiresVisualVerification = false
@@ -468,6 +735,14 @@ public struct GuidanceStateMachine: Sendable {
         liveDirection = .holdStill
         directionHeldSince = -.greatestFiniteMagnitude
         currentState = .idle
+    }
+
+    /// Ironclad anti-fake-green gate: returns `true` ONLY when DeepSeek inspected the latest frame
+    /// and explicitly confirmed ZERO visual defects AND `guidance.isAligned == true`.
+    public static func shouldAcceptVerificationPass(decision: DirectorDecision) -> Bool {
+        let hasDefects = decision.defects.contains { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        guard !hasDefects else { return false }
+        return decision.guidance?.isAligned == true
     }
 
     /// Cancels an in-flight Verify-on-Align wait without clearing the active target, allowing tracking to resume cleanly.
@@ -498,10 +773,13 @@ public struct GuidanceStateMachine: Sendable {
         self.awaitingVisualVerification = false
         self.verificationStartedAt = nil
 
-        // AI already considers framing aligned -> lock in immediately.
-        if sanitized.isAligned || (sanitized.direction == .holdStill && sanitized.amount == .none) {
+        // AI already confirmed framing aligned (ONLY when `requiresVisualVerification == false` and `isAligned == true`).
+        // NEVER set `isAligned = true` when `requiresVisualVerification == true`!
+        if !requiresVisualVerification && sanitized.isAligned {
             activeTarget = ActiveTarget(
                 guidance: sanitized,
+                anchorPitchDegrees: anchor.pitchDegrees,
+                anchorYawDegrees: anchor.headingDegrees,
                 targetPitchDegrees: anchor.pitchDegrees,
                 targetRollDegrees: 0.0,
                 targetYawDegrees: anchor.headingDegrees,
@@ -511,6 +789,8 @@ public struct GuidanceStateMachine: Sendable {
             )
             isAligned = true
             hasEverLockedIn = true
+            alignedAt = now
+            alignedDriftOutsideSince = nil
             alignedCandidateSince = now
             rollGateActive = false
             dotOffsetX = 0.0
@@ -591,6 +871,8 @@ public struct GuidanceStateMachine: Sendable {
 
         activeTarget = ActiveTarget(
             guidance: sanitized,
+            anchorPitchDegrees: anchor.pitchDegrees,
+            anchorYawDegrees: anchor.headingDegrees,
             targetPitchDegrees: clampFinite(anchor.pitchDegrees + pitchDelta, to: -85.0...85.0, fallback: 0.0),
             targetRollDegrees: targetRoll,
             targetYawDegrees: MotionMath.wrapDegrees(anchor.headingDegrees + yawDelta),
@@ -601,6 +883,8 @@ public struct GuidanceStateMachine: Sendable {
 
         isAligned = false
         hasEverLockedIn = false
+        alignedAt = nil
+        alignedDriftOutsideSince = nil
         alignedCandidateSince = nil
         rollGateActive = explicitRoll
         hasDotSample = false
@@ -612,12 +896,14 @@ public struct GuidanceStateMachine: Sendable {
         return update(orientation: current ?? anchor, now: now)
     }
 
-    /// Confirms visual verification passed (or timed out gracefully) and snaps the active target into
+    /// Confirms visual verification passed and snaps the active target into
     /// emerald lock-in (`isAligned = true`, `justLockedIn = true`, `visualStyle = .aligned`).
-    /// Disables `requiresVisualVerification` for the remainder of this target so slight drift never causes infinite re-verification.
+    /// Starts the `alignedTTLSeconds` (10s) freshness clock; exiting the aligned hold band clears cleanly
+    /// rather than ever re-locking from gyro alone.
     @discardableResult
     public mutating func confirmVisualVerificationAligned(
-        shortLabel: String = "完美"
+        shortLabel: String = "完美",
+        now: Double? = nil
     ) -> GuidanceAlignmentState {
         guard activeTarget != nil else {
             currentState = .idle
@@ -632,6 +918,8 @@ public struct GuidanceStateMachine: Sendable {
         verificationStartedAt = nil
         isAligned = true
         hasEverLockedIn = true
+        alignedAt = now
+        alignedDriftOutsideSince = nil
         dotOffsetX = 0.0
         dotOffsetY = 0.0
         liveDirection = .holdStill
@@ -654,6 +942,27 @@ public struct GuidanceStateMachine: Sendable {
         return currentState
     }
 
+    private mutating func abortAndDismiss() -> GuidanceAlignmentState {
+        clear()
+        let dismissed = GuidanceAlignmentState(
+            hasActiveGuidance: false,
+            dotOffsetX: 0.0,
+            dotOffsetY: 0.0,
+            rollErrorDegrees: 0.0,
+            liveDirection: .holdStill,
+            liveAmount: .none,
+            liveShortLabel: MoveDirection.holdStill.defaultShortLabel,
+            alignmentProgress: 0.0,
+            isAligned: false,
+            visualStyle: .none,
+            justLockedIn: false,
+            shouldAutoDismiss: true,
+            needsVisualVerification: false
+        )
+        currentState = dismissed
+        return dismissed
+    }
+
     /// Advances the alignment state machine by one 60Hz orientation sample.
     @discardableResult
     public mutating func update(
@@ -665,39 +974,31 @@ public struct GuidanceStateMachine: Sendable {
             return currentState
         }
 
+        // Compute angular distances from both target and anchor up front for abandonment & verification guards.
+        let errYaw = MotionMath.shortestAngleDeltaDegrees(
+            from: orientation.headingDegrees,
+            to: target.targetYawDegrees
+        )
+        let errPitch = target.targetPitchDegrees - orientation.pitchDegrees
+        let radialDegrees = hypot(errYaw, errPitch)
+
+        let anchorDYaw = MotionMath.shortestAngleDeltaDegrees(
+            from: target.anchorYawDegrees,
+            to: orientation.headingDegrees
+        )
+        let anchorDPitch = orientation.pitchDegrees - target.anchorPitchDegrees
+        let radialFromAnchor = hypot(anchorDYaw, anchorDPitch)
+
         // While a Verify-on-Align AI inspection is in flight:
-        // enforce hard 4.0s wall-clock abort, lowered-phone abort, and >12° sweet-spot drift abort.
+        // enforce hard 5.5s wall-clock abort, lowered-phone abort, and >12° sweet-spot drift abort.
         if awaitingVisualVerification {
-            let errYawVerify = MotionMath.shortestAngleDeltaDegrees(
-                from: orientation.headingDegrees,
-                to: target.targetYawDegrees
-            )
-            let errPitchVerify = target.targetPitchDegrees - orientation.pitchDegrees
-            let verifyDriftDegrees = hypot(errYawVerify, errPitchVerify)
             let timedOut: Bool = {
                 guard let started = verificationStartedAt else { return false }
                 return (now - started) >= configuration.verificationTimeoutSeconds
             }()
 
-            if timedOut || !orientation.isUprightForHorizon || verifyDriftDegrees > configuration.verificationMaxDriftDegrees {
-                clear()
-                let abortedState = GuidanceAlignmentState(
-                    hasActiveGuidance: false,
-                    dotOffsetX: 0.0,
-                    dotOffsetY: 0.0,
-                    rollErrorDegrees: 0.0,
-                    liveDirection: .holdStill,
-                    liveAmount: .none,
-                    liveShortLabel: MoveDirection.holdStill.defaultShortLabel,
-                    alignmentProgress: 0.0,
-                    isAligned: false,
-                    visualStyle: .none,
-                    justLockedIn: false,
-                    shouldAutoDismiss: true,
-                    needsVisualVerification: false
-                )
-                currentState = abortedState
-                return abortedState
+            if timedOut || !orientation.isUprightForHorizon || radialDegrees > configuration.verificationMaxDriftDegrees {
+                return abortAndDismiss()
             }
 
             currentState = GuidanceAlignmentState(
@@ -718,24 +1019,22 @@ public struct GuidanceStateMachine: Sendable {
             return currentState
         }
 
+        // 0. Scene Abandonment Auto-Clear (>= 22° away from scene) so SteadyHoldDetector unlocks immediately!
+        if isAligned {
+            if radialDegrees >= configuration.sceneAbandonDegrees || !orientation.isUprightForHorizon {
+                return abortAndDismiss()
+            }
+        } else if target.isDistanceOnly {
+            if radialFromAnchor >= configuration.sceneAbandonDegrees {
+                return abortAndDismiss()
+            }
+        } else if radialDegrees >= configuration.sceneAbandonDegrees && radialFromAnchor >= configuration.sceneAbandonDegrees {
+            return abortAndDismiss()
+        }
+
         // 1. Auto-expire after `autoExpireSeconds` (15s) if lock-in has never been achieved.
         if !hasEverLockedIn && (now - target.startedAt) >= configuration.autoExpireSeconds {
-            currentState = GuidanceAlignmentState(
-                hasActiveGuidance: false,
-                dotOffsetX: 0.0,
-                dotOffsetY: 0.0,
-                rollErrorDegrees: 0.0,
-                liveDirection: .holdStill,
-                liveAmount: .none,
-                liveShortLabel: MoveDirection.holdStill.defaultShortLabel,
-                alignmentProgress: 0.0,
-                isAligned: false,
-                visualStyle: .none,
-                justLockedIn: false,
-                shouldAutoDismiss: true,
-                needsVisualVerification: false
-            )
-            return currentState
+            return abortAndDismiss()
         }
 
         // 2. Pure distance / zoom instructions (`closer`, `back`, `zoomIn`, `zoomOut`) cannot be measured by gyro alone.
@@ -760,15 +1059,7 @@ public struct GuidanceStateMachine: Sendable {
             return currentState
         }
 
-        // 3. Compute exact angular errors (+yaw = pan right, +pitch = tilt up, +roll = CW).
-        let errYaw = MotionMath.shortestAngleDeltaDegrees(
-            from: orientation.headingDegrees,
-            to: target.targetYawDegrees
-        )
-        let errPitch = target.targetPitchDegrees - orientation.pitchDegrees
-        let radialDegrees = hypot(errYaw, errPitch)
-
-        // Roll gating: only activate roll checks if AI requested roll (>=3°) OR current roll exceeds 5°.
+        // 3. Roll gating: only activate roll checks if AI requested roll (>=3°) OR current roll exceeds 5°.
         let rawErrRoll = target.targetRollDegrees - orientation.rollDegrees
         if target.explicitRollRequested {
             rollGateActive = true
@@ -804,9 +1095,21 @@ public struct GuidanceStateMachine: Sendable {
         let rollNorm = rollGateActive ? min(1.0, abs(rawErrRoll) / 12.0) : 0.0
         let progress = clampFinite(1.0 - max(panTiltNorm, rollNorm * 0.7), to: 0.0...1.0, fallback: 0.0)
 
-        // 5. Sweet-spot lock-in & hold hysteresis (lock-in ALWAYS bypasses 0.60s direction hold).
+        // 5. Sweet-spot lock-in, aligned TTL (10s), and clean aligned exit (NEVER locally re-locks from gyro!).
+        let requiredDwell = requiresVisualVerification
+            ? max(configuration.lockInDwellSeconds, configuration.verificationDwellSeconds)
+            : configuration.lockInDwellSeconds
+
         if isAligned {
+            if alignedAt == nil {
+                alignedAt = now
+            }
+            if let lockedTimestamp = alignedAt, (now - lockedTimestamp) >= configuration.alignedTTLSeconds {
+                return abortAndDismiss()
+            }
+
             if radialDegrees <= configuration.holdAlignedDegrees && rollOKForHold {
+                alignedDriftOutsideSince = nil
                 dotOffsetX = 0.0
                 dotOffsetY = 0.0
                 liveDirection = .holdStill
@@ -817,7 +1120,7 @@ public struct GuidanceStateMachine: Sendable {
                     rollErrorDegrees: 0.0,
                     liveDirection: .holdStill,
                     liveAmount: .none,
-                    liveShortLabel: MoveDirection.holdStill.defaultShortLabel,
+                    liveShortLabel: currentState.liveShortLabel.isEmpty ? MoveDirection.holdStill.defaultShortLabel : currentState.liveShortLabel,
                     alignmentProgress: 1.0,
                     isAligned: true,
                     visualStyle: .aligned,
@@ -827,15 +1130,36 @@ public struct GuidanceStateMachine: Sendable {
                 )
                 return currentState
             } else {
-                // Moved clearly outside hold band -> resume directional cues immediately.
-                isAligned = false
-                alignedCandidateSince = nil
-                directionHeldSince = -.greatestFiniteMagnitude
+                // Drifted outside hold band (`> 6.0°`): give a short 1.2s bump grace, then exit cleanly
+                // so a fresh AI visual check is ALWAYS required before another green `拍！` can appear!
+                if let driftSince = alignedDriftOutsideSince {
+                    if (now - driftSince) >= configuration.alignedExitGraceSeconds {
+                        return abortAndDismiss()
+                    }
+                } else {
+                    alignedDriftOutsideSince = now
+                }
+                currentState = GuidanceAlignmentState(
+                    hasActiveGuidance: true,
+                    dotOffsetX: 0.0,
+                    dotOffsetY: 0.0,
+                    rollErrorDegrees: 0.0,
+                    liveDirection: .holdStill,
+                    liveAmount: .none,
+                    liveShortLabel: currentState.liveShortLabel.isEmpty ? MoveDirection.holdStill.defaultShortLabel : currentState.liveShortLabel,
+                    alignmentProgress: 1.0,
+                    isAligned: true,
+                    visualStyle: .aligned,
+                    justLockedIn: false,
+                    shouldAutoDismiss: false,
+                    needsVisualVerification: false
+                )
+                return currentState
             }
         } else {
             if radialDegrees <= configuration.enterAlignedDegrees && rollOKForEnter {
                 if let since = alignedCandidateSince {
-                    if (now - since) >= configuration.lockInDwellSeconds {
+                    if (now - since) >= requiredDwell {
                         if requiresVisualVerification {
                             awaitingVisualVerification = true
                             verificationStartedAt = now
@@ -860,6 +1184,8 @@ public struct GuidanceStateMachine: Sendable {
                         }
                         isAligned = true
                         hasEverLockedIn = true
+                        alignedAt = now
+                        alignedDriftOutsideSince = nil
                         dotOffsetX = 0.0
                         dotOffsetY = 0.0
                         liveDirection = .holdStill

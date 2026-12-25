@@ -1511,7 +1511,18 @@ final class DeepSeekClientTests: XCTestCase {
         )
         memory.record(decision: leftDecision, userIntent: nil, now: t0)
 
-        // 1) 2s later: opposite `.small` -> dampened to aligned "完美"
+        // 1) 2s later: opposite `.small` (even low score 45 or 71) -> quietly suppressed (`guidance == nil`, NEVER fake green "完美"!)
+        let rightSmallLowScore = DirectorDecision(
+            sceneType: "portrait",
+            compositionScore: 45,
+            tip: "往右移",
+            guidance: SpatialGuidance(direction: .right, amount: .small, yawDeltaDegrees: 3.5, shortLabel: "往右移", isAligned: false)
+        )
+        let dampenedLowScore = memory.stabilize(decision: rightSmallLowScore, now: t0.addingTimeInterval(2.0))
+        XCTAssertNil(dampenedLowScore.guidance, "Flip-flop must suppress nag instead of forging fake green isAligned=true")
+        XCTAssertEqual(dampenedLowScore.tip, "")
+        XCTAssertNotEqual(dampenedLowScore.guidance?.isAligned, true)
+
         let rightSmall = DirectorDecision(
             sceneType: "portrait",
             compositionScore: 71,
@@ -1519,13 +1530,11 @@ final class DeepSeekClientTests: XCTestCase {
             guidance: SpatialGuidance(direction: .right, amount: .small, yawDeltaDegrees: 3.5, shortLabel: "往右移", isAligned: false)
         )
         let dampenedSmall = memory.stabilize(decision: rightSmall, now: t0.addingTimeInterval(2.0))
-        XCTAssertEqual(dampenedSmall.guidance?.direction, .holdStill)
-        XCTAssertEqual(dampenedSmall.guidance?.amount, MoveAmount.none)
-        XCTAssertEqual(dampenedSmall.guidance?.isAligned, true)
-        XCTAssertEqual(dampenedSmall.guidance?.shortLabel, "完美")
-        XCTAssertEqual(dampenedSmall.tip, "完美")
+        XCTAssertNil(dampenedSmall.guidance)
+        XCTAssertEqual(dampenedSmall.tip, "")
+        XCTAssertNotEqual(dampenedSmall.tip, "完美")
 
-        // 2) 3s later: opposite `.medium` with decent score (>= 76) -> dampened to aligned "完美"
+        // 2) 3s later: opposite `.medium` with score 78 -> quietly suppressed (`guidance == nil`, NEVER fake green "完美"!)
         let rightMediumDecent = DirectorDecision(
             sceneType: "portrait",
             compositionScore: 78,
@@ -1533,8 +1542,8 @@ final class DeepSeekClientTests: XCTestCase {
             guidance: SpatialGuidance(direction: .right, amount: .medium, yawDeltaDegrees: 6.0, shortLabel: "往右移", isAligned: false)
         )
         let dampenedMedium = memory.stabilize(decision: rightMediumDecent, now: t0.addingTimeInterval(3.0))
-        XCTAssertEqual(dampenedMedium.guidance?.direction, .holdStill)
-        XCTAssertEqual(dampenedMedium.guidance?.isAligned, true)
+        XCTAssertNil(dampenedMedium.guidance)
+        XCTAssertEqual(dampenedMedium.tip, "")
 
         // 3) 2s later: opposite `.large` gross overshoot -> NOT dampened (still corrects)
         let rightLarge = DirectorDecision(
@@ -1561,7 +1570,8 @@ final class DeepSeekClientTests: XCTestCase {
         XCTAssertTrue(DirectorSessionMemory.areOppositeDirections(.closer, .back))
         XCTAssertFalse(DirectorSessionMemory.areOppositeDirections(.left, .up))
 
-        // 6) End-to-end inside DirectorRequestCoordinator: left -> 2s later right(.small) => snaps to "完美"
+        // 6) End-to-end inside DirectorRequestCoordinator: left -> 2s later right(.small, isAligned: false) =>
+        //    quietly suppressed (`guidance == nil`, `tip == ""`) — NEVER forged into fake green "完美"!
         let turnCounter = LockedBox<Int>(0)
         let (client, _) = makeMockClient { request, _ in
             let idx = turnCounter.get()
@@ -1584,10 +1594,9 @@ final class DeepSeekClientTests: XCTestCase {
 
         clock.set(t0.addingTimeInterval(2.0))
         let d2 = try await coordinator.requestAnalysis(imageData: img, telemetry: .neutral, capabilities: .iPhone16Main)
-        XCTAssertEqual(d2.guidance?.direction, .holdStill)
-        XCTAssertEqual(d2.guidance?.isAligned, true)
-        XCTAssertEqual(d2.guidance?.shortLabel, "完美")
-        XCTAssertEqual(d2.tip, "完美")
+        XCTAssertNil(d2.guidance)
+        XCTAssertEqual(d2.tip, "")
+        XCTAssertNotEqual(d2.guidance?.isAligned, true)
     }
 
     func testDirectorSessionShutterCapturedAndResetLifecycle() async throws {
@@ -1702,8 +1711,7 @@ final class DeepSeekClientTests: XCTestCase {
         let reason = try XCTUnwrap(capped.reasonShort)
         XCTAssertEqual(reason.count, 12)
 
-        // Verify DirectorSessionMemory.stabilize refuses to rubber-stamp active defects on round 0/1,
-        // but permits settling on verificationRound >= 2
+        // Verify DirectorSessionMemory.stabilize NEVER rubber-stamps active defects on ANY round (0, 1, 2, 3)!
         var memory = DirectorSessionMemory()
         let t0 = Date(timeIntervalSince1970: 1_735_500_000)
         memory.record(
@@ -1724,13 +1732,16 @@ final class DeepSeekClientTests: XCTestCase {
             guidance: SpatialGuidance(direction: .right, amount: .small, yawDeltaDegrees: 8.0, shortLabel: "往右移", isAligned: false),
             defects: ["右侧还有窗框"]
         )
-        let round1 = memory.stabilize(decision: oppositeWithDefect, now: t0.addingTimeInterval(2.0), verificationRound: 1)
-        XCTAssertEqual(round1.guidance?.direction, .right)
-        XCTAssertEqual(round1.guidance?.isAligned, false)
-
-        let round2 = memory.stabilize(decision: oppositeWithDefect, now: t0.addingTimeInterval(2.0), verificationRound: 2)
-        XCTAssertEqual(round2.guidance?.direction, .holdStill)
-        XCTAssertEqual(round2.guidance?.isAligned, true)
+        for round in [0, 1, 2, 3] {
+            let stabilized = memory.stabilize(
+                decision: oppositeWithDefect,
+                now: t0.addingTimeInterval(2.0),
+                verificationRound: round
+            )
+            XCTAssertEqual(stabilized.guidance?.direction, .right, "Round \(round) must NOT fake-align active defects")
+            XCTAssertEqual(stabilized.guidance?.isAligned, false, "Round \(round) must NOT fake-align active defects")
+            XCTAssertNotEqual(stabilized.guidance?.shortLabel, "完美")
+        }
     }
 
     func testSmartZoomRecommendationSyncsGuidanceAndHardware() async throws {
@@ -1921,7 +1932,7 @@ final class DeepSeekClientTests: XCTestCase {
         XCTAssertNil(blockedWithDefect.guidance?.recommendedZoomFactor)
         XCTAssertNil(blockedWithDefect.hardware.zoomFactor)
 
-        // 3s later with NO defects -> cleanly settles to aligned "完美" with clean reason
+        // 3s later with NO defects & score 76 -> quietly suppressed (`guidance == nil`, `zoomFactor == nil`, NEVER fake green "完美"!)
         let zoomOutClean = DirectorDecision(
             sceneType: "street_bus",
             compositionScore: 76,
@@ -1937,10 +1948,10 @@ final class DeepSeekClientTests: XCTestCase {
             defects: []
         )
         let blockedClean = memory.stabilize(decision: zoomOutClean, now: t0.addingTimeInterval(3.0))
-        XCTAssertEqual(blockedClean.guidance?.direction, .holdStill)
-        XCTAssertEqual(blockedClean.guidance?.isAligned, true)
-        XCTAssertEqual(blockedClean.reasonShort, "画面不错，可以拍")
+        XCTAssertNil(blockedClean.guidance, "Opposite-zoom cooldown must suppress zoom without forging fake green isAligned=true")
+        XCTAssertEqual(blockedClean.tip, "")
         XCTAssertNil(blockedClean.hardware.zoomFactor)
+        XCTAssertNotEqual(blockedClean.guidance?.isAligned, true)
 
         // 13s later (past 12s cooldown) -> zoomOut allowed again
         let afterCooldown = memory.stabilize(decision: zoomOutWithDefect, now: t0.addingTimeInterval(13.0))
@@ -2062,7 +2073,22 @@ final class DeepSeekClientTests: XCTestCase {
         XCTAssertEqual(afterSceneSwitch.guidance?.direction, .right)
         XCTAssertEqual(afterSceneSwitch.guidance?.isAligned, false)
 
-        // 2) Same scene round-2 forced stabilization MUST clear defects & replace contradictory subtitle
+        // 2) Same scene with ZERO defects -> flip-flop quietly suppressed (`guidance == nil`, NEVER fake green "完美"!);
+        //    with active defects -> NEVER suppressed or fake-aligned even on Round 2/3!
+        let sameSceneClean = DirectorDecision(
+            sceneType: "portrait",
+            compositionScore: 78,
+            tip: "往右移",
+            guidance: SpatialGuidance(direction: .right, amount: .small, yawDeltaDegrees: 8.0, shortLabel: "往右移", isAligned: false),
+            defects: [],
+            reasonShort: "稍微右移一点"
+        )
+        let dampenedClean = memory.stabilize(decision: sameSceneClean, now: t0.addingTimeInterval(2.0), verificationRound: 2)
+        XCTAssertNil(dampenedClean.guidance)
+        XCTAssertEqual(dampenedClean.tip, "")
+        XCTAssertNotEqual(dampenedClean.guidance?.isAligned, true)
+        XCTAssertTrue(dampenedClean.defects.isEmpty)
+
         let sameSceneDefect = DirectorDecision(
             sceneType: "portrait",
             compositionScore: 73,
@@ -2071,11 +2097,10 @@ final class DeepSeekClientTests: XCTestCase {
             defects: ["右侧还有窗框"],
             reasonShort: "避开右侧窗框"
         )
-        let round2Clean = memory.stabilize(decision: sameSceneDefect, now: t0.addingTimeInterval(2.0), verificationRound: 2)
-        XCTAssertEqual(round2Clean.guidance?.direction, .holdStill)
-        XCTAssertEqual(round2Clean.guidance?.isAligned, true)
-        XCTAssertTrue(round2Clean.defects.isEmpty)
-        XCTAssertEqual(round2Clean.reasonShort, "画面不错，可以拍")
+        let round2StillFlawed = memory.stabilize(decision: sameSceneDefect, now: t0.addingTimeInterval(2.0), verificationRound: 2)
+        XCTAssertEqual(round2StillFlawed.guidance?.direction, .right)
+        XCTAssertEqual(round2StillFlawed.guidance?.isAligned, false)
+        XCTAssertEqual(round2StillFlawed.defects, ["右侧还有窗框"])
 
         // 3) Defect-derived fallback direction + sycophantic reason replacement (when guidance == nil or holdStill)
         let img = try makeSyntheticPNGData(width: 400, height: 300)
@@ -2168,5 +2193,130 @@ final class DeepSeekClientTests: XCTestCase {
         }
         let afterReset = await coordinator.currentSessionSnapshot()
         XCTAssertTrue(afterReset.isEmpty)
+    }
+
+    // MARK: - 14. V2.3 Ironclad Anti-Fake-Green & Pre-Sized JPEG Fast Path (#140)
+
+    func testAntiFakeGreenInvariantAcrossAllVerificationRoundsAndCoordinator() async throws {
+        // End-to-end DirectorRequestCoordinator: even across Round 1, Round 2, and Round 3 with
+        // opposite-direction flip-flops AND zoom ping-pong, active defects NEVER turn green "完美"!
+        let callIndex = LockedBox<Int>(0)
+        let responses = [
+            // Initial: left + defect
+            #"{"defects":["左侧有窗框遮挡"],"compositionScore":64,"reasonShort":"避开左侧窗框","sceneType":"window_street","tip":"往左移","guidance":{"direction":"left","amount":"small","yawDeltaDegrees":-8.0,"shortLabel":"往左移","isAligned":false},"hardware":{"mode":"autoWithBias"}}"#,
+            // Round 1: opposite right + defect
+            #"{"defects":["右侧还有窗框"],"compositionScore":68,"reasonShort":"避开右侧窗框","sceneType":"window_street","tip":"往右移","guidance":{"direction":"right","amount":"small","yawDeltaDegrees":8.0,"shortLabel":"往右移","isAligned":false},"hardware":{"mode":"autoWithBias"}}"#,
+            // Round 2: opposite left + defect (old V2.2 bug would have forced "完美" here!)
+            #"{"defects":["左侧窗框还在"],"compositionScore":70,"reasonShort":"避开左侧窗框","sceneType":"window_street","tip":"往左移","guidance":{"direction":"left","amount":"small","yawDeltaDegrees":-8.0,"shortLabel":"往左移","isAligned":false},"hardware":{"mode":"autoWithBias"}}"#,
+            // Round 3: opposite right + defect + zoomOut ping-pong
+            #"{"defects":["边缘太乱"],"compositionScore":72,"reasonShort":"避开边缘杂物","sceneType":"window_street","tip":"往右移","guidance":{"direction":"right","amount":"small","yawDeltaDegrees":8.0,"shortLabel":"往右移","isAligned":false},"hardware":{"mode":"autoWithBias"}}"#
+        ]
+
+        let (client, _) = makeMockClient { request, _ in
+            let idx = min(callIndex.get(), responses.count - 1)
+            callIndex.set(idx + 1)
+            return try Self.makeChatCompletionResponse(content: responses[idx], url: request.url!)
+        }
+
+        let t0 = Date(timeIntervalSince1970: 1_735_900_000)
+        let clock = LockedBox<Date>(t0)
+        let coordinator = DirectorRequestCoordinator(client: client, nowProvider: { clock.get() })
+        let img = try makeSyntheticPNGData(width: 320, height: 240)
+
+        let d0 = try await coordinator.requestAnalysis(imageData: img, telemetry: .neutral, capabilities: .iPhone18ProMain)
+        XCTAssertEqual(d0.guidance?.isAligned, false)
+
+        for round in 1...3 {
+            clock.set(t0.addingTimeInterval(Double(round) * 1.5))
+            let verified = try await coordinator.verifyAlignment(
+                imageData: img,
+                telemetry: .neutral,
+                capabilities: .iPhone18ProMain,
+                verificationRound: round
+            )
+            XCTAssertFalse(verified.defects.isEmpty, "Round \(round) should keep reported defects")
+            XCTAssertEqual(verified.guidance?.isAligned, false, "Round \(round) MUST NEVER fake-align a flawed frame")
+            XCTAssertNotEqual(verified.guidance?.direction, .holdStill)
+            XCTAssertNotEqual(verified.guidance?.shortLabel, "完美")
+            XCTAssertNotEqual(verified.tip, "完美")
+        }
+
+        // Also prove opposite-zoom cooldown on Round 2/3 with active defects NEVER coerces to "完美"
+        var mem = DirectorSessionMemory()
+        mem.record(
+            decision: DirectorDecision(
+                sceneType: "street",
+                compositionScore: 65,
+                tip: "切2倍更干净",
+                hardware: HardwareControlCommand(mode: .autoWithBias, zoomFactor: 2.0),
+                guidance: SpatialGuidance(direction: .zoomIn, amount: .medium, shortLabel: "切2倍更干净", isAligned: false, recommendedZoomFactor: 2.0),
+                defects: ["边缘杂物"]
+            ),
+            now: t0
+        )
+        let zoomOutFlawed = DirectorDecision(
+            sceneType: "street",
+            compositionScore: 68,
+            tip: "换广角",
+            hardware: HardwareControlCommand(mode: .autoWithBias, zoomFactor: 0.5),
+            guidance: SpatialGuidance(direction: .zoomOut, amount: .small, shortLabel: "换广角", isAligned: false, recommendedZoomFactor: 0.5),
+            defects: ["太挤了"]
+        )
+        for round in [1, 2, 3] {
+            let res = mem.stabilize(decision: zoomOutFlawed, now: t0.addingTimeInterval(2.0), verificationRound: round)
+            XCTAssertNil(res.hardware.zoomFactor)
+            XCTAssertEqual(res.guidance?.direction, .back)
+            XCTAssertEqual(res.guidance?.isAligned, false)
+            XCTAssertNotEqual(res.guidance?.shortLabel, "完美")
+        }
+    }
+
+    func testPreSizedJPEGPassthroughSkipsRedundantReencodingAndDefaultDirectorTimeout() async throws {
+        // 1) Default directorTimeout must be 6.5s for fast LTE fail-fast
+        XCTAssertEqual(DeepSeekConfiguration().directorTimeout, 6.5, accuracy: 0.0001)
+
+        // 2) Pre-encoded upright <=512px JPEG passes through byte-for-byte without re-encoding
+        let png = try makeSyntheticPNGData(width: 800, height: 400)
+        let preEncoded = try ImageEncoder.encode(imageData: png, preset: .viewfinder)
+        XCTAssertEqual(preEncoded.width, 512)
+        XCTAssertEqual(preEncoded.height, 256)
+
+        let passthrough = try ImageEncoder.encodeOrPassthroughJPEG(imageData: preEncoded.jpegData, preset: .viewfinder)
+        XCTAssertEqual(passthrough.jpegData, preEncoded.jpegData, "Pre-sized upright JPEG should pass through byte-for-byte")
+        XCTAssertEqual(passthrough.width, 512)
+        XCTAssertEqual(passthrough.height, 256)
+        XCTAssertEqual(passthrough.dataURI, preEncoded.dataURI)
+
+        // Verify DeepSeekClient.analyzeViewfinder transmits the exact passthrough JPEG bytes
+        let capturedImageURI = LockedBox<String?>(nil)
+        let (client, _) = makeMockClient { request, body in
+            if let decoded = try? JSONDecoder().decode(DeepSeekChatRequest.self, from: body),
+               case .parts(let parts) = decoded.messages.last?.content {
+                for part in parts {
+                    if case .imageURL(let imgURL) = part {
+                        capturedImageURI.set(imgURL.url)
+                    }
+                }
+            }
+            return try Self.makeChatCompletionResponse(
+                content: #"{"defects":[],"compositionScore":90,"reasonShort":"干净了，正好拍","sceneType":"landscape","tip":"完美","guidance":{"direction":"holdStill","amount":"none","shortLabel":"完美","isAligned":true},"hardware":{"mode":"autoWithBias"}}"#,
+                url: request.url!
+            )
+        }
+        _ = try await client.analyzeViewfinder(
+            imageData: preEncoded.jpegData,
+            telemetry: .neutral,
+            capabilities: .iPhone16Main,
+            userIntent: nil
+        )
+        XCTAssertEqual(capturedImageURI.get(), preEncoded.dataURI)
+
+        // 3) Oversized JPEG (>512px) MUST still be downscaled (NOT passed through blindly!)
+        let largeJPEG = try ImageEncoder.encode(imageData: try makeSyntheticPNGData(width: 1200, height: 600), maxEdge: 1200, jpegQuality: 0.75)
+        XCTAssertEqual(largeJPEG.width, 1200)
+        let resized = try ImageEncoder.encodeOrPassthroughJPEG(imageData: largeJPEG.jpegData, preset: .viewfinder)
+        XCTAssertEqual(resized.width, 512)
+        XCTAssertEqual(resized.height, 256)
+        XCTAssertNotEqual(resized.jpegData, largeJPEG.jpegData)
     }
 }

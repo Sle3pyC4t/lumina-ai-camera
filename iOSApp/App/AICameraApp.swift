@@ -14,11 +14,12 @@ import SwiftUI
 public struct AICameraApp: App {
     @StateObject private var settings: AppSettings
     @StateObject private var cameraEngine: CameraEngine
-    @StateObject private var motionTracker: MotionGuidanceTracker
     @StateObject private var persistenceStore: LuminaPersistenceStore
     @StateObject private var speechRecognizer: SpeechCommandRecognizer
     @StateObject private var updateChecker: AppUpdateChecker
 
+    // Plain `let` (NOT @StateObject!) so 20–60Hz MotionGuidanceTracker ticks NEVER re-evaluate AICameraApp.body!
+    private let motionTracker: MotionGuidanceTracker
     private let deepSeekClient: DeepSeekClient
     private let directorCoordinator: DirectorRequestCoordinator
     private let photoExporter: PhotoExportActor
@@ -35,11 +36,11 @@ public struct AICameraApp: App {
 
         _settings = StateObject(wrappedValue: appSettings)
         _cameraEngine = StateObject(wrappedValue: engine)
-        _motionTracker = StateObject(wrappedValue: motion)
         _persistenceStore = StateObject(wrappedValue: store)
         _speechRecognizer = StateObject(wrappedValue: speech)
         _updateChecker = StateObject(wrappedValue: updater)
 
+        self.motionTracker = motion
         self.deepSeekClient = client
         self.directorCoordinator = coordinator
         self.photoExporter = .shared

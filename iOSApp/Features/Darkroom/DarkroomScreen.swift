@@ -18,6 +18,9 @@ public struct DarkroomSessionInput: Identifiable, @unchecked Sendable {
     public let virtualApertureBlurRadius: Double
     public let initialRecipe: ColorRecipe
     public let initialChatHistory: [ChatTurnDTO]
+    /// Optional in-flight PhotoKit save task started right after shutter so Darkroom opens in <16ms
+    /// and attaches the resulting `phAssetLocalID` asynchronously (zero open freeze, zero duplicate saves).
+    public let pendingAssetSaveTask: Task<String?, Never>?
 
     public init(
         id: UUID = UUID(),
@@ -30,7 +33,8 @@ public struct DarkroomSessionInput: Identifiable, @unchecked Sendable {
         depthDataImage: CIImage? = nil,
         virtualApertureBlurRadius: Double = 0.0,
         initialRecipe: ColorRecipe = .identity,
-        initialChatHistory: [ChatTurnDTO] = []
+        initialChatHistory: [ChatTurnDTO] = [],
+        pendingAssetSaveTask: Task<String?, Never>? = nil
     ) {
         self.id = id
         self.phAssetLocalID = phAssetLocalID
@@ -43,12 +47,14 @@ public struct DarkroomSessionInput: Identifiable, @unchecked Sendable {
         self.virtualApertureBlurRadius = virtualApertureBlurRadius
         self.initialRecipe = initialRecipe
         self.initialChatHistory = initialChatHistory
+        self.pendingAssetSaveTask = pendingAssetSaveTask
     }
 
     public static func fromCapturedPhoto(
         _ photo: CapturedPhoto,
         phAssetLocalID: String? = nil,
-        existingProject: PhotoProjectDTO? = nil
+        existingProject: PhotoProjectDTO? = nil,
+        pendingAssetSaveTask: Task<String?, Never>? = nil
     ) -> DarkroomSessionInput {
         DarkroomSessionInput(
             id: photo.id,
@@ -61,7 +67,8 @@ public struct DarkroomSessionInput: Identifiable, @unchecked Sendable {
             depthDataImage: photo.depthDataImage,
             virtualApertureBlurRadius: photo.virtualApertureBlurRadius,
             initialRecipe: existingProject?.currentRecipe ?? photo.appliedRecipe,
-            initialChatHistory: existingProject?.chatHistory ?? []
+            initialChatHistory: existingProject?.chatHistory ?? [],
+            pendingAssetSaveTask: pendingAssetSaveTask
         )
     }
 
@@ -367,7 +374,9 @@ public struct DarkroomScreen: View {
                 Text("请在系统「设置 → Lumina」中开启麦克风和语音识别权限。")
             }
             .task(id: input.id) {
+                async let attachTask: Void = attachPendingAssetLocalIDIfNeeded()
                 await loadInitialImagesAndMasks()
+                _ = await attachTask
             }
             .onChange(of: activeRecipe) { _, _ in
                 if scenePhase == .active {
@@ -1376,7 +1385,25 @@ public struct DarkroomScreen: View {
         persistProjectSnapshot()
     }
 
+    private func attachPendingAssetLocalIDIfNeeded() async {
+        guard (activeAssetLocalID == nil || activeAssetLocalID?.isEmpty == true),
+              let saveTask = input.pendingAssetSaveTask else {
+            return
+        }
+        if let resolvedID = await saveTask.value, !resolvedID.isEmpty {
+            activeAssetLocalID = resolvedID
+        }
+    }
+
     private func exportNonDestructive() async {
+        // Ensure any in-flight shutter save finishes before deciding whether to save a new original
+        if (activeAssetLocalID == nil || activeAssetLocalID?.isEmpty == true),
+           let saveTask = input.pendingAssetSaveTask {
+            if let resolvedID = await saveTask.value, !resolvedID.isEmpty {
+                activeAssetLocalID = resolvedID
+            }
+        }
+
         // Short-circuit unmodified originals already persisted in Apple Photos (avoids lossy 48MP re-encode!)
         if activeRecipe.isIdentity, let existingID = activeAssetLocalID, !existingID.isEmpty, recipeHistory.isEmpty {
             showToast("✓ 已保存原图在相册")

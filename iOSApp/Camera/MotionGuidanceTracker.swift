@@ -6,12 +6,52 @@ import Foundation
 import LuminaCore
 import UIKit
 
-/// Snapshot of gimbal-lock-free rear-camera orientation captured at the exact instant
+// MARK: - Isolated 0Hz-Idle Auxiliary Observable Models (Zero 60Hz Viewfinder Churn)
+
+/// Lightweight 0Hz-idle observable publishing discrete physical gravity orientation (`0°`, `+90°`, `-90°`)
+/// derived directly from `CMDeviceMotion.gravity` via `LuminaCore.PhysicalOrientationDetector`.
+///
+/// 100% immune to iOS Portrait Orientation Lock and emits `objectWillChange` ONLY on real 90°
+/// physical rotations after `0.25s` dwell — zero idle SwiftUI diffing!
+@MainActor
+public final class DeviceOrientationModel: ObservableObject {
+    @Published public private(set) var physicalOrientation: CameraInterfaceOrientation
+    @Published public private(set) var rotationAngleDegrees: Double
+
+    public init(initialOrientation: CameraInterfaceOrientation = .portrait) {
+        self.physicalOrientation = initialOrientation
+        self.rotationAngleDegrees = initialOrientation.uiRotationDegrees
+    }
+
+    public func update(_ orientation: CameraInterfaceOrientation) {
+        guard orientation != physicalOrientation else { return }
+        physicalOrientation = orientation
+        rotationAngleDegrees = orientation.uiRotationDegrees
+    }
+}
+
+/// Minimal ~0Hz observable carrying ONLY the emerald shutter lock-in boolean (`isAligned`),
+/// allowing the Shutter button halo to observe lock-in state without subscribing to 60Hz motion ticks.
+@MainActor
+public final class AlignmentBadgeModel: ObservableObject {
+    @Published public private(set) var isAligned: Bool = false
+
+    public init() {}
+
+    public func update(isAligned: Bool) {
+        guard self.isAligned != isAligned else { return }
+        self.isAligned = isAligned
+    }
+}
+
+// MARK: - MotionAttitudeSnapshot
+
+/// Snapshot of gimbal-lock-free camera orientation captured at the exact instant
 /// a viewfinder frame is sent to DeepSeek AI Director.
 public struct MotionAttitudeSnapshot: Equatable, Sendable {
     /// Camera tilt up/down in degrees (`0°` = horizontal level, `+` = tilted up, `-` = tilted down).
     public let pitchDegrees: Double
-    /// Portrait horizon roll in degrees (`0°` = upright level, `+` = clockwise, `-` = counter-clockwise).
+    /// Horizon roll in degrees (`0°` = upright level, `+` = clockwise, `-` = counter-clockwise).
     public let rollDegrees: Double
     /// Horizontal pan heading in degrees (`+` = panned right / CW from above, `-` = panned left / CCW).
     public let yawDegrees: Double
@@ -61,24 +101,36 @@ public struct MotionAttitudeSnapshot: Equatable, Sendable {
     }
 }
 
-/// Real-time 60Hz gimbal-lock-free motion & haptic lock-in tracker bridging one-shot AI `SpatialGuidance`
-/// to calm, non-flickering viewfinder visual cues, target reticle alignment, and offline horizon level.
+// MARK: - MotionGuidanceTracker (V2.3 Zero-Lag Adaptive Cadence + Gravity Rotation + Auto-Steady)
+
+/// Real-time gimbal-lock-free motion, Portrait-Lock-immune gravity orientation, hands-free
+/// steady-hold auto trigger, and CoreHaptics lock-in tracker.
 ///
-/// Architecture (V2.1 gimbal-lock elimination):
-/// - Projects the rear camera optical axis directly through `CMDeviceMotion.attitude.rotationMatrix`
-///   via `LuminaCore.MotionMath.extractPortraitOrientation(rotationMatrix:gravity:)` — completely
-///   eliminating Euler `attitude.yaw` gimbal lock at upright portrait `pitch ≈ 90°`.
-/// - Delegates all alignment math, human-friendly sweet-spot (`3.8°`/`6.0°`), roll anti-hijack gating,
-///   `0.60s` direction-hold hysteresis, `+2.5°` axis-switch margin, and `15s` auto-expire to
-///   `LuminaCore.GuidanceStateMachine`.
-/// - Uses `CMMotionManager.startDeviceMotionUpdates` (zero iOS privacy prompts) and `CoreHaptics`
-///   double-detent lock-in feedback.
+/// V2.3 Zero-Lag Architecture:
+/// - **Adaptive Cadence**: Runs `CMMotionManager` at **20Hz** when idle (`!hasActiveGuidance`) and
+///   bumps seamlessly to **60Hz** ONLY while active AI guidance is guiding the user on screen.
+/// - **Deadband & `!=`-Guarded Publishing**: Eliminates idle `objectWillChange` blasts (`0.2°` deadband
+///   on `horizonRollDegrees`, stops publishing roll when phone is outside `±12°` and not guiding).
+/// - **Isolated 0Hz Models**: Exposes `orientationModel: DeviceOrientationModel` (for UI rotation) and
+///   `alignmentBadgeModel: AlignmentBadgeModel` (for Shutter halo) so root `ViewfinderScreen` NEVER
+///   needs to observe `MotionGuidanceTracker` directly.
+/// - **Portrait-Lock-Immune Gravity Rotation**: Uses `LuminaCore.PhysicalOrientationDetector` directly on
+///   `CMDeviceMotion.gravity` and forwards transitions automatically to `CameraEngine.updatePhysicalOrientation(_:)`.
+/// - **Hands-Free Auto-Steady Trigger**: Integrates `LuminaCore.SteadyHoldDetector` (`0.55s` steady upright
+///   trigger, silent while swinging, re-arms on `recordShotCaptured()` or `>= 22°` scene turn).
 @MainActor
 public final class MotionGuidanceTracker: ObservableObject {
 
-    // MARK: - Published 60Hz HUD State
+    // MARK: - Isolated 0Hz-Idle Auxiliary Models
 
-    /// True while `CMMotionManager` is actively streaming 60Hz updates.
+    /// 0Hz-idle physical gravity orientation model (`0°` / `+90°` / `-90°`) for UI rotation animations.
+    public let orientationModel: DeviceOrientationModel
+    /// ~0Hz alignment lock-in badge model for the Shutter button halo.
+    public let alignmentBadgeModel: AlignmentBadgeModel
+
+    // MARK: - Published Guidance & Horizon HUD State (Observe ONLY in Dedicated Leaf Views!)
+
+    /// True while `CMMotionManager` is actively streaming updates.
     @Published public private(set) var isTrackingActive: Bool = false
     /// Atomic alignment state emitted by `GuidanceStateMachine` (arrow, label, dot, and style never diverge).
     @Published public private(set) var alignmentState: GuidanceAlignmentState = .idle
@@ -86,9 +138,9 @@ public final class MotionGuidanceTracker: ObservableObject {
     @Published public private(set) var activeVisualStyle: GuidanceVisualStyle = .none
     /// True when an active AI `SpatialGuidance` target is currently being tracked on screen.
     @Published public private(set) var hasActiveGuidance: Bool = false
-    /// True while user has reached the sweet spot and a Verify-on-Align AI frame check is in flight (~0.6s).
+    /// True while user has reached the sweet spot and a Verify-on-Align AI frame check is in flight.
     @Published public private(set) var isAwaitingVerification: Bool = false
-    /// Short plain-Chinese reason explaining *why* AI is guiding (e.g., `"避开左侧窗框"` / `"窗框已避开"`).
+    /// Short plain-Chinese reason explaining *why* AI is guiding (e.g., `"避开左侧窗框"`).
     @Published public private(set) var liveReasonShort: String? = nil
     /// Recommended optical zoom factor when AI suggests `.zoomIn` / `.zoomOut` (e.g., `2.0`).
     @Published public private(set) var recommendedZoomFactor: Double? = nil
@@ -102,43 +154,51 @@ public final class MotionGuidanceTracker: ObservableObject {
 
     /// Live movement direction updated atomically with `0.60s` anti-flicker hold hysteresis.
     @Published public private(set) var liveDirection: MoveDirection = .holdStill
-    /// Live movement magnitude updated at 60Hz.
+    /// Live movement magnitude updated dynamically.
     @Published public private(set) var liveAmount: MoveAmount = .none
     /// Concise 2–4 Chinese char cue (`往左移`, `蹲低点`, `凑近点`, `拿正一点`, `完美`).
     @Published public private(set) var liveShortLabel: String = MoveDirection.holdStill.defaultShortLabel
     /// Alignment progress (`0.0 ... 1.0`, `1.0` = dead center inside sweet spot).
     @Published public private(set) var alignmentProgress: Double = 0.0
-    /// True when user has entered and dwelled inside the target sweet spot (emerald lock-in state).
+    /// True when user has entered and verified inside the target sweet spot (emerald lock-in state).
     @Published public private(set) var isAligned: Bool = false
 
-    /// Continuous offline portrait horizon tilt in degrees (`-45...45`, `0°` = perfectly level).
+    /// Continuous offline horizon tilt in degrees (`-45...45`, `0°` = perfectly level; `0.2°` deadband).
     @Published public private(set) var horizonRollDegrees: Double = 0.0
     /// True when offline horizon tilt is crisp-level (`<= 1.5°`, with hysteresis to `2.2°`).
     @Published public private(set) var isHorizonLevel: Bool = false
     /// True when device is upright (not pointed straight down/up) and within `±12°` of level.
     @Published public private(set) var isWithinHorizonIndicatorRange: Bool = false
 
-    /// Enables or mutes lock-in haptic taps.
-    @Published public var hapticsEnabled: Bool = true
+    // MARK: - Non-Published Configuration Properties (Zero SwiftUI Diff Churn)
 
-    /// Active UI interface orientation (`portrait` / `landscapeLeft` / `landscapeRight`) driving
-    /// exact landscape horizon level, directional arrows, and reticle alignment.
-    @Published public var interfaceOrientation: CameraInterfaceOrientation = .portrait {
+    /// Enables or mutes lock-in haptic taps.
+    public var hapticsEnabled: Bool = true
+
+    /// Enables hands-free `SteadyHoldDetector` auto-trigger when holding phone steady upright for `0.55s`.
+    public var isAutoSteadyEnabled: Bool = true {
         didSet {
-            guard interfaceOrientation != oldValue else { return }
-            orientationLock.lock()
-            protectedInterfaceOrientation = interfaceOrientation
-            orientationLock.unlock()
-            // Snap horizon smoothing cleanly on 90° rotation and clear any stale cross-orientation AI target.
-            hasHorizonSample = false
-            if stateMachine.hasActiveGuidance {
-                clearGuidance()
+            if !isAutoSteadyEnabled {
+                steadyHoldDetector.reset()
             }
         }
     }
 
-    /// True when the front-facing selfie camera is active so pitch, yaw, and roll signs match the mirrored preview (#109 P0-4).
-    @Published public var isFrontCamera: Bool = false {
+    /// Current discrete physical orientation (mirrors `orientationModel.physicalOrientation`).
+    public var interfaceOrientation: CameraInterfaceOrientation {
+        get { orientationModel.physicalOrientation }
+        set {
+            guard newValue != orientationModel.physicalOrientation else { return }
+            orientationLock.lock()
+            protectedInterfaceOrientation = newValue
+            physicalOrientationDetector.reset(to: newValue)
+            orientationLock.unlock()
+            applyPhysicalOrientationChangeOnMain(newValue)
+        }
+    }
+
+    /// True when the front-facing selfie camera is active so pitch, yaw, and roll signs match the mirrored preview.
+    public var isFrontCamera: Bool = false {
         didSet {
             guard isFrontCamera != oldValue else { return }
             orientationLock.lock()
@@ -146,19 +206,32 @@ public final class MotionGuidanceTracker: ObservableObject {
             orientationLock.unlock()
             hasHorizonSample = false
             hasReliableHeading = false
+            steadyHoldDetector.reset()
             if stateMachine.hasActiveGuidance {
                 clearGuidance()
             }
         }
     }
 
-    /// Invoked on `@MainActor` the instant the user enters and dwells inside the target sweet spot
-    /// when `requiresVisualVerification` is enabled, prompting the viewfinder to capture a fresh
-    /// verification frame for AI confirmation.
+    // MARK: - Event Callbacks
+
+    /// Invoked on `@MainActor` the instant the user settles inside the target sweet spot (`0.25s` dwell)
+    /// when `requiresVisualVerification` is enabled, prompting the viewfinder to verify the new frame with AI.
     public var onReadyForVisualVerification: (() -> Void)?
 
-    // MARK: - Private Motion, State Machine & Haptics
+    /// Invoked on `@MainActor` when `SteadyHoldDetector` confirms the user held the phone steady upright
+    /// for `>= 0.55s` on a fresh scene (hands-free automatic AI guidance trigger).
+    public var onAutoSteadyTrigger: (() -> Void)?
 
+    /// Optional callback fired whenever physical gravity orientation switches cleanly (`.portrait` / `.landscapeRight` / `.landscapeLeft`).
+    public var onPhysicalOrientationChanged: ((CameraInterfaceOrientation) -> Void)?
+
+    // MARK: - Private Motion, State Machines & Haptics
+
+    private static let idleUpdateInterval: TimeInterval = 1.0 / 20.0
+    private static let activeGuidanceUpdateInterval: TimeInterval = 1.0 / 60.0
+    private static let horizonPublishDeadbandDegrees: Double = 0.20
+    private static let reticlePublishDeadband: Double = 0.008
     private static let hapticCooldownSeconds: TimeInterval = 0.9
 
     private nonisolated(unsafe) let motionManager = CMMotionManager()
@@ -171,9 +244,15 @@ public final class MotionGuidanceTracker: ObservableObject {
     }()
 
     private var stateMachine: GuidanceStateMachine
+    private var steadyHoldDetector: SteadyHoldDetector
+    private var isBusyAnalyzing: Bool = false
+    private weak var attachedCameraEngine: CameraEngine?
+
     private let orientationLock = NSLock()
+    private nonisolated(unsafe) var physicalOrientationDetector = PhysicalOrientationDetector()
     private nonisolated(unsafe) var protectedInterfaceOrientation: CameraInterfaceOrientation = .portrait
     private nonisolated(unsafe) var protectedIsFrontCamera: Bool = false
+
     private var latestOrientation: PortraitCameraOrientation?
     private var lastReliableHeadingDegrees: Double = 0.0
     private var hasReliableHeading: Bool = false
@@ -187,10 +266,16 @@ public final class MotionGuidanceTracker: ObservableObject {
 
     public init(
         hapticsEnabled: Bool = true,
-        configuration: GuidanceStateMachine.Configuration = .default
+        configuration: GuidanceStateMachine.Configuration = .default,
+        steadyConfiguration: SteadyHoldDetector.Configuration = .default,
+        orientationModel: DeviceOrientationModel? = nil,
+        alignmentBadgeModel: AlignmentBadgeModel? = nil
     ) {
         self.hapticsEnabled = hapticsEnabled
         self.stateMachine = GuidanceStateMachine(configuration: configuration)
+        self.steadyHoldDetector = SteadyHoldDetector(configuration: steadyConfiguration)
+        self.orientationModel = orientationModel ?? DeviceOrientationModel()
+        self.alignmentBadgeModel = alignmentBadgeModel ?? AlignmentBadgeModel()
         prepareHapticEngine()
     }
 
@@ -199,32 +284,54 @@ public final class MotionGuidanceTracker: ObservableObject {
         hapticEngine?.stop(completionHandler: nil)
     }
 
-    /// Starts 60Hz `CMMotionManager` sensor fusion (zero system permission prompts).
+    /// Binds `CameraEngine` weakly so discrete gravity orientation changes forward automatically
+    /// to `CameraEngine.updatePhysicalOrientation(_:)` without root SwiftUI plumbing.
+    public func attach(cameraEngine: CameraEngine) {
+        attachedCameraEngine = cameraEngine
+        cameraEngine.updatePhysicalOrientation(orientationModel.physicalOrientation)
+    }
+
+    /// Starts adaptive-cadence `CMMotionManager` sensor fusion (20Hz idle, 60Hz while guiding; zero privacy prompts).
     public func start() {
         guard motionManager.isDeviceMotionAvailable else { return }
-        guard !motionManager.isDeviceMotionActive else {
-            isTrackingActive = true
+        if motionManager.isDeviceMotionActive {
+            syncMotionUpdateInterval()
+            if !isTrackingActive {
+                isTrackingActive = true
+            }
             return
         }
 
-        motionManager.deviceMotionUpdateInterval = 1.0 / 60.0
+        syncMotionUpdateInterval()
         motionManager.startDeviceMotionUpdates(
             using: .xArbitraryZVertical,
             to: motionQueue
         ) { [weak self] motion, _ in
             guard let self = self, let motion = motion else { return }
-            let (activeInterface, frontCamera) = self.currentSensorContextSnapshot()
+            let timestamp = ProcessInfo.processInfo.systemUptime
+            let g = motion.gravity
+            let gravity = GravityVector3(x: g.x, y: g.y, z: g.z)
+            let (detectedOrientation, frontCamera) = self.updatePhysicalOrientationOnMotionQueue(
+                gravity: gravity,
+                now: timestamp
+            )
             let rawOrientation = Self.extractOrientation(
                 from: motion,
-                interfaceOrientation: activeInterface,
+                gravity: gravity,
+                interfaceOrientation: detectedOrientation,
                 isFrontCamera: frontCamera
             )
-            let timestamp = ProcessInfo.processInfo.systemUptime
             Task { @MainActor [weak self] in
-                self?.processOrientationSample(rawOrientation, at: timestamp)
+                self?.processOrientationSample(
+                    rawOrientation,
+                    physicalOrientation: detectedOrientation,
+                    at: timestamp
+                )
             }
         }
-        isTrackingActive = true
+        if !isTrackingActive {
+            isTrackingActive = true
+        }
         restartHapticEngineIfNeeded()
     }
 
@@ -233,13 +340,42 @@ public final class MotionGuidanceTracker: ObservableObject {
         if motionManager.isDeviceMotionActive {
             motionManager.stopDeviceMotionUpdates()
         }
-        isTrackingActive = false
+        if isTrackingActive {
+            isTrackingActive = false
+        }
+        steadyHoldDetector.reset()
         hapticEngine?.stop(completionHandler: nil)
+    }
+
+    // MARK: - Steady-Hold Auto-Trigger Coordination
+
+    /// Informs `SteadyHoldDetector` whether an AI Director request is currently in flight.
+    public func notifyBusyAnalyzing(_ busy: Bool) {
+        let wasBusy = isBusyAnalyzing
+        isBusyAnalyzing = busy
+        let now = ProcessInfo.processInfo.systemUptime
+        if busy && !wasBusy, let current = latestOrientation {
+            steadyHoldDetector.markTriggered(at: current, now: now)
+        }
+    }
+
+    /// Resets scene lock immediately after shutter capture so holding steady `0.55s` triggers fresh AI analysis.
+    public func recordShotCaptured() {
+        let now = ProcessInfo.processInfo.systemUptime
+        steadyHoldDetector.markShotCaptured(now: now)
+    }
+
+    /// Clears active guidance due to user `✕` dismissal and applies scene cooldown so the app never nags immediately.
+    public func dismissGuidanceByUser() {
+        if let current = latestOrientation {
+            steadyHoldDetector.markDismissed(at: current, now: ProcessInfo.processInfo.systemUptime)
+        }
+        clearGuidance()
     }
 
     // MARK: - Anchor & Guidance Target API
 
-    /// Captures the current gimbal-lock-free portrait orientation right when a frame is sent to AI Director.
+    /// Captures the current gimbal-lock-free orientation right when a frame is sent to AI Director.
     public func snapshotAnchorAttitude() -> MotionAttitudeSnapshot? {
         if let latest = latestOrientation {
             return MotionAttitudeSnapshot(
@@ -249,9 +385,12 @@ public final class MotionGuidanceTracker: ObservableObject {
         }
         if let motion = motionManager.deviceMotion {
             let (activeInterface, frontCamera) = currentSensorContextSnapshot()
+            let g = motion.gravity
+            let gravity = GravityVector3(x: g.x, y: g.y, z: g.z)
             let stabilized = stabilizeHeading(
                 Self.extractOrientation(
                     from: motion,
+                    gravity: gravity,
                     interfaceOrientation: activeInterface,
                     isFrontCamera: frontCamera
                 )
@@ -267,7 +406,7 @@ public final class MotionGuidanceTracker: ObservableObject {
 
     /// Computes the maximum angular drift in degrees (`max(|Δyaw|, |Δpitch|, |Δroll|)`) between
     /// `anchor` (captured when a frame was dispatched to AI) and the latest live sensor orientation,
-    /// allowing the viewfinder to discard stale responses when the phone moved `>28°` over LTE (#111 Gate 2 #3).
+    /// allowing the viewfinder to discard stale responses when the phone moved `>28°` over LTE.
     public func angularDriftDegrees(from anchor: MotionAttitudeSnapshot) -> Double {
         guard let current = latestOrientation else { return 0.0 }
         let dYaw = abs(MotionMath.shortestAngleDeltaDegrees(from: anchor.yawDegrees, to: current.headingDegrees))
@@ -277,15 +416,7 @@ public final class MotionGuidanceTracker: ObservableObject {
     }
 
     /// Installs a new AI `SpatialGuidance` target relative to the frame capture `anchor` attitude
-    /// and begins driving calm, anti-flicker 60fps alignment cues.
-    ///
-    /// - Parameters:
-    ///   - guidance: Spatial instruction from DeepSeek Director (passing `nil` clears active guidance).
-    ///   - anchor: Orientation snapshot captured at the moment the frame was grabbed.
-    ///   - zoomFactor: Active display zoom factor (used for point-to-angle projection if needed).
-    ///   - reasonShort: Concise plain-Chinese reason (e.g. `"避开左侧窗框"`) shown under the action cue.
-    ///   - requiresVisualVerification: When `true` (default for non-aligned cues), entering the sweet spot
-    ///     triggers a light single tick + `onReadyForVisualVerification` instead of immediately declaring `"完美"`.
+    /// and begins driving calm, anti-flicker alignment cues (bumping motion cadence to 60Hz).
     public func applyGuidance(
         _ guidance: SpatialGuidance?,
         anchor: MotionAttitudeSnapshot?,
@@ -299,15 +430,24 @@ public final class MotionGuidanceTracker: ObservableObject {
         }
 
         let trimmedReason = reasonShort?.trimmingCharacters(in: .whitespacesAndNewlines)
-        liveReasonShort = (trimmedReason?.isEmpty == false) ? trimmedReason : nil
-        recommendedZoomFactor = guidance.recommendedZoomFactor
-        isAwaitingVerification = false
+        let nextReason = (trimmedReason?.isEmpty == false) ? trimmedReason : nil
+        if liveReasonShort != nextReason {
+            liveReasonShort = nextReason
+        }
+        if recommendedZoomFactor != guidance.recommendedZoomFactor {
+            recommendedZoomFactor = guidance.recommendedZoomFactor
+        }
+        if isAwaitingVerification {
+            isAwaitingVerification = false
+        }
 
         let now = ProcessInfo.processInfo.systemUptime
         let anchorOrientation = anchor?.portraitOrientation
             ?? latestOrientation
             ?? PortraitCameraOrientation(pitchDegrees: 0, rollDegrees: 0, headingDegrees: 0)
         let currentOrientation = latestOrientation ?? anchorOrientation
+
+        steadyHoldDetector.markTriggered(at: currentOrientation, now: now)
 
         let nextState = stateMachine.setTarget(
             guidance,
@@ -317,41 +457,81 @@ public final class MotionGuidanceTracker: ObservableObject {
             now: now,
             requiresVisualVerification: requiresVisualVerification
         )
+        syncMotionUpdateInterval()
         publishAlignmentState(nextState)
     }
 
-    /// Confirms AI visual verification passed (or timed out safely after 2.5s): clears verification state,
-    /// snaps to emerald lock-in (`isAligned = true`), updates optional reason, and fires celebratory double-detent haptic.
+    /// Confirms AI visual verification explicitly passed (`GuidanceStateMachine.shouldAcceptVerificationPass`):
+    /// clears verification wait, snaps to emerald lock-in (`isAligned = true`), and fires double-detent haptic.
     public func confirmVerificationAligned(
         reasonShort: String? = nil,
         shortLabel: String = "完美"
     ) {
-        isAwaitingVerification = false
-        if let reason = reasonShort?.trimmingCharacters(in: .whitespacesAndNewlines), !reason.isEmpty {
-            liveReasonShort = reason
+        if isAwaitingVerification {
+            isAwaitingVerification = false
         }
-        recommendedZoomFactor = nil
+        if let reason = reasonShort?.trimmingCharacters(in: .whitespacesAndNewlines), !reason.isEmpty {
+            if liveReasonShort != reason {
+                liveReasonShort = reason
+            }
+        }
+        if recommendedZoomFactor != nil {
+            recommendedZoomFactor = nil
+        }
 
-        let nextState = stateMachine.confirmVisualVerificationAligned(shortLabel: shortLabel)
+        let nextState = stateMachine.confirmVisualVerificationAligned(
+            shortLabel: shortLabel,
+            now: ProcessInfo.processInfo.systemUptime
+        )
         publishAlignmentState(nextState)
     }
 
-    /// Clears pending visual verification state cleanly (e.g., on network failure or before applying a follow-up adjustment) (#112 P0-A).
+    /// Clears pending visual verification state cleanly without forging green alignment.
     public func clearVerificationPending() {
-        isAwaitingVerification = false
+        if isAwaitingVerification {
+            isAwaitingVerification = false
+        }
         stateMachine.cancelVisualVerification()
     }
 
-    /// Clears active spatial guidance cleanly (after shutter, user `✕` tap, Auto-Guide OFF, or 15s auto-expire).
+    /// Clears active spatial guidance cleanly and drops `CMMotionManager` back down to 20Hz idle cadence.
     public func clearGuidance() {
-        isAwaitingVerification = false
-        liveReasonShort = nil
-        recommendedZoomFactor = nil
+        if isAwaitingVerification {
+            isAwaitingVerification = false
+        }
+        if liveReasonShort != nil {
+            liveReasonShort = nil
+        }
+        if recommendedZoomFactor != nil {
+            recommendedZoomFactor = nil
+        }
         stateMachine.clear()
+        syncMotionUpdateInterval()
         publishAlignmentState(.idle)
     }
 
-    // MARK: - 60Hz Sensor Fusion -> Gimbal-Lock-Free MotionMath
+    // MARK: - Adaptive Cadence & Gravity Sensor Fusion
+
+    private func syncMotionUpdateInterval() {
+        let desired = stateMachine.hasActiveGuidance
+            ? Self.activeGuidanceUpdateInterval
+            : Self.idleUpdateInterval
+        if abs(motionManager.deviceMotionUpdateInterval - desired) > 1e-4 {
+            motionManager.deviceMotionUpdateInterval = desired
+        }
+    }
+
+    private nonisolated func updatePhysicalOrientationOnMotionQueue(
+        gravity: GravityVector3,
+        now: Double
+    ) -> (CameraInterfaceOrientation, Bool) {
+        orientationLock.lock()
+        let detected = physicalOrientationDetector.update(gravity: gravity, now: now)
+        protectedInterfaceOrientation = detected
+        let front = protectedIsFrontCamera
+        orientationLock.unlock()
+        return (detected, front)
+    }
 
     private nonisolated func currentSensorContextSnapshot() -> (CameraInterfaceOrientation, Bool) {
         orientationLock.lock()
@@ -361,6 +541,7 @@ public final class MotionGuidanceTracker: ObservableObject {
 
     private nonisolated static func extractOrientation(
         from motion: CMDeviceMotion,
+        gravity: GravityVector3,
         interfaceOrientation: CameraInterfaceOrientation,
         isFrontCamera: Bool
     ) -> PortraitCameraOrientation {
@@ -370,14 +551,27 @@ public final class MotionGuidanceTracker: ObservableObject {
             m21: rm.m21, m22: rm.m22, m23: rm.m23,
             m31: rm.m31, m32: rm.m32, m33: rm.m33
         )
-        let g = motion.gravity
-        let gravity = GravityVector3(x: g.x, y: g.y, z: g.z)
         return MotionMath.extractOrientation(
             rotationMatrix: matrix,
             gravity: gravity,
             interfaceOrientation: interfaceOrientation,
             isFrontCamera: isFrontCamera
         )
+    }
+
+    private func applyPhysicalOrientationChangeOnMain(_ newOrientation: CameraInterfaceOrientation) {
+        guard newOrientation != orientationModel.physicalOrientation else { return }
+        orientationModel.update(newOrientation)
+        attachedCameraEngine?.updatePhysicalOrientation(newOrientation)
+        onPhysicalOrientationChanged?(newOrientation)
+
+        // Snap horizon smoothing cleanly on 90° rotation, clear stale cross-orientation guidance,
+        // and re-arm SteadyHoldDetector so holding steady 0.55s in the new portrait/landscape framing auto-analyzes.
+        hasHorizonSample = false
+        steadyHoldDetector.reset()
+        if stateMachine.hasActiveGuidance {
+            clearGuidance()
+        }
     }
 
     /// Preserves the last reliable heading whenever the phone points nearly straight up/down (`!isHeadingReliable`).
@@ -402,59 +596,129 @@ public final class MotionGuidanceTracker: ObservableObject {
         )
     }
 
-    private func processOrientationSample(_ rawOrientation: PortraitCameraOrientation, at now: TimeInterval) {
+    private func processOrientationSample(
+        _ rawOrientation: PortraitCameraOrientation,
+        physicalOrientation: CameraInterfaceOrientation,
+        at now: TimeInterval
+    ) {
+        // 1. Propagate discrete 90° physical gravity orientation change (0Hz idle cost).
+        if physicalOrientation != orientationModel.physicalOrientation {
+            applyPhysicalOrientationChangeOnMain(physicalOrientation)
+        }
+
         let orientation = stabilizeHeading(rawOrientation)
         latestOrientation = orientation
 
-        // 1. Offline horizon level smoothing (EMA alpha = 0.25)
+        // 2. Offline horizon level smoothing (EMA alpha = 0.25) with strict != & 0.2° deadband guards.
         if !hasHorizonSample {
             smoothedHorizonRoll = orientation.rollDegrees
             hasHorizonSample = true
         } else {
             smoothedHorizonRoll = smoothedHorizonRoll * 0.75 + orientation.rollDegrees * 0.25
         }
-        horizonRollDegrees = smoothedHorizonRoll
 
         let absHorizon = abs(smoothedHorizonRoll)
-        isWithinHorizonIndicatorRange = orientation.isUprightForHorizon && absHorizon <= 12.0
+        let nextInRange = orientation.isUprightForHorizon && absHorizon <= 12.0
+        let nextHorizonLevel: Bool
         if isHorizonLevel {
-            isHorizonLevel = orientation.isUprightForHorizon && absHorizon <= 2.2
+            nextHorizonLevel = orientation.isUprightForHorizon && absHorizon <= 2.2
         } else {
-            isHorizonLevel = orientation.isUprightForHorizon && absHorizon <= 1.5
+            nextHorizonLevel = orientation.isUprightForHorizon && absHorizon <= 1.5
         }
 
-        // 2. Advance pure-Swift anti-flicker alignment state machine
-        guard stateMachine.hasActiveGuidance else { return }
-        let nextState = stateMachine.update(orientation: orientation, now: now)
-        if nextState.shouldAutoDismiss {
-            clearGuidance()
-            return
+        if isWithinHorizonIndicatorRange != nextInRange {
+            isWithinHorizonIndicatorRange = nextInRange
         }
-        publishAlignmentState(nextState)
+        if isHorizonLevel != nextHorizonLevel {
+            isHorizonLevel = nextHorizonLevel
+        }
+        if (nextInRange || stateMachine.hasActiveGuidance)
+            && abs(horizonRollDegrees - smoothedHorizonRoll) >= Self.horizonPublishDeadbandDegrees {
+            horizonRollDegrees = smoothedHorizonRoll
+        }
+
+        // 3. Advance active alignment state machine (60Hz only when guiding).
+        if stateMachine.hasActiveGuidance {
+            let nextState = stateMachine.update(orientation: orientation, now: now)
+            if nextState.shouldAutoDismiss {
+                clearGuidance()
+            } else {
+                publishAlignmentState(nextState)
+            }
+        }
+
+        // 4. Keep SteadyHoldDetector velocity & cooldown history continuous on every tick;
+        //    only eligible to fire hands-free auto-trigger when idle (!busy && !hasActiveGuidance).
+        let effectivelyBusy = isBusyAnalyzing || isAwaitingVerification || stateMachine.hasActiveGuidance
+        let shouldAutoTrigger = steadyHoldDetector.update(
+            orientation: orientation,
+            now: now,
+            isBusy: effectivelyBusy,
+            isAutoEnabled: isAutoSteadyEnabled
+        )
+        if shouldAutoTrigger {
+            // Mark triggered synchronously before invoking callback so consecutive ticks never double-fire.
+            steadyHoldDetector.markTriggered(at: orientation, now: now)
+            onAutoSteadyTrigger?()
+        }
     }
 
     private func publishAlignmentState(_ state: GuidanceAlignmentState) {
-        alignmentState = state
-        activeVisualStyle = state.visualStyle
-        hasActiveGuidance = state.hasActiveGuidance
-        dotOffsetX = state.dotOffsetX
-        dotOffsetY = state.dotOffsetY
-        rollErrorDegrees = state.rollErrorDegrees
-        liveDirection = state.liveDirection
-        liveAmount = state.liveAmount
-        liveShortLabel = state.liveShortLabel
-        alignmentProgress = state.alignmentProgress
-        isAligned = state.isAligned
+        if alignmentState != state {
+            alignmentState = state
+        }
+        if activeVisualStyle != state.visualStyle {
+            activeVisualStyle = state.visualStyle
+        }
+        if hasActiveGuidance != state.hasActiveGuidance {
+            hasActiveGuidance = state.hasActiveGuidance
+        }
+        if abs(dotOffsetX - state.dotOffsetX) >= Self.reticlePublishDeadband
+            || (state.dotOffsetX == 0.0 && dotOffsetX != 0.0) {
+            dotOffsetX = state.dotOffsetX
+        }
+        if abs(dotOffsetY - state.dotOffsetY) >= Self.reticlePublishDeadband
+            || (state.dotOffsetY == 0.0 && dotOffsetY != 0.0) {
+            dotOffsetY = state.dotOffsetY
+        }
+        if abs(rollErrorDegrees - state.rollErrorDegrees) >= Self.horizonPublishDeadbandDegrees
+            || (state.rollErrorDegrees == 0.0 && rollErrorDegrees != 0.0) {
+            rollErrorDegrees = state.rollErrorDegrees
+        }
+        if liveDirection != state.liveDirection {
+            liveDirection = state.liveDirection
+        }
+        if liveAmount != state.liveAmount {
+            liveAmount = state.liveAmount
+        }
+        if liveShortLabel != state.liveShortLabel {
+            liveShortLabel = state.liveShortLabel
+        }
+        if abs(alignmentProgress - state.alignmentProgress) >= Self.reticlePublishDeadband
+            || (state.alignmentProgress == 1.0 && alignmentProgress != 1.0)
+            || (state.alignmentProgress == 0.0 && alignmentProgress != 0.0) {
+            alignmentProgress = state.alignmentProgress
+        }
+        if isAligned != state.isAligned {
+            isAligned = state.isAligned
+        }
+        alignmentBadgeModel.update(isAligned: state.isAligned)
 
         if state.needsVisualVerification {
-            isAwaitingVerification = true
+            if !isAwaitingVerification {
+                isAwaitingVerification = true
+            }
             triggerVerificationReadyTick()
             onReadyForVisualVerification?()
         } else if state.justLockedIn {
-            isAwaitingVerification = false
+            if isAwaitingVerification {
+                isAwaitingVerification = false
+            }
             triggerLockInHaptic()
         } else if !state.hasActiveGuidance {
-            isAwaitingVerification = false
+            if isAwaitingVerification {
+                isAwaitingVerification = false
+            }
         }
     }
 
@@ -482,7 +746,7 @@ public final class MotionGuidanceTracker: ObservableObject {
         try? engine.start()
     }
 
-    /// Subtle single light tap when the user enters the target sweet spot and AI verification begins.
+    /// Subtle single light tap when the user settles into the target sweet spot and AI verification begins.
     private func triggerVerificationReadyTick() {
         guard hapticsEnabled else { return }
 
@@ -511,7 +775,7 @@ public final class MotionGuidanceTracker: ObservableObject {
         generator.impactOccurred(intensity: 0.6)
     }
 
-    /// Celebratory crisp double-detent haptic when AI confirms the shot is clean and locked in!
+    /// Celebratory crisp double-detent haptic ONLY when AI explicitly confirms the shot is clean and locked in!
     private func triggerLockInHaptic() {
         guard hapticsEnabled else { return }
         let now = ProcessInfo.processInfo.systemUptime

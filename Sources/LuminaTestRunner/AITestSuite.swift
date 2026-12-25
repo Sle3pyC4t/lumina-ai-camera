@@ -1239,6 +1239,16 @@ public enum AITestSuite {
             )
             memory.record(decision: leftDecision, userIntent: nil, now: t0)
 
+            let rightSmallLowScore = DirectorDecision(
+                sceneType: "portrait",
+                compositionScore: 45,
+                tip: "往右移",
+                guidance: SpatialGuidance(direction: .right, amount: .small, yawDeltaDegrees: 3.5, shortLabel: "往右移", isAligned: false)
+            )
+            let dampenedLowScore = memory.stabilize(decision: rightSmallLowScore, now: t0.addingTimeInterval(2.0))
+            try assertNil(dampenedLowScore.guidance)
+            try assertEqual(dampenedLowScore.tip, "")
+
             let rightSmall = DirectorDecision(
                 sceneType: "portrait",
                 compositionScore: 71,
@@ -1246,11 +1256,8 @@ public enum AITestSuite {
                 guidance: SpatialGuidance(direction: .right, amount: .small, yawDeltaDegrees: 3.5, shortLabel: "往右移", isAligned: false)
             )
             let dampenedSmall = memory.stabilize(decision: rightSmall, now: t0.addingTimeInterval(2.0))
-            try assertEqual(dampenedSmall.guidance?.direction, .holdStill)
-            try assertEqual(dampenedSmall.guidance?.amount, MoveAmount.none)
-            try assertEqual(dampenedSmall.guidance?.isAligned, true)
-            try assertEqual(dampenedSmall.guidance?.shortLabel, "完美")
-            try assertEqual(dampenedSmall.tip, "完美")
+            try assertNil(dampenedSmall.guidance)
+            try assertEqual(dampenedSmall.tip, "")
 
             let rightMediumDecent = DirectorDecision(
                 sceneType: "portrait",
@@ -1259,8 +1266,8 @@ public enum AITestSuite {
                 guidance: SpatialGuidance(direction: .right, amount: .medium, yawDeltaDegrees: 6.0, shortLabel: "往右移", isAligned: false)
             )
             let dampenedMedium = memory.stabilize(decision: rightMediumDecent, now: t0.addingTimeInterval(3.0))
-            try assertEqual(dampenedMedium.guidance?.direction, .holdStill)
-            try assertEqual(dampenedMedium.guidance?.isAligned, true)
+            try assertNil(dampenedMedium.guidance)
+            try assertEqual(dampenedMedium.tip, "")
 
             let rightLarge = DirectorDecision(
                 sceneType: "portrait",
@@ -1307,10 +1314,8 @@ public enum AITestSuite {
 
             clock.set(t0.addingTimeInterval(2.0))
             let d2 = try await coordinator.requestAnalysis(imageData: img, telemetry: .neutral, capabilities: .iPhone16Main)
-            try assertEqual(d2.guidance?.direction, .holdStill)
-            try assertEqual(d2.guidance?.isAligned, true)
-            try assertEqual(d2.guidance?.shortLabel, "完美")
-            try assertEqual(d2.tip, "完美")
+            try assertNil(d2.guidance)
+            try assertEqual(d2.tip, "")
         }
 
         await runner.runAsync("DeepSeekClientTests.directorSessionShutterCapturedAndResetLifecycle") {
@@ -1439,13 +1444,16 @@ public enum AITestSuite {
                 guidance: SpatialGuidance(direction: .right, amount: .small, yawDeltaDegrees: 8.0, shortLabel: "往右移", isAligned: false),
                 defects: ["右侧还有窗框"]
             )
-            let round1 = memory.stabilize(decision: oppositeWithDefect, now: t0.addingTimeInterval(2.0), verificationRound: 1)
-            try assertEqual(round1.guidance?.direction, .right)
-            try assertEqual(round1.guidance?.isAligned, false)
-
-            let round2 = memory.stabilize(decision: oppositeWithDefect, now: t0.addingTimeInterval(2.0), verificationRound: 2)
-            try assertEqual(round2.guidance?.direction, .holdStill)
-            try assertEqual(round2.guidance?.isAligned, true)
+            for round in [0, 1, 2, 3] {
+                let stabilized = memory.stabilize(
+                    decision: oppositeWithDefect,
+                    now: t0.addingTimeInterval(2.0),
+                    verificationRound: round
+                )
+                try assertEqual(stabilized.guidance?.direction, .right)
+                try assertEqual(stabilized.guidance?.isAligned, false)
+                try assertNotEqual(stabilized.guidance?.shortLabel, "完美")
+            }
         }
 
         await runner.runAsync("DeepSeekClientTests.smartZoomRecommendationSyncsGuidanceAndHardware") {
@@ -1648,9 +1656,8 @@ public enum AITestSuite {
                 defects: []
             )
             let blockedClean = memory.stabilize(decision: zoomOutClean, now: t0.addingTimeInterval(3.0))
-            try assertEqual(blockedClean.guidance?.direction, .holdStill)
-            try assertEqual(blockedClean.guidance?.isAligned, true)
-            try assertEqual(blockedClean.reasonShort, "画面不错，可以拍")
+            try assertNil(blockedClean.guidance)
+            try assertEqual(blockedClean.tip, "")
             try assertNil(blockedClean.hardware.zoomFactor)
 
             let afterCooldown = memory.stabilize(decision: zoomOutWithDefect, now: t0.addingTimeInterval(13.0))
@@ -1772,6 +1779,19 @@ public enum AITestSuite {
             try assertEqual(afterSceneSwitch.guidance?.direction, .right)
             try assertEqual(afterSceneSwitch.guidance?.isAligned, false)
 
+            let sameSceneClean = DirectorDecision(
+                sceneType: "portrait",
+                compositionScore: 78,
+                tip: "往右移",
+                guidance: SpatialGuidance(direction: .right, amount: .small, yawDeltaDegrees: 8.0, shortLabel: "往右移", isAligned: false),
+                defects: [],
+                reasonShort: "稍微右移一点"
+            )
+            let dampenedClean = memory.stabilize(decision: sameSceneClean, now: t0.addingTimeInterval(2.0), verificationRound: 2)
+            try assertNil(dampenedClean.guidance)
+            try assertEqual(dampenedClean.tip, "")
+            try assertTrue(dampenedClean.defects.isEmpty)
+
             let sameSceneDefect = DirectorDecision(
                 sceneType: "portrait",
                 compositionScore: 73,
@@ -1780,11 +1800,10 @@ public enum AITestSuite {
                 defects: ["右侧还有窗框"],
                 reasonShort: "避开右侧窗框"
             )
-            let round2Clean = memory.stabilize(decision: sameSceneDefect, now: t0.addingTimeInterval(2.0), verificationRound: 2)
-            try assertEqual(round2Clean.guidance?.direction, .holdStill)
-            try assertEqual(round2Clean.guidance?.isAligned, true)
-            try assertTrue(round2Clean.defects.isEmpty)
-            try assertEqual(round2Clean.reasonShort, "画面不错，可以拍")
+            let round2StillFlawed = memory.stabilize(decision: sameSceneDefect, now: t0.addingTimeInterval(2.0), verificationRound: 2)
+            try assertEqual(round2StillFlawed.guidance?.direction, .right)
+            try assertEqual(round2StillFlawed.guidance?.isAligned, false)
+            try assertEqual(round2StillFlawed.defects, ["右侧还有窗框"])
 
             let img = try makeSyntheticPNGData(width: 400, height: 300)
             let tiltedNilGuidanceJSON = """
@@ -1876,6 +1895,123 @@ public enum AITestSuite {
             }
             let afterReset = await coordinator.currentSessionSnapshot()
             try assertTrue(afterReset.isEmpty)
+        }
+
+        await runner.runAsync("DeepSeekClientTests.antiFakeGreenInvariantAcrossAllVerificationRounds") {
+            let callIndex = AILockedBox<Int>(0)
+            let responses = [
+                #"{"defects":["左侧有窗框遮挡"],"compositionScore":64,"reasonShort":"避开左侧窗框","sceneType":"window_street","tip":"往左移","guidance":{"direction":"left","amount":"small","yawDeltaDegrees":-8.0,"shortLabel":"往左移","isAligned":false},"hardware":{"mode":"autoWithBias"}}"#,
+                #"{"defects":["右侧还有窗框"],"compositionScore":68,"reasonShort":"避开右侧窗框","sceneType":"window_street","tip":"往右移","guidance":{"direction":"right","amount":"small","yawDeltaDegrees":8.0,"shortLabel":"往右移","isAligned":false},"hardware":{"mode":"autoWithBias"}}"#,
+                #"{"defects":["左侧窗框还在"],"compositionScore":70,"reasonShort":"避开左侧窗框","sceneType":"window_street","tip":"往左移","guidance":{"direction":"left","amount":"small","yawDeltaDegrees":-8.0,"shortLabel":"往左移","isAligned":false},"hardware":{"mode":"autoWithBias"}}"#,
+                #"{"defects":["边缘太乱"],"compositionScore":72,"reasonShort":"避开边缘杂物","sceneType":"window_street","tip":"往右移","guidance":{"direction":"right","amount":"small","yawDeltaDegrees":8.0,"shortLabel":"往右移","isAligned":false},"hardware":{"mode":"autoWithBias"}}"#
+            ]
+            let (client, host, _) = makeMockClient { request, _ in
+                let idx = min(callIndex.get(), responses.count - 1)
+                callIndex.set(idx + 1)
+                return try makeChatCompletionResponse(content: responses[idx], url: request.url!)
+            }
+            defer { AIMockURLProtocol.unregisterHandler(for: host) }
+
+            let t0 = Date(timeIntervalSince1970: 1_735_900_000)
+            let clock = AILockedBox<Date>(t0)
+            let coordinator = DirectorRequestCoordinator(client: client, nowProvider: { clock.get() })
+            let img = try makeSyntheticPNGData(width: 320, height: 240)
+
+            let d0 = try await coordinator.requestAnalysis(imageData: img, telemetry: .neutral, capabilities: .iPhone18ProMain)
+            try assertEqual(d0.guidance?.isAligned, false)
+
+            for round in 1...3 {
+                clock.set(t0.addingTimeInterval(Double(round) * 1.5))
+                let verified = try await coordinator.verifyAlignment(
+                    imageData: img,
+                    telemetry: .neutral,
+                    capabilities: .iPhone18ProMain,
+                    verificationRound: round
+                )
+                try assertFalse(verified.defects.isEmpty)
+                try assertEqual(verified.guidance?.isAligned, false)
+                try assertNotEqual(verified.guidance?.direction, .holdStill)
+                try assertNotEqual(verified.guidance?.shortLabel, "完美")
+                try assertNotEqual(verified.tip, "完美")
+            }
+
+            var mem = DirectorSessionMemory()
+            mem.record(
+                decision: DirectorDecision(
+                    sceneType: "street",
+                    compositionScore: 65,
+                    tip: "切2倍更干净",
+                    hardware: HardwareControlCommand(mode: .autoWithBias, zoomFactor: 2.0),
+                    guidance: SpatialGuidance(direction: .zoomIn, amount: .medium, shortLabel: "切2倍更干净", isAligned: false, recommendedZoomFactor: 2.0),
+                    defects: ["边缘杂物"]
+                ),
+                now: t0
+            )
+            let zoomOutFlawed = DirectorDecision(
+                sceneType: "street",
+                compositionScore: 68,
+                tip: "换广角",
+                hardware: HardwareControlCommand(mode: .autoWithBias, zoomFactor: 0.5),
+                guidance: SpatialGuidance(direction: .zoomOut, amount: .small, shortLabel: "换广角", isAligned: false, recommendedZoomFactor: 0.5),
+                defects: ["太挤了"]
+            )
+            for round in [1, 2, 3] {
+                let res = mem.stabilize(decision: zoomOutFlawed, now: t0.addingTimeInterval(2.0), verificationRound: round)
+                try assertNil(res.hardware.zoomFactor)
+                try assertEqual(res.guidance?.direction, .back)
+                try assertEqual(res.guidance?.isAligned, false)
+                try assertNotEqual(res.guidance?.shortLabel, "完美")
+            }
+        }
+
+        await runner.runAsync("DeepSeekClientTests.preSizedJPEGPassthroughAndDefaultDirectorTimeout") {
+            try assertEqual(DeepSeekConfiguration().directorTimeout, 6.5, accuracy: 0.0001)
+
+            let png = try makeSyntheticPNGData(width: 800, height: 400)
+            let preEncoded = try ImageEncoder.encode(imageData: png, preset: .viewfinder)
+            try assertEqual(preEncoded.width, 512)
+            try assertEqual(preEncoded.height, 256)
+
+            let passthrough = try ImageEncoder.encodeOrPassthroughJPEG(imageData: preEncoded.jpegData, preset: .viewfinder)
+            try assertEqual(passthrough.jpegData, preEncoded.jpegData)
+            try assertEqual(passthrough.width, 512)
+            try assertEqual(passthrough.height, 256)
+            try assertEqual(passthrough.dataURI, preEncoded.dataURI)
+
+            let capturedImageURI = AILockedBox<String?>(nil)
+            let (client, host, _) = makeMockClient { request, body in
+                if let decoded = try? JSONDecoder().decode(DeepSeekChatRequest.self, from: body),
+                   case .parts(let parts) = decoded.messages.last?.content {
+                    for part in parts {
+                        if case .imageURL(let imgURL) = part {
+                            capturedImageURI.set(imgURL.url)
+                        }
+                    }
+                }
+                return try makeChatCompletionResponse(
+                    content: #"{"defects":[],"compositionScore":90,"reasonShort":"干净了，正好拍","sceneType":"landscape","tip":"完美","guidance":{"direction":"holdStill","amount":"none","shortLabel":"完美","isAligned":true},"hardware":{"mode":"autoWithBias"}}"#,
+                    url: request.url!
+                )
+            }
+            defer { AIMockURLProtocol.unregisterHandler(for: host) }
+
+            _ = try await client.analyzeViewfinder(
+                imageData: preEncoded.jpegData,
+                telemetry: .neutral,
+                capabilities: .iPhone16Main,
+                userIntent: nil
+            )
+            try assertEqual(capturedImageURI.get(), preEncoded.dataURI)
+
+            let largeJPEG = try ImageEncoder.encode(
+                imageData: try makeSyntheticPNGData(width: 1200, height: 600),
+                maxEdge: 1200,
+                jpegQuality: 0.75
+            )
+            let resized = try ImageEncoder.encodeOrPassthroughJPEG(imageData: largeJPEG.jpegData, preset: .viewfinder)
+            try assertEqual(resized.width, 512)
+            try assertEqual(resized.height, 256)
+            try assertNotEqual(resized.jpegData, largeJPEG.jpegData)
         }
     }
 

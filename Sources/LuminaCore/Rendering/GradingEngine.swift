@@ -344,6 +344,47 @@ public final class GradingEngine: @unchecked Sendable {
         return min(max(stopsDelta * 8.0, 0.0), 30.0)
     }
 
+    /// Pre-warms all 5 built-in 33×33×33 3D film LUTs and the seamless `256×256` soft grain tile
+    /// asynchronously off the UI thread so the first filter tap has zero CPU hitch.
+    public func prewarmBuiltInLUTs() {
+        for lut in BuiltInFilmLUT.allCases {
+            _ = FilmLUTEngine.cubeData(for: lut.rawValue)
+        }
+        FilmEffects.prewarmGrainTile()
+    }
+
+    /// Rotates a Portrait (`90°`-locked) camera frame upright according to the physical gravity
+    /// orientation so DeepSeek Vision always inspects a true upright landscape/portrait image
+    /// even when iOS Portrait Orientation Lock is enabled.
+    ///
+    /// - `.portrait`: unchanged (origin normalized if needed).
+    /// - `.landscapeRight` (Dynamic Island on left, right edge pointing up): rotates 90° CCW (`oriented(.left)`),
+    ///   moving the portrait right edge to visual top and portrait top edge to visual left.
+    /// - `.landscapeLeft` (Dynamic Island on right, left edge pointing up): rotates 90° CW (`oriented(.right)`),
+    ///   moving the portrait left edge to visual top and portrait top edge to visual right.
+    public static func orientPortraitFrameForAI(
+        _ image: CIImage,
+        physicalOrientation: CameraInterfaceOrientation
+    ) -> CIImage {
+        guard isValidFiniteExtent(image.extent) else {
+            return image
+        }
+        let rotated: CIImage
+        switch physicalOrientation {
+        case .portrait:
+            rotated = image
+        case .landscapeRight:
+            rotated = image.oriented(.left)
+        case .landscapeLeft:
+            rotated = image.oriented(.right)
+        }
+        let ext = rotated.extent
+        if abs(ext.origin.x) > 1e-4 || abs(ext.origin.y) > 1e-4 {
+            return rotated.transformed(by: CGAffineTransform(translationX: -ext.origin.x, y: -ext.origin.y))
+        }
+        return rotated
+    }
+
     // MARK: - Unified Non-Destructive Rendering DAG
 
     private func applyUnifiedDAG(

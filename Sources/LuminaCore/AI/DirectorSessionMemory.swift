@@ -123,9 +123,11 @@ public struct DirectorSessionSnapshot: Codable, Equatable, Hashable, Sendable {
 /// Stores up to `maxTurns` text-only turns (zero images, including spotted `defects` and `zoomFactor`)
 /// with automatic TTL expiration (`90s` for framing turns, `180s` for active spoken/text preferences):
 /// - Enforces a dedicated `12s` opposite-zoom cooldown (`.zoomIn <-> .zoomOut`) regardless of `defects`
-///   to prevent mechanical lens ping-ponging.
-/// - Dampens `< 10s` same-scene opposite-direction oscillations when no active defects remain (or
-///   on `verificationRound >= 2`), cleanly clearing defects and setting a matching aligned subtitle.
+///   to prevent mechanical lens ping-ponging (quietly suppressing zoom via `guidance = nil` when
+///   `defects.isEmpty`, or converting to non-zooming `.closer`/`.back` when `!defects.isEmpty`).
+/// - Dampens `< 10s` same-scene opposite-direction oscillations (when `defects.isEmpty`) by quietly
+///   suppressing the oscillating nag (`guidance = nil`, `tip = ""`) — NEVER forging `isAligned = true`
+///   or `"完美"` when DeepSeek returned `isAligned == false`.
 public struct DirectorSessionMemory: Sendable, Equatable {
     public let maxTurns: Int
     public let turnExpirationSeconds: TimeInterval
@@ -254,13 +256,18 @@ public struct DirectorSessionMemory: Sendable, Equatable {
     // MARK: - Anti-Contradiction / Flip-Flop & Zoom Ping-Pong Dampener
 
     /// Deterministically prevents mechanical lens ping-pong (`12s` opposite-zoom cooldown regardless
-    /// of defects) and same-scene rapid opposite-direction oscillations (`< 10s`) WITHOUT falsely
-    /// stamping a new scene or active defects (before round 2) as `"完美"`.
+    /// of defects) and same-scene rapid opposite-direction oscillations (`< 10s`).
+    ///
+    /// **Ironclad Zero-Fake-Green Invariant**: This method NEVER manufactures `isAligned = true`
+    /// or `"完美"` when DeepSeek returned `isAligned == false`. Flip-flops and blocked zoom
+    /// oscillations are quietly suppressed (`guidance = nil`, `tip = ""`) or converted to
+    /// non-zooming step cues (`.closer`/`.back` with `isAligned = false`).
     public func stabilize(
         decision: DirectorDecision,
         now: Date = Date(),
         verificationRound: Int = 0
     ) -> DirectorDecision {
+        _ = verificationRound
         let normalized = decision.clamped()
         guard var guidance = normalized.guidance,
               !guidance.isAligned,
@@ -281,12 +288,14 @@ public struct DirectorSessionMemory: Sendable, Equatable {
                     stabilized.hardware.zoomFactor = nil
                     guidance.recommendedZoomFactor = nil
 
-                    if normalized.defects.isEmpty || verificationRound >= 2 {
-                        return makeCleanAligned(from: stabilized, guidance: guidance)
+                    if normalized.defects.isEmpty {
+                        // Quietly suppress oscillating zoom cue without forging fake green "完美".
+                        return makeSuppressedCue(from: stabilized)
                     } else {
-                        // Convert blocked zoom ping-pong into a non-zooming step cue without touching lenses.
+                        // Convert blocked zoom ping-pong into a clean non-zooming step cue (NEVER fake "完美").
                         let nonZoomDirection: MoveDirection = (guidance.direction == .zoomIn) ? .closer : .back
                         guidance.direction = nonZoomDirection
+                        guidance.isAligned = false
                         guidance.shortLabel = nonZoomDirection.defaultShortLabel
                         stabilized.guidance = guidance.clamped()
                         stabilized.tip = nonZoomDirection.defaultShortLabel
@@ -296,8 +305,8 @@ public struct DirectorSessionMemory: Sendable, Equatable {
             }
         }
 
-        // 2. V2.2 Anti-Sycophant Guard: never rubber-stamp active defects as "完美" before round 2.
-        guard normalized.defects.isEmpty || verificationRound >= 2 else {
+        // 2. Ironclad V2.3 Anti-Fake-Green Invariant: NEVER suppress active defects on ANY round.
+        guard normalized.defects.isEmpty else {
             return normalized
         }
 
@@ -305,7 +314,7 @@ public struct DirectorSessionMemory: Sendable, Equatable {
             return normalized
         }
 
-        // 3. Scene-Change Guard: never falsely lock in a brand-new scene as "完美".
+        // 3. Scene-Change Guard: never suppress a cue on a brand-new scene.
         guard Self.sameScene(lastTurn.sceneType, normalized.sceneType) else {
             return normalized
         }
@@ -321,13 +330,14 @@ public struct DirectorSessionMemory: Sendable, Equatable {
             return normalized
         }
 
-        // Preserve gross overshoot corrections (.large); dampen small or decent-score oscillations.
+        // Preserve gross overshoot corrections (.large); quietly suppress small/decent-score flip-flops
+        // without EVER forging `isAligned = true` / "完美".
         guard guidance.amount != .large,
               guidance.amount == .small || normalized.compositionScore >= flipFlopLockScoreThreshold else {
             return normalized
         }
 
-        return makeCleanAligned(from: normalized, guidance: guidance)
+        return makeSuppressedCue(from: normalized)
     }
 
     /// Returns `true` when `lhs` and `rhs` are exact opposite movement directions along the same axis.
@@ -362,26 +372,13 @@ public struct DirectorSessionMemory: Sendable, Equatable {
             == rhs.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     }
 
-    private func makeCleanAligned(
-        from base: DirectorDecision,
-        guidance rawGuidance: SpatialGuidance
-    ) -> DirectorDecision {
-        var guidance = rawGuidance
-        guidance.direction = .holdStill
-        guidance.amount = .none
-        guidance.pitchDeltaDegrees = 0.0
-        guidance.rollDeltaDegrees = 0.0
-        guidance.yawDeltaDegrees = 0.0
-        guidance.isAligned = true
-        guidance.recommendedZoomFactor = nil
-        guidance.shortLabel = MoveDirection.holdStill.defaultShortLabel
-
+    /// Quietly suppresses an oscillating nag cue (`guidance = nil`, `tip = ""`) without
+    /// EVER manufacturing `isAligned = true` / `"完美"`.
+    private func makeSuppressedCue(from base: DirectorDecision) -> DirectorDecision {
         var stabilized = base
-        stabilized.defects = []
-        stabilized.reasonShort = "画面不错，可以拍"
         stabilized.hardware.zoomFactor = nil
-        stabilized.guidance = guidance.clamped()
-        stabilized.tip = MoveDirection.holdStill.defaultShortLabel
+        stabilized.guidance = nil
+        stabilized.tip = ""
         return stabilized
     }
 

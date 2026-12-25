@@ -160,7 +160,7 @@ public actor DeepSeekClient: DeepSeekClientProtocol {
     ) async throws -> DirectorDecision {
         try checkCancellation()
 
-        let encoded = try encodeImage(imageData, preset: .viewfinder)
+        let encoded = try encodeImage(imageData, preset: .viewfinder, allowJPEGPassthrough: true)
         let messages = PromptBuilder.buildDirectorMessages(
             encodedImage: encoded,
             telemetry: telemetry,
@@ -363,9 +363,13 @@ public actor DeepSeekClient: DeepSeekClientProtocol {
 
     private func encodeImage(
         _ imageData: Data,
-        preset: ImageEncodingPreset
+        preset: ImageEncodingPreset,
+        allowJPEGPassthrough: Bool = false
     ) throws -> EncodedImageResult {
         do {
+            if allowJPEGPassthrough {
+                return try ImageEncoder.encodeOrPassthroughJPEG(imageData: imageData, preset: preset)
+            }
             return try ImageEncoder.encode(imageData: imageData, preset: preset)
         } catch {
             throw DeepSeekError.imageEncodingFailed(error.localizedDescription)
@@ -549,25 +553,6 @@ public actor DeepSeekClient: DeepSeekClientProtocol {
                 )
             }
 
-            let tinyAngles = abs(guidance.pitchDeltaDegrees) < 2.5
-                && abs(guidance.rollDeltaDegrees) < 2.0
-                && abs(guidance.yawDeltaDegrees) < 3.0
-            let hasSpatialOffset: Bool = {
-                guard let current = guidance.currentSubjectPoint,
-                      let target = guidance.targetPoint else {
-                    return false
-                }
-                let dx = abs(target.x - current.x)
-                let dy = abs(target.y - current.y)
-                return max(dx, dy) >= 0.04
-            }()
-            let isNonRotationalMove = guidance.direction == .closer
-                || guidance.direction == .back
-                || guidance.direction == .up
-                || guidance.direction == .down
-                || guidance.direction == .zoomIn
-                || guidance.direction == .zoomOut
-
             if hasDefects {
                 // NEVER allow aligned / "完美" when concrete visual defects remain!
                 guidance.isAligned = false
@@ -592,25 +577,35 @@ public actor DeepSeekClient: DeepSeekClientProtocol {
                         guidance.shortLabel = guidance.direction.defaultShortLabel
                     }
                 }
-            } else if guidance.direction == .holdStill
-                || guidance.isAligned
-                || decision.compositionScore >= 88
-                || (tinyAngles && !hasSpatialOffset && !isNonRotationalMove) {
+            } else if decision.compositionScore >= 88
+                || ((guidance.direction == .holdStill || guidance.isAligned) && decision.compositionScore >= 82) {
                 guidance.direction = .holdStill
                 guidance.amount = .none
                 guidance.isAligned = true
                 guidance.recommendedZoomFactor = nil
                 guidance.shortLabel = MoveDirection.holdStill.defaultShortLabel
-            } else if guidance.direction == .zoomIn || guidance.direction == .zoomOut {
-                guidance.shortLabel = guidance.direction.formattedShortLabel(
-                    recommendedZoomFactor: guidance.recommendedZoomFactor
-                )
             } else {
-                let label = guidance.shortLabel.trimmingCharacters(in: .whitespacesAndNewlines)
-                if label.isEmpty
-                    || label.count > 6
-                    || PromptBuilder.containsBannedJargon(label) {
-                    guidance.shortLabel = guidance.direction.defaultShortLabel
+                // Score < 88 with non-aligned cue (or contradictory low-score < 82 "holdStill/isAligned"):
+                // NEVER fake green!
+                guidance.isAligned = false
+                if guidance.direction == .holdStill {
+                    guidance.direction = .closer
+                    if guidance.amount == .none {
+                        guidance.amount = .small
+                    }
+                    guidance.shortLabel = MoveDirection.closer.defaultShortLabel
+                } else if guidance.direction == .zoomIn || guidance.direction == .zoomOut {
+                    guidance.shortLabel = guidance.direction.formattedShortLabel(
+                        recommendedZoomFactor: guidance.recommendedZoomFactor
+                    )
+                } else {
+                    let label = guidance.shortLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if label.isEmpty
+                        || label.count > 6
+                        || label == MoveDirection.holdStill.defaultShortLabel
+                        || PromptBuilder.containsBannedJargon(label) {
+                        guidance.shortLabel = guidance.direction.defaultShortLabel
+                    }
                 }
             }
 
