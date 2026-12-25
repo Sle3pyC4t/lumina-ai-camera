@@ -179,9 +179,15 @@ public struct SettingsView: View {
 
     private var shootingExperienceSection: some View {
         Section {
-            Picker("拍前引导方式", selection: $settings.directorMode) {
-                ForEach(DirectorOperatingMode.allCases) { mode in
-                    Text(mode.displayName).tag(mode)
+            Toggle(isOn: Binding(
+                get: { settings.isAutoGuidanceEnabled },
+                set: { settings.isAutoGuidanceEnabled = $0 }
+            )) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("自动拍照引导")
+                    Text("开启后自动分析画面；关闭时仍可随时点「帮我拍」单次引导")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
                 }
             }
 

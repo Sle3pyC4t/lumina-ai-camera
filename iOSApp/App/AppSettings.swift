@@ -109,6 +109,13 @@ public final class AppSettings: ObservableObject {
         }
     }
 
+    /// Convenience 2-state toggle backing the top-left `✨ 自动引导` pill:
+    /// `true` = continuous auto guidance (`.autoPatrol`), `false` = on-demand via `✨ 帮我拍` (`.manual`).
+    public var isAutoGuidanceEnabled: Bool {
+        get { directorMode == .autoPatrol }
+        set { directorMode = newValue ? .autoPatrol : .manual }
+    }
+
     /// Interval in seconds between automatic viewfinder guidance checks (default `2.5s`).
     @Published public var autoPatrolInterval: Double {
         didSet {

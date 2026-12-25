@@ -5,9 +5,10 @@ import LuminaCore
 public enum CoreTestSuite {
 
     public static func runAll(_ runner: inout TestRunner) async {
-        print("\n[CoreTestSuite — ExposureSolver & ColorRecipeCodec]")
+        print("\n[CoreTestSuite — ExposureSolver, ColorRecipeCodec & MotionMath]")
         runExposureSolverTests(&runner)
         runColorRecipeCodecTests(&runner)
+        runMotionMathTests(&runner)
     }
 
     // MARK: - ExposureSolver Tests (14)
@@ -863,6 +864,182 @@ public enum CoreTestSuite {
                 try assertEqual(preset.recipe.geometry, .identity)
                 try assertEqual(preset.recipe, preset.recipe.clamped())
             }
+        }
+    }
+
+    // MARK: - MotionMath & GuidanceStateMachine Tests (4)
+
+    private static func runMotionMathTests(_ runner: inout TestRunner) {
+        runner.run("Core.MotionMath.testUprightPortraitPanPitchRollAndZeroGimbalLock") {
+            let upright = RotationMatrix3x3.rotationX(degrees: 90.0)
+            let uprightGravity = GravityVector3(x: -upright.m31, y: -upright.m32, z: -upright.m33)
+            let o0 = MotionMath.extractPortraitOrientation(rotationMatrix: upright, gravity: uprightGravity)
+            try assertEqual(o0.pitchDegrees, 0.0, accuracy: 1e-6)
+            try assertEqual(o0.headingDegrees, 0.0, accuracy: 1e-6)
+            try assertEqual(o0.rollDegrees, 0.0, accuracy: 1e-6)
+            try assertTrue(o0.isUprightForHorizon)
+            try assertTrue(o0.isHeadingReliable)
+
+            let panRight = RotationMatrix3x3.rotationZ(degrees: -15.0) * upright
+            let gRight = GravityVector3(x: -panRight.m31, y: -panRight.m32, z: -panRight.m33)
+            let oRight = MotionMath.extractPortraitOrientation(rotationMatrix: panRight, gravity: gRight)
+            try assertEqual(oRight.headingDegrees, 15.0, accuracy: 1e-6)
+            try assertEqual(oRight.pitchDegrees, 0.0, accuracy: 1e-6)
+
+            let oRightT = MotionMath.extractPortraitOrientation(rotationMatrix: panRight.transposed, gravity: gRight)
+            try assertEqual(oRightT.headingDegrees, 15.0, accuracy: 1e-6)
+            try assertEqual(oRightT.pitchDegrees, 0.0, accuracy: 1e-6)
+
+            let panLeft = RotationMatrix3x3.rotationZ(degrees: 15.0) * upright
+            let gLeft = GravityVector3(x: -panLeft.m31, y: -panLeft.m32, z: -panLeft.m33)
+            let oLeft = MotionMath.extractPortraitOrientation(rotationMatrix: panLeft, gravity: gLeft)
+            try assertEqual(oLeft.headingDegrees, -15.0, accuracy: 1e-6)
+
+            let tiltUp = RotationMatrix3x3.rotationX(degrees: 102.0)
+            let gUp = GravityVector3(x: -tiltUp.m31, y: -tiltUp.m32, z: -tiltUp.m33)
+            let oUp = MotionMath.extractPortraitOrientation(rotationMatrix: tiltUp, gravity: gUp)
+            try assertEqual(oUp.pitchDegrees, 12.0, accuracy: 1e-6)
+
+            let tiltDown = RotationMatrix3x3.rotationX(degrees: 78.0)
+            let gDown = GravityVector3(x: -tiltDown.m31, y: -tiltDown.m32, z: -tiltDown.m33)
+            let oDown = MotionMath.extractPortraitOrientation(rotationMatrix: tiltDown, gravity: gDown)
+            try assertEqual(oDown.pitchDegrees, -12.0, accuracy: 1e-6)
+
+            let rollCW = upright * RotationMatrix3x3.rotationZ(degrees: -10.0)
+            let gCW = GravityVector3(x: -rollCW.m31, y: -rollCW.m32, z: -rollCW.m33)
+            let oCW = MotionMath.extractPortraitOrientation(rotationMatrix: rollCW, gravity: gCW)
+            try assertEqual(oCW.rollDegrees, 10.0, accuracy: 1e-6)
+            try assertEqual(oCW.headingDegrees, 0.0, accuracy: 0.1)
+
+            let rollCCW = upright * RotationMatrix3x3.rotationZ(degrees: 10.0)
+            let gCCW = GravityVector3(x: -rollCCW.m31, y: -rollCCW.m32, z: -rollCCW.m33)
+            let oCCW = MotionMath.extractPortraitOrientation(rotationMatrix: rollCCW, gravity: gCCW)
+            try assertEqual(oCCW.rollDegrees, -10.0, accuracy: 1e-6)
+
+            let targetPan = 22.0
+            for pitchOffset in [-0.5, 0.0, 0.5] {
+                for rollJitter in [-1.0, 1.0] {
+                    let m = RotationMatrix3x3.rotationZ(degrees: -targetPan)
+                        * RotationMatrix3x3.rotationX(degrees: 90.0 + pitchOffset)
+                        * RotationMatrix3x3.rotationZ(degrees: -rollJitter)
+                    let g = GravityVector3(x: -m.m31, y: -m.m32, z: -m.m33)
+                    let o = MotionMath.extractPortraitOrientation(rotationMatrix: m, gravity: g)
+                    try assertEqual(o.headingDegrees, targetPan, accuracy: 0.1)
+                    try assertEqual(o.pitchDegrees, pitchOffset, accuracy: 0.1)
+                    try assertEqual(o.rollDegrees, rollJitter, accuracy: 0.1)
+                }
+            }
+
+            let flat = MotionMath.extractPortraitOrientation(
+                rotationMatrix: .identity,
+                gravity: GravityVector3(x: 0, y: 0, z: -1)
+            )
+            try assertFalse(flat.isHeadingReliable)
+            try assertFalse(flat.isUprightForHorizon)
+            try assertEqual(MotionMath.shortestAngleDeltaDegrees(from: 170.0, to: -170.0), 20.0, accuracy: 1e-6)
+            try assertEqual(MotionMath.shortestAngleDeltaDegrees(from: -170.0, to: 170.0), -20.0, accuracy: 1e-6)
+        }
+
+        runner.run("Core.GuidanceStateMachine.testHumanToleranceInstantLockInAndHoldBand") {
+            var machine = GuidanceStateMachine()
+            let anchor = PortraitCameraOrientation(pitchDegrees: 0, rollDegrees: 0, headingDegrees: 0)
+            let guidance = SpatialGuidance(
+                direction: .right,
+                amount: .medium,
+                pitchDeltaDegrees: 0,
+                rollDeltaDegrees: 0,
+                yawDeltaDegrees: 10.0,
+                shortLabel: "往右移",
+                isAligned: false
+            )
+            let s0 = machine.setTarget(guidance, anchor: anchor, now: 10.0)
+            try assertTrue(s0.hasActiveGuidance)
+            try assertFalse(s0.isAligned)
+            try assertEqual(s0.liveDirection, .right)
+            try assertEqual(s0.visualStyle, .reticle)
+
+            let nearTarget = PortraitCameraOrientation(pitchDegrees: 0, rollDegrees: 3.5, headingDegrees: 7.0)
+            let s1 = machine.update(orientation: nearTarget, now: 10.20)
+            try assertFalse(s1.isAligned)
+
+            let s2 = machine.update(orientation: nearTarget, now: 10.33)
+            try assertTrue(s2.isAligned)
+            try assertTrue(s2.justLockedIn)
+            try assertEqual(s2.liveDirection, .holdStill)
+            try assertEqual(s2.liveShortLabel, "完美")
+            try assertEqual(s2.visualStyle, .aligned)
+
+            let slightDrift = PortraitCameraOrientation(pitchDegrees: 0, rollDegrees: 2.0, headingDegrees: 4.8)
+            let s3 = machine.update(orientation: slightDrift, now: 10.50)
+            try assertTrue(s3.isAligned)
+            try assertFalse(s3.justLockedIn)
+
+            let movedAway = PortraitCameraOrientation(pitchDegrees: 0, rollDegrees: 0, headingDegrees: 1.0)
+            let s4 = machine.update(orientation: movedAway, now: 10.60)
+            try assertFalse(s4.isAligned)
+            try assertEqual(s4.liveDirection, .right)
+        }
+
+        runner.run("Core.GuidanceStateMachine.testDirectionHoldHysteresisAndAxisMargin") {
+            var machine = GuidanceStateMachine()
+            let anchor = PortraitCameraOrientation(pitchDegrees: 0, rollDegrees: 0, headingDegrees: 0)
+            let guidance = SpatialGuidance(
+                direction: .right,
+                amount: .medium,
+                pitchDeltaDegrees: 0,
+                rollDeltaDegrees: 0,
+                yawDeltaDegrees: 10.0,
+                shortLabel: "往右移",
+                isAligned: false
+            )
+            _ = machine.setTarget(guidance, anchor: anchor, now: 0.0)
+
+            let jitter = PortraitCameraOrientation(pitchDegrees: -12.0, rollDegrees: 3.5, headingDegrees: 2.0)
+            let sJitter = machine.update(orientation: jitter, now: 0.20)
+            try assertEqual(sJitter.liveDirection, .right)
+            try assertEqual(sJitter.liveShortLabel, "往右移")
+
+            let closeAxis = PortraitCameraOrientation(pitchDegrees: -9.5, rollDegrees: 3.0, headingDegrees: 2.0)
+            let sClose = machine.update(orientation: closeAxis, now: 0.65)
+            try assertEqual(sClose.liveDirection, .right)
+
+            let dominantPitch = PortraitCameraOrientation(pitchDegrees: -11.0, rollDegrees: 3.0, headingDegrees: 2.0)
+            let sSwitch = machine.update(orientation: dominantPitch, now: 0.70)
+            try assertEqual(sSwitch.liveDirection, .tiltUp)
+            try assertEqual(sSwitch.liveShortLabel, "抬高镜头")
+            try assertEqual(sSwitch.visualStyle, .reticle)
+        }
+
+        runner.run("Core.GuidanceStateMachine.testExplicitRollLevelOnlyAndAutoExpire") {
+            var machine = GuidanceStateMachine()
+            let anchor = PortraitCameraOrientation(pitchDegrees: 0, rollDegrees: -8.0, headingDegrees: 0)
+            let rollGuidance = SpatialGuidance(
+                direction: .levelRight,
+                amount: .medium,
+                pitchDeltaDegrees: 0,
+                rollDeltaDegrees: 8.0,
+                yawDeltaDegrees: 0,
+                shortLabel: "拿正一点",
+                isAligned: false
+            )
+            let s0 = machine.setTarget(rollGuidance, anchor: anchor, now: 100.0)
+            try assertEqual(s0.liveDirection, .levelRight)
+            try assertEqual(s0.visualStyle, .levelOnly)
+            try assertFalse(s0.shouldAutoDismiss)
+
+            let sBefore = machine.update(orientation: anchor, now: 114.9)
+            try assertFalse(sBefore.shouldAutoDismiss)
+
+            let sExpire = machine.update(orientation: anchor, now: 115.0)
+            try assertTrue(sExpire.shouldAutoDismiss)
+            try assertEqual(sExpire.visualStyle, .none)
+
+            let distGuidance = SpatialGuidance(direction: .closer, amount: .small, shortLabel: "凑近点", isAligned: false)
+            let d0 = machine.setTarget(distGuidance, anchor: anchor, now: 200.0)
+            try assertEqual(d0.visualStyle, .distance)
+            try assertEqual(d0.liveDirection, .closer)
+            let dExpire = machine.update(orientation: anchor, now: 215.1)
+            try assertTrue(dExpire.shouldAutoDismiss)
         }
     }
 }

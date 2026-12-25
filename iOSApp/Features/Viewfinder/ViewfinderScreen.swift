@@ -181,9 +181,12 @@ public struct ViewfinderScreen: View {
             syncCaptureFormatPreference()
         }
         .onChange(of: settings.directorMode) { _, newMode in
-            if newMode == .off {
-                Task { await directorCoordinator.cancelCurrent() }
+            if newMode != .autoPatrol {
                 motionTracker.clearGuidance()
+                Task {
+                    await directorCoordinator.cancelCurrent()
+                    await directorCoordinator.resetSession()
+                }
             }
         }
         .photosPicker(
@@ -297,35 +300,44 @@ public struct ViewfinderScreen: View {
     // MARK: - Top Bar (Calm, Cinema-Clean, Zero Anxiety)
 
     private var topBar: some View {
-        HStack {
-            // Left: Plain-Chinese AI Guidance toggle (`✨ AI引导：点按 / 自动 / 关`)
+        let isAutoOn = settings.isAutoGuidanceEnabled
+        return HStack {
+            // Left: Crystal-clear 2-state toggle (`✨ 自动引导` ON/OFF)
             Button {
-                settings.directorMode = settings.directorMode.next
+                let nextState = !settings.isAutoGuidanceEnabled
+                settings.isAutoGuidanceEnabled = nextState
+                if !nextState {
+                    motionTracker.clearGuidance()
+                    Task {
+                        await directorCoordinator.cancelCurrent()
+                        await directorCoordinator.resetSession()
+                    }
+                }
             } label: {
                 HStack(spacing: 5) {
-                    Image(systemName: settings.directorMode.systemImage)
+                    Image(systemName: "sparkles")
                         .font(.system(size: 12, weight: .semibold))
-                    Text("AI引导 · \(settings.directorMode.shortLabel)")
+                        .foregroundStyle(isAutoOn ? Color("AccentColor") : .white.opacity(0.65))
+                    Text("自动引导")
                         .font(.system(size: 12, weight: .semibold))
+                        .lineLimit(1)
                 }
-                .foregroundStyle(settings.directorMode == .off ? .white.opacity(0.55) : .white)
-                .padding(.horizontal, 11)
+                .foregroundStyle(isAutoOn ? .white : .white.opacity(0.68))
+                .padding(.horizontal, 12)
                 .padding(.vertical, 7)
                 .background(
-                    settings.directorMode == .autoPatrol
-                        ? Color("AccentColor").opacity(0.28)
-                        : Color.white.opacity(0.11),
+                    isAutoOn ? Color("AccentColor").opacity(0.28) : Color.white.opacity(0.11),
                     in: Capsule()
                 )
                 .overlay(
                     Capsule().strokeBorder(
-                        settings.directorMode == .autoPatrol ? Color("AccentColor") : Color.white.opacity(0.12),
-                        lineWidth: 0.8
+                        isAutoOn ? Color("AccentColor") : Color.white.opacity(0.12),
+                        lineWidth: 0.9
                     )
                 )
             }
             .buttonStyle(.plain)
-            .accessibilityLabel("切换 AI 拍照引导模式")
+            .accessibilityLabel(isAutoOn ? "关闭自动拍照引导" : "开启自动拍照引导")
 
             Spacer()
 
@@ -384,6 +396,10 @@ public struct ViewfinderScreen: View {
                     contentMode: .aspectFill,
                     isPaused: isPreviewPaused,
                     onTapToFocus: { normalizedImagePoint in
+                        // Tapping to focus also cleanly clears any active visual guide
+                        if motionTracker.hasActiveGuidance {
+                            motionTracker.clearGuidance()
+                        }
                         // P1-6 fix: convert normalized sensor point back through renderer's .aspectFill mapping
                         let mappedRect = cameraEngine.previewRenderer.normalizedImageRectToViewRect(
                             CGRect(x: normalizedImagePoint.x, y: normalizedImagePoint.y, width: 0, height: 0),
@@ -412,7 +428,7 @@ public struct ViewfinderScreen: View {
                     .opacity(shutterFlashOpacity)
                     .allowsHitTesting(false)
 
-                // V2 Visual Arrow + Target Reticle + Cinema Autopilot Dashboard
+                // V2.1 Calm Visual Guidance + Single-Line Cinema Autopilot Dashboard
                 if !cameraEngine.isCameraControlsFullscreen {
                     DirectorHUDOverlay(
                         motionTracker: motionTracker,
@@ -423,6 +439,10 @@ public struct ViewfinderScreen: View {
                         isAnalyzing: isAnalyzingDirector,
                         thermalWarning: thermalBannerText,
                         isProMode: settings.isProMode,
+                        onDismissGuidance: {
+                            motionTracker.clearGuidance()
+                            Task { await directorCoordinator.cancelCurrent() }
+                        },
                         onTapTelemetryBar: {
                             if settings.isProMode {
                                 withAnimation(.snappy(duration: 0.2)) {
@@ -612,6 +632,7 @@ public struct ViewfinderScreen: View {
                 // Flip front/rear camera placed in ergonomic thumb zone (40×40pt)
                 Button {
                     motionTracker.clearGuidance()
+                    Task { await directorCoordinator.resetSession() }
                     cameraEngine.toggleCameraPosition()
                 } label: {
                     Image(systemName: "arrow.triangle.2.circlepath.camera")
@@ -1027,8 +1048,9 @@ public struct ViewfinderScreen: View {
     private func triggerSingleCapture() {
         guard !cameraEngine.isCapturingPhoto, !cameraEngine.isCapturingBurst else { return }
 
-        // Auto-quiet after taking a shot
+        // Auto-quiet & clear framing history after taking a shot (preserves spoken style preference)
         motionTracker.clearGuidance()
+        Task { await directorCoordinator.recordShutterCaptured() }
 
         withAnimation(.easeIn(duration: 0.05)) { shutterFlashOpacity = 0.65 }
         Task {
@@ -1065,6 +1087,7 @@ public struct ViewfinderScreen: View {
     private func triggerBurstCapture() {
         guard !cameraEngine.isCapturingBurst, !cameraEngine.isCapturingPhoto else { return }
         motionTracker.clearGuidance()
+        Task { await directorCoordinator.recordShutterCaptured() }
         Task {
             do {
                 let frames = try await cameraEngine.captureBurst(count: 5, intervalSeconds: 0.16)

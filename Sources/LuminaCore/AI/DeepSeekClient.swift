@@ -8,7 +8,8 @@ public protocol DeepSeekClientProtocol: Sendable {
         imageData: Data,
         telemetry: CameraTelemetry,
         capabilities: CameraCapabilityProfile,
-        userIntent: String?
+        userIntent: String?,
+        sessionContext: DirectorSessionSnapshot?
     ) async throws -> DirectorDecision
 
     func generateColorRecipe(
@@ -37,13 +38,15 @@ public extension DeepSeekClientProtocol {
     func analyzeViewfinder(
         imageData: Data,
         telemetry: CameraTelemetry,
-        capabilities: CameraCapabilityProfile
+        capabilities: CameraCapabilityProfile,
+        userIntent: String? = nil
     ) async throws -> DirectorDecision {
         try await analyzeViewfinder(
             imageData: imageData,
             telemetry: telemetry,
             capabilities: capabilities,
-            userIntent: nil
+            userIntent: userIntent,
+            sessionContext: nil
         )
     }
 
@@ -148,7 +151,8 @@ public actor DeepSeekClient: DeepSeekClientProtocol {
         imageData: Data,
         telemetry: CameraTelemetry,
         capabilities: CameraCapabilityProfile,
-        userIntent: String? = nil
+        userIntent: String? = nil,
+        sessionContext: DirectorSessionSnapshot? = nil
     ) async throws -> DirectorDecision {
         try checkCancellation()
 
@@ -157,7 +161,8 @@ public actor DeepSeekClient: DeepSeekClientProtocol {
             encodedImage: encoded,
             telemetry: telemetry,
             capabilities: capabilities,
-            userIntent: userIntent
+            userIntent: userIntent,
+            sessionContext: sessionContext
         )
 
         // CRITICAL: DeepSeek V4.1 Flash has thinking enabled by default;
@@ -555,17 +560,28 @@ public actor DeepSeekClient: DeepSeekClientProtocol {
 // MARK: - Viewfinder Request Preemption Coordinator
 
 /// Coordinates live viewfinder director calls so that a newer request automatically cancels
-/// any superseded in-flight request, preventing stale AI responses from overwriting newer frames.
+/// any superseded in-flight request, maintains text-only short-term session memory, and applies
+/// deterministic anti-flip-flop stabilization between consecutive cues.
 public actor DirectorRequestCoordinator {
     private let client: any DeepSeekClientProtocol
+    private var sessionMemory: DirectorSessionMemory
+    private let nowProvider: @Sendable () -> Date
     private var currentTask: Task<DirectorDecision, Error>?
     private var latestGeneration: UInt64 = 0
 
-    public init(client: any DeepSeekClientProtocol) {
+    public init(
+        client: any DeepSeekClientProtocol,
+        sessionMemory: DirectorSessionMemory = DirectorSessionMemory(),
+        nowProvider: @escaping @Sendable () -> Date = { Date() }
+    ) {
         self.client = client
+        self.sessionMemory = sessionMemory
+        self.nowProvider = nowProvider
     }
 
-    /// Starts a new viewfinder director request and cancels any previous in-flight request.
+    /// Starts a new viewfinder director request, injects non-expired text-only session memory,
+    /// cancels any previous in-flight request, stabilizes opposite-direction flip-flops, and
+    /// records the completed decision into short-term session memory.
     /// If preempted by an even newer call before returning, throws `DeepSeekError.cancelled`.
     public func requestAnalysis(
         imageData: Data,
@@ -578,6 +594,10 @@ public actor DirectorRequestCoordinator {
 
         currentTask?.cancel()
 
+        let requestTime = nowProvider()
+        let snapshot = sessionMemory.pruneAndSnapshot(now: requestTime)
+        let contextToSend: DirectorSessionSnapshot? = snapshot.isEmpty ? nil : snapshot
+
         let client = self.client
         let task = Task<DirectorDecision, Error> {
             try Task.checkCancellation()
@@ -585,13 +605,14 @@ public actor DirectorRequestCoordinator {
                 imageData: imageData,
                 telemetry: telemetry,
                 capabilities: capabilities,
-                userIntent: userIntent
+                userIntent: userIntent,
+                sessionContext: contextToSend
             )
         }
         currentTask = task
 
         do {
-            let decision = try await withTaskCancellationHandler {
+            let rawDecision = try await withTaskCancellationHandler {
                 try await task.value
             } onCancel: {
                 task.cancel()
@@ -600,8 +621,11 @@ public actor DirectorRequestCoordinator {
             guard generation == latestGeneration else {
                 throw DeepSeekError.cancelled
             }
+            let completionTime = nowProvider()
+            let stabilized = sessionMemory.stabilize(decision: rawDecision, now: completionTime)
+            sessionMemory.record(decision: stabilized, userIntent: userIntent, now: completionTime)
             clearTaskIfMatching(generation: generation)
-            return decision
+            return stabilized
         } catch is CancellationError {
             clearTaskIfMatching(generation: generation)
             throw DeepSeekError.cancelled
@@ -609,6 +633,22 @@ public actor DirectorRequestCoordinator {
             clearTaskIfMatching(generation: generation)
             throw error
         }
+    }
+
+    /// Clears framing turn history after a photo is captured while retaining any active
+    /// spoken/text style preference for consecutive shots.
+    public func recordShutterCaptured() {
+        sessionMemory.recordShutterCaptured()
+    }
+
+    /// Resets session framing history (and clears active user preference unless `preserveUserPreference` is true).
+    public func resetSession(preserveUserPreference: Bool = false) {
+        sessionMemory.reset(preserveUserPreference: preserveUserPreference)
+    }
+
+    /// Returns a snapshot of current non-expired short-term session state.
+    public func currentSessionSnapshot() -> DirectorSessionSnapshot {
+        sessionMemory.snapshot(now: nowProvider())
     }
 
     /// Cancels any currently running viewfinder analysis request.

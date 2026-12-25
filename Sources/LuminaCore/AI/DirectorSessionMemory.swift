@@ -1,0 +1,314 @@
+import Foundation
+
+// MARK: - Session Turn & Snapshot
+
+/// Compact text-only record of a completed viewfinder director decision (never stores image bytes).
+public struct DirectorSessionTurn: Codable, Equatable, Hashable, Sendable {
+    public let timestamp: Date
+    public let sceneType: String
+    public let direction: MoveDirection
+    public let amount: MoveAmount
+    public let shortLabel: String
+    public let compositionScore: Int
+    public let isAligned: Bool
+    public let userIntent: String?
+    public let evBias: Float?
+    public let kelvin: Float?
+
+    public init(
+        timestamp: Date = Date(),
+        sceneType: String,
+        direction: MoveDirection,
+        amount: MoveAmount,
+        shortLabel: String,
+        compositionScore: Int,
+        isAligned: Bool,
+        userIntent: String? = nil,
+        evBias: Float? = nil,
+        kelvin: Float? = nil
+    ) {
+        self.timestamp = timestamp
+        self.sceneType = sceneType
+        self.direction = direction
+        self.amount = amount
+        self.shortLabel = shortLabel
+        self.compositionScore = min(max(compositionScore, 0), 100)
+        self.isAligned = isAligned
+        self.userIntent = userIntent
+        self.evBias = evBias
+        self.kelvin = kelvin
+    }
+}
+
+/// Lightweight, serializable short-term session snapshot passed to `PromptBuilder` (zero image data).
+public struct DirectorSessionSnapshot: Codable, Equatable, Hashable, Sendable {
+    public let activeUserPreference: String?
+    public let recentTurns: [DirectorSessionTurn]
+    public let capturedAt: Date
+
+    public init(
+        activeUserPreference: String? = nil,
+        recentTurns: [DirectorSessionTurn] = [],
+        capturedAt: Date = Date()
+    ) {
+        let trimmedPref = activeUserPreference?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.activeUserPreference = (trimmedPref?.isEmpty == false) ? trimmedPref : nil
+        self.recentTurns = recentTurns
+        self.capturedAt = capturedAt
+    }
+
+    public var isEmpty: Bool {
+        activeUserPreference == nil && recentTurns.isEmpty
+    }
+
+    /// Formats a compact, token-efficient text summary for injection into the user prompt.
+    public func formattedPromptSummary(referenceDate: Date? = nil) -> String? {
+        guard !isEmpty else { return nil }
+        let refDate = referenceDate ?? capturedAt
+
+        var lines: [String] = []
+        if let activeUserPreference {
+            lines.append("activeUserPreference: \"\(activeUserPreference)\"")
+        }
+
+        if !recentTurns.isEmpty {
+            lines.append("recentTurns (oldest to newest):")
+            for turn in recentTurns {
+                let elapsedSeconds = max(0, Int(refDate.timeIntervalSince(turn.timestamp).rounded()))
+                var parts: [String] = [
+                    "\(elapsedSeconds)s ago",
+                    "scene=\(turn.sceneType)",
+                    "direction=\(turn.direction.rawValue)",
+                    "amount=\(turn.amount.rawValue)",
+                    "label=\"\(turn.shortLabel)\"",
+                    "score=\(turn.compositionScore)",
+                    "aligned=\(turn.isAligned)"
+                ]
+                if let evBias = turn.evBias {
+                    parts.append(String(format: "evBias=%.2f", evBias))
+                }
+                if let kelvin = turn.kelvin {
+                    parts.append("kelvin=\(Int(kelvin.rounded()))")
+                }
+                if let intent = turn.userIntent, !intent.isEmpty {
+                    parts.append("intent=\"\(intent)\"")
+                }
+                lines.append("- " + parts.joined(separator: ", "))
+            }
+        }
+        return lines.joined(separator: "\n")
+    }
+}
+
+// MARK: - DirectorSessionMemory
+
+/// Sliding-window short-term session memory and deterministic anti-flip-flop dampener
+/// for the real-time viewfinder AI director.
+///
+/// Stores up to `maxTurns` text-only turns (zero images) with automatic TTL expiration
+/// (`90s` for framing turns, `180s` for active spoken/text style preferences) and converts
+/// rapid opposite-direction oscillations (`< 10s`) into calm aligned lock-ins.
+public struct DirectorSessionMemory: Sendable, Equatable {
+    public let maxTurns: Int
+    public let turnExpirationSeconds: TimeInterval
+    public let preferenceExpirationSeconds: TimeInterval
+    public let flipFlopWindowSeconds: TimeInterval
+    public let flipFlopLockScoreThreshold: Int
+
+    private var turns: [DirectorSessionTurn] = []
+    private var activePreference: String?
+    private var activePreferenceTimestamp: Date?
+
+    public init(
+        maxTurns: Int = 4,
+        turnExpirationSeconds: TimeInterval = 90.0,
+        preferenceExpirationSeconds: TimeInterval = 180.0,
+        flipFlopWindowSeconds: TimeInterval = 10.0,
+        flipFlopLockScoreThreshold: Int = 76
+    ) {
+        self.maxTurns = max(1, maxTurns)
+        self.turnExpirationSeconds = max(1.0, turnExpirationSeconds)
+        self.preferenceExpirationSeconds = max(1.0, preferenceExpirationSeconds)
+        self.flipFlopWindowSeconds = max(0.0, flipFlopWindowSeconds)
+        self.flipFlopLockScoreThreshold = min(max(flipFlopLockScoreThreshold, 0), 100)
+    }
+
+    // MARK: - Snapshot & Lifecycle
+
+    /// Returns a non-mutating snapshot of non-expired turns and active user preference at `now`.
+    public func snapshot(now: Date = Date()) -> DirectorSessionSnapshot {
+        let validTurns = turns
+            .filter { now.timeIntervalSince($0.timestamp) <= turnExpirationSeconds }
+            .suffix(maxTurns)
+
+        let validPreference: String?
+        if let pref = activePreference,
+           let prefTime = activePreferenceTimestamp,
+           now.timeIntervalSince(prefTime) <= preferenceExpirationSeconds {
+            validPreference = pref
+        } else {
+            validPreference = nil
+        }
+
+        return DirectorSessionSnapshot(
+            activeUserPreference: validPreference,
+            recentTurns: Array(validTurns),
+            capturedAt: now
+        )
+    }
+
+    /// Prunes expired entries in-place and returns the fresh snapshot.
+    public mutating func pruneAndSnapshot(now: Date = Date()) -> DirectorSessionSnapshot {
+        pruneExpired(now: now)
+        return snapshot(now: now)
+    }
+
+    /// Records a completed director decision and optional user voice/text intent.
+    public mutating func record(
+        decision: DirectorDecision,
+        userIntent: String? = nil,
+        now: Date = Date()
+    ) {
+        pruneExpired(now: now)
+
+        let trimmedIntent = userIntent?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalizedIntent = (trimmedIntent?.isEmpty == false) ? trimmedIntent : nil
+        if let normalizedIntent {
+            activePreference = normalizedIntent
+            activePreferenceTimestamp = now
+        }
+
+        let clamped = decision.clamped()
+        let guidance = clamped.guidance
+        let direction = guidance?.direction ?? .holdStill
+        let amount = guidance?.amount ?? .none
+        let isAligned = guidance?.isAligned ?? (clamped.compositionScore >= 82)
+        let shortLabel: String
+        if let guidanceLabel = guidance?.shortLabel, !guidanceLabel.isEmpty {
+            shortLabel = guidanceLabel
+        } else if !clamped.tip.isEmpty {
+            shortLabel = clamped.tip
+        } else {
+            shortLabel = direction.defaultShortLabel
+        }
+
+        let turn = DirectorSessionTurn(
+            timestamp: now,
+            sceneType: clamped.sceneType,
+            direction: direction,
+            amount: amount,
+            shortLabel: shortLabel,
+            compositionScore: clamped.compositionScore,
+            isAligned: isAligned,
+            userIntent: normalizedIntent,
+            evBias: clamped.hardware.evBias,
+            kelvin: clamped.hardware.whiteBalanceKelvin
+        )
+
+        turns.append(turn)
+        if turns.count > maxTurns {
+            turns.removeFirst(turns.count - maxTurns)
+        }
+    }
+
+    /// Clears framing turn history after a photo is captured so the next shot starts fresh,
+    /// while preserving any active spoken/text style preference.
+    public mutating func recordShutterCaptured() {
+        turns.removeAll()
+    }
+
+    /// Resets session framing turns and optionally clears the active spoken/text preference.
+    public mutating func reset(preserveUserPreference: Bool = false) {
+        turns.removeAll()
+        if !preserveUserPreference {
+            activePreference = nil
+            activePreferenceTimestamp = nil
+        }
+    }
+
+    // MARK: - Anti-Contradiction / Flip-Flop Dampener
+
+    /// Deterministically prevents rapid back-to-back opposite-direction ping-ponging.
+    ///
+    /// If the most recent turn occurred less than `flipFlopWindowSeconds` (default `10s`) ago,
+    /// recommended the exact opposite direction (`left<->right`, `up/tiltUp<->down/tiltDown`,
+    /// `levelLeft<->levelRight`, `closer<->back`), and the new decision is NOT a gross `.large`
+    /// overshoot (`amount == .small` or `compositionScore >= 76`), converts the oscillation into
+    /// a clean aligned lock-in (`holdStill` / `.none` / `isAligned: true` / `"完美"`).
+    public func stabilize(
+        decision: DirectorDecision,
+        now: Date = Date()
+    ) -> DirectorDecision {
+        let normalized = decision.clamped()
+        guard var guidance = normalized.guidance,
+              !guidance.isAligned,
+              guidance.direction != .holdStill else {
+            return normalized
+        }
+
+        guard let lastTurn = turns.last else {
+            return normalized
+        }
+
+        let elapsed = now.timeIntervalSince(lastTurn.timestamp)
+        guard elapsed >= 0,
+              elapsed <= turnExpirationSeconds,
+              elapsed < flipFlopWindowSeconds else {
+            return normalized
+        }
+
+        guard Self.areOppositeDirections(lastTurn.direction, guidance.direction) else {
+            return normalized
+        }
+
+        // Preserve gross overshoot corrections (.large); dampen small or decent-score oscillations.
+        guard guidance.amount != .large,
+              guidance.amount == .small || normalized.compositionScore >= flipFlopLockScoreThreshold else {
+            return normalized
+        }
+
+        guidance.direction = .holdStill
+        guidance.amount = .none
+        guidance.pitchDeltaDegrees = 0.0
+        guidance.rollDeltaDegrees = 0.0
+        guidance.yawDeltaDegrees = 0.0
+        guidance.isAligned = true
+        guidance.shortLabel = MoveDirection.holdStill.defaultShortLabel
+
+        var stabilized = normalized
+        stabilized.guidance = guidance.clamped()
+        stabilized.tip = MoveDirection.holdStill.defaultShortLabel
+        return stabilized
+    }
+
+    /// Returns `true` when `lhs` and `rhs` are exact opposite movement directions along the same axis.
+    public static func areOppositeDirections(_ lhs: MoveDirection, _ rhs: MoveDirection) -> Bool {
+        switch (lhs, rhs) {
+        case (.left, .right), (.right, .left):
+            return true
+        case (.up, .down), (.down, .up),
+             (.tiltUp, .tiltDown), (.tiltDown, .tiltUp),
+             (.up, .tiltDown), (.tiltDown, .up),
+             (.tiltUp, .down), (.down, .tiltUp):
+            return true
+        case (.levelLeft, .levelRight), (.levelRight, .levelLeft):
+            return true
+        case (.closer, .back), (.back, .closer):
+            return true
+        default:
+            return false
+        }
+    }
+
+    // MARK: - Internals
+
+    private mutating func pruneExpired(now: Date) {
+        let turnTTL = turnExpirationSeconds
+        turns.removeAll { now.timeIntervalSince($0.timestamp) > turnTTL }
+        if let prefTime = activePreferenceTimestamp,
+           now.timeIntervalSince(prefTime) > preferenceExpirationSeconds {
+            activePreference = nil
+            activePreferenceTimestamp = nil
+        }
+    }
+}

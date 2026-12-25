@@ -1,21 +1,21 @@
 import LuminaCore
 import SwiftUI
 
-/// V2 Viewfinder HUD Overlay — **"Look Pro, Operate Like a Fool (看着极度专业，用起来完全傻瓜)"**:
+/// V2.1 Viewfinder HUD Overlay — **"Look Pro, Operate Like a Fool"**:
 ///
-/// 1. **Center Active Guidance (Zero Text Wall)**:
-///    - Driven at 60Hz by `MotionGuidanceTracker` (`CMMotionManager` sensor fusion).
-///    - Large unmistakable animated directional arrows (`48–60pt`), glowing Target Ring + live 60fps
-///      floating Alignment Dot, and an ultra-short bold 2–4 Chinese char cue (`往左移`, `蹲低点`, `凑近点`).
-///    - Instant magnetic emerald snap + **`✓ 拍！`** badge (paired with `MotionGuidanceTracker`'s
-///      `CoreHaptics` double-detent tick) the moment the user hits the sweet spot.
-///    - Subtle offline horizon level bar when upright within `±12°` (snaps crisp within `±1.5°`).
-/// 2. **Bottom Cinema "Autopilot Dashboard" Telemetry Bar**:
-///    - Sleek read-only single-line monospaced readout:
-///      `[ ● AI AUTO ]  24mm · ƒ/1.6 · 1/250s · ISO 125 · 5600K · -0.3EV`
-///    - Smooth `.contentTransition(.numericText())` ticking + 1.2s warm Leica amber pulse on any field
-///      in `recentlyAIAdjustedFields` so the camera visibly pilots itself like a cinema rig.
-///    - Zero anxiety banners (no `AI ✕`, no orange `高光溢出`, no yellow `环境光已变化`).
+/// 1. **Calm, Synchronized Center Guidance (Single Visual Mode, Zero Flicker/Collision)**:
+///    - Reads ONE atomic `GuidanceAlignmentState` snapshot from `MotionGuidanceTracker` so arrow,
+///      label, dot, and visual style NEVER contradict each other.
+///    - `.reticle` (pan/tilt): thin `72pt` fixed center ring + ONE `14pt` gliding amber dot + ONE
+///      directional chevron clearly outside the ring (zero overlapping radial progress ring).
+///    - `.levelOnly` (roll): ONLY a sleek horizontal balance bar (no dot fighting a spinning arrow).
+///    - `.distance` (`closer`/`back`): clean step-distance icon inside the ring.
+///    - `.aligned`: crisp emerald ring + checkmark + **`拍！`** badge.
+///    - Subtle tappable **`✕`** inside the cue pill (hit-testing ONLY on the pill, never blocking tap-to-focus).
+/// 2. **Guaranteed Single-Line Cinema Autopilot Telemetry Bar**:
+///    - `[ ● AI ] 24mm · ƒ/1.6 · 1/250s · ISO 125 · 5600K · 0.0EV`
+///    - Every token enforces `.lineLimit(1)` + `.fixedSize(horizontal: true, vertical: false)` inside
+///      a compact `.minimumScaleFactor(0.75)` container — guaranteed 1 crisp line on 375pt/393pt iPhones.
 @MainActor
 public struct DirectorHUDOverlay: View {
     @ObservedObject public var motionTracker: MotionGuidanceTracker
@@ -26,6 +26,7 @@ public struct DirectorHUDOverlay: View {
     public let isAnalyzing: Bool
     public let thermalWarning: String?
     public let isProMode: Bool
+    public let onDismissGuidance: (() -> Void)?
     public let onTapTelemetryBar: (() -> Void)?
 
     @State private var arrowPulse: Bool = false
@@ -41,6 +42,7 @@ public struct DirectorHUDOverlay: View {
         isAnalyzing: Bool,
         thermalWarning: String? = nil,
         isProMode: Bool = false,
+        onDismissGuidance: (() -> Void)? = nil,
         onTapTelemetryBar: (() -> Void)? = nil
     ) {
         self.motionTracker = motionTracker
@@ -51,26 +53,28 @@ public struct DirectorHUDOverlay: View {
         self.isAnalyzing = isAnalyzing
         self.thermalWarning = thermalWarning
         self.isProMode = isProMode
+        self.onDismissGuidance = onDismissGuidance
         self.onTapTelemetryBar = onTapTelemetryBar
     }
 
     public var body: some View {
+        let state = motionTracker.alignmentState
+
         ZStack {
-            // 1. Subtle Offline Horizon Level (non-intrusive hairline when upright within ±12°)
-            if !motionTracker.hasActiveGuidance && motionTracker.isWithinHorizonIndicatorRange {
+            // 1. Subtle Offline Horizon Level (only when idle & upright within ±12°)
+            if !state.hasActiveGuidance && motionTracker.isWithinHorizonIndicatorRange {
                 offlineHorizonLevel
                     .allowsHitTesting(false)
                     .transition(.opacity)
             }
 
-            // 2. Center 60fps Visual Arrow + Target Ring + Alignment Dot + Instant Lock-In
-            if motionTracker.hasActiveGuidance {
-                activeSpatialReticle
-                    .allowsHitTesting(false)
-                    .transition(.opacity.combined(with: .scale(scale: 0.94)))
+            // 2. Calm Center Visual Guidance (ONE atomic visual mode per activeVisualStyle)
+            if state.hasActiveGuidance && state.visualStyle != .none {
+                activeGuidanceView(state: state)
+                    .transition(.opacity)
             }
 
-            // 3. Top thermal notice & Bottom Cinema Autopilot Dashboard
+            // 3. Top thermal notice & Bottom Single-Line Cinema Autopilot Dashboard
             VStack(spacing: 8) {
                 if let thermalWarning, !thermalWarning.isEmpty {
                     HStack(spacing: 6) {
@@ -91,7 +95,7 @@ public struct DirectorHUDOverlay: View {
 
                 Spacer(minLength: 0)
 
-                if isAnalyzing && !motionTracker.hasActiveGuidance {
+                if isAnalyzing && !state.hasActiveGuidance {
                     HStack(spacing: 7) {
                         ProgressView()
                             .progressViewStyle(.circular)
@@ -100,6 +104,7 @@ public struct DirectorHUDOverlay: View {
                         Text("正在看画面…")
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(.white.opacity(0.92))
+                            .lineLimit(1)
                     }
                     .padding(.horizontal, 13)
                     .padding(.vertical, 7)
@@ -111,11 +116,11 @@ public struct DirectorHUDOverlay: View {
 
                 cinemaAutopilotDashboard
             }
-            .padding(.horizontal, 12)
+            .padding(.horizontal, 10)
             .padding(.vertical, 10)
         }
         .onAppear {
-            withAnimation(.easeInOut(duration: 0.65).repeatForever(autoreverses: true)) {
+            withAnimation(.easeInOut(duration: 0.72).repeatForever(autoreverses: true)) {
                 arrowPulse = true
             }
         }
@@ -126,7 +131,6 @@ public struct DirectorHUDOverlay: View {
     private var offlineHorizonLevel: some View {
         let levelColor: Color = motionTracker.isHorizonLevel ? emerald : .white.opacity(0.42)
         return ZStack {
-            // Fixed left/right reference ticks
             HStack(spacing: 84) {
                 Capsule()
                     .fill(levelColor.opacity(0.7))
@@ -136,191 +140,256 @@ public struct DirectorHUDOverlay: View {
                     .frame(width: 14, height: 1.5)
             }
 
-            // Live rotating center balance bar
             Capsule()
                 .fill(levelColor)
                 .frame(width: motionTracker.isHorizonLevel ? 74 : 58, height: motionTracker.isHorizonLevel ? 2.2 : 1.5)
                 .rotationEffect(.degrees(motionTracker.horizonRollDegrees))
                 .animation(.interactiveSpring(response: 0.14, dampingFraction: 0.85), value: motionTracker.horizonRollDegrees)
-                .animation(.snappy(duration: 0.18), value: motionTracker.isHorizonLevel)
         }
     }
 
-    // MARK: - 60fps Visual Arrow + Target Ring + Floating Alignment Dot
+    // MARK: - Atomic Center Guidance View (Zero Arrow/Label/Dot Contradiction)
 
-    private var activeSpatialReticle: some View {
-        let aligned = motionTracker.isAligned
-        let direction = motionTracker.liveDirection
-        let ringColor: Color = aligned ? emerald : Color("AccentColor")
-        let dotTravel: CGFloat = 56.0
-        let dotX = CGFloat(motionTracker.dotOffsetX) * dotTravel
-        let dotY = CGFloat(motionTracker.dotOffsetY) * dotTravel
+    private func activeGuidanceView(state: GuidanceAlignmentState) -> some View {
+        VStack(spacing: 14) {
+            // Non-interactive visual indicator so tap-to-focus works seamlessly anywhere on the preview
+            guidanceVisualCenter(state: state)
+                .frame(width: 240, height: 196)
+                .allowsHitTesting(false)
 
-        return VStack(spacing: 14) {
-            ZStack {
-                // Big directional arrow positioned cleanly along the move direction
-                if !aligned {
-                    directionalArrowView(for: direction)
-                        .offset(arrowPlacementOffset(for: direction))
-                }
-
-                // Target Ring + Radial Alignment Progress Arc
-                ZStack {
-                    Circle()
-                        .fill(aligned ? emerald.opacity(0.18) : Color.black.opacity(0.24))
-                        .frame(width: 82, height: 82)
-
-                    Circle()
-                        .strokeBorder(
-                            aligned ? emerald : Color.white.opacity(0.32),
-                            lineWidth: aligned ? 3.2 : 1.8
-                        )
-                        .frame(width: 82, height: 82)
-
-                    if !aligned {
-                        Circle()
-                            .trim(from: 0, to: CGFloat(max(0.06, motionTracker.alignmentProgress)))
-                            .stroke(
-                                ringColor,
-                                style: StrokeStyle(lineWidth: 3.0, lineCap: .round)
-                            )
-                            .rotationEffect(.degrees(-90))
-                            .frame(width: 82, height: 82)
-                            .animation(.linear(duration: 0.08), value: motionTracker.alignmentProgress)
-                    }
-
-                    // Subtle center crosshair inside target ring
-                    if !aligned {
-                        Path { path in
-                            path.move(to: CGPoint(x: 41 - 7, y: 41))
-                            path.addLine(to: CGPoint(x: 41 + 7, y: 41))
-                            path.move(to: CGPoint(x: 41, y: 41 - 7))
-                            path.addLine(to: CGPoint(x: 41, y: 41 + 7))
-                        }
-                        .stroke(Color.white.opacity(0.45), lineWidth: 1.2)
-                        .frame(width: 82, height: 82)
-                    }
-
-                    // Live 60fps Alignment Dot (glides into center and snaps emerald!)
-                    if aligned {
-                        VStack(spacing: 1) {
-                            Image(systemName: "checkmark")
-                                .font(.system(size: 26, weight: .bold))
-                                .foregroundStyle(emerald)
-                        }
-                        .transition(.scale(scale: 0.6).combined(with: .opacity))
-                    } else if direction != .closer && direction != .back {
-                        Circle()
-                            .fill(Color("AccentColor"))
-                            .frame(width: 18, height: 18)
-                            .overlay(Circle().strokeBorder(.white, lineWidth: 2))
-                            .shadow(color: Color("AccentColor").opacity(0.7), radius: 8)
-                            .offset(x: dotX, y: dotY)
-                            .animation(.interactiveSpring(response: 0.12, dampingFraction: 0.82), value: dotX)
-                            .animation(.interactiveSpring(response: 0.12, dampingFraction: 0.82), value: dotY)
-                    } else {
-                        // Step-distance icon inside ring when closer/back
-                        Image(systemName: direction == .closer ? "plus.magnifyingglass" : "minus.magnifyingglass")
-                            .font(.system(size: 28, weight: .bold))
-                            .foregroundStyle(Color("AccentColor"))
-                            .scaleEffect(arrowPulse ? 1.12 : 0.94)
-                    }
-                }
-                .scaleEffect(aligned ? 1.08 : 1.0)
-                .animation(.spring(response: 0.28, dampingFraction: 0.65), value: aligned)
-            }
-            .frame(width: 240, height: 210)
-
-            // Crisp 2–4 Chinese char cue pill (NEVER long sentences, NEVER scores/jargon!)
-            HStack(spacing: 6) {
-                if aligned {
-                    Image(systemName: "checkmark.circle.fill")
-                        .font(.system(size: 16, weight: .bold))
-                }
-                Text(aligned ? "拍！" : motionTracker.liveShortLabel)
-                    .font(.system(size: aligned ? 19 : 17, weight: .bold, design: .rounded))
-            }
-            .foregroundStyle(aligned ? .black : .white)
-            .padding(.horizontal, aligned ? 20 : 16)
-            .padding(.vertical, 8)
-            .background(
-                aligned ? emerald : Color.black.opacity(0.68),
-                in: Capsule()
-            )
-            .overlay(
-                Capsule().strokeBorder(
-                    aligned ? Color.white.opacity(0.45) : Color("AccentColor").opacity(0.7),
-                    lineWidth: 1.2
-                )
-            )
-            .shadow(color: (aligned ? emerald : Color.black).opacity(0.45), radius: 10, y: 4)
-            .animation(.spring(response: 0.26, dampingFraction: 0.72), value: aligned)
-            .animation(.snappy(duration: 0.18), value: motionTracker.liveShortLabel)
+            // Compact cue pill (ONLY this pill accepts tap on `✕` to dismiss)
+            guidanceCuePill(state: state)
         }
     }
 
     @ViewBuilder
-    private func directionalArrowView(for direction: MoveDirection) -> some View {
-        let spec = arrowSpec(for: direction)
-        if !spec.symbolName.isEmpty {
-            Image(systemName: spec.symbolName)
-                .font(.system(size: 50, weight: .bold))
-                .foregroundStyle(Color("AccentColor"))
-                .shadow(color: .black.opacity(0.75), radius: 8, y: 2)
-                .offset(spec.shift)
+    private func guidanceVisualCenter(state: GuidanceAlignmentState) -> some View {
+        switch state.visualStyle {
+        case .none:
+            EmptyView()
+
+        case .reticle:
+            reticleGuidanceView(state: state)
+
+        case .levelOnly:
+            activeLevelGuidanceView
+
+        case .distance:
+            distanceGuidanceView(direction: state.liveDirection)
+
+        case .aligned:
+            alignedGuidanceView
         }
     }
 
-    private func arrowSpec(for direction: MoveDirection) -> (symbolName: String, shift: CGSize) {
-        let pulseShift: CGFloat = arrowPulse ? 10 : -2
+    private func reticleGuidanceView(state: GuidanceAlignmentState) -> some View {
+        let dotTravel: CGFloat = 34.0
+        let dotX = CGFloat(state.dotOffsetX) * dotTravel
+        let dotY = CGFloat(state.dotOffsetY) * dotTravel
+        let arrow = directionalChevronSpec(for: state.liveDirection)
+
+        return ZStack {
+            // Directional chevron clearly outside the ring (never collides with dot!)
+            if !arrow.symbolName.isEmpty {
+                Image(systemName: arrow.symbolName)
+                    .font(.system(size: 40, weight: .bold))
+                    .foregroundStyle(Color("AccentColor"))
+                    .shadow(color: .black.opacity(0.75), radius: 8, y: 2)
+                    .offset(
+                        x: arrow.baseOffset.width + arrow.pulseOffset.width,
+                        y: arrow.baseOffset.height + arrow.pulseOffset.height
+                    )
+            }
+
+            // Clean thin fixed center target ring (72pt, no noisy progress arc)
+            ZStack {
+                Circle()
+                    .fill(Color.black.opacity(0.20))
+                    .frame(width: 72, height: 72)
+
+                Circle()
+                    .strokeBorder(Color.white.opacity(0.45), lineWidth: 1.6)
+                    .frame(width: 72, height: 72)
+
+                // Minimalist center crosshair
+                Path { path in
+                    path.move(to: CGPoint(x: 36 - 6, y: 36))
+                    path.addLine(to: CGPoint(x: 36 + 6, y: 36))
+                    path.move(to: CGPoint(x: 36, y: 36 - 6))
+                    path.addLine(to: CGPoint(x: 36, y: 36 + 6))
+                }
+                .stroke(Color.white.opacity(0.42), lineWidth: 1.0)
+                .frame(width: 72, height: 72)
+
+                // ONE calm gliding amber dot (14pt)
+                Circle()
+                    .fill(Color("AccentColor"))
+                    .frame(width: 14, height: 14)
+                    .overlay(Circle().strokeBorder(.white, lineWidth: 1.5))
+                    .shadow(color: Color("AccentColor").opacity(0.65), radius: 6)
+                    .offset(x: dotX, y: dotY)
+            }
+        }
+    }
+
+    private var activeLevelGuidanceView: some View {
+        let isFlat = abs(motionTracker.horizonRollDegrees) <= 2.0
+        let barColor: Color = isFlat ? emerald : Color("AccentColor")
+
+        return ZStack {
+            // Fixed horizontal reference ticks
+            HStack(spacing: 112) {
+                Capsule()
+                    .fill(Color.white.opacity(0.65))
+                    .frame(width: 22, height: 2.2)
+                Capsule()
+                    .fill(Color.white.opacity(0.65))
+                    .frame(width: 22, height: 2.2)
+            }
+
+            // Live rotating balance bar (NO dot fighting a spinning arrow!)
+            Capsule()
+                .fill(barColor)
+                .frame(width: 96, height: 3.2)
+                .shadow(color: barColor.opacity(0.6), radius: 6)
+                .rotationEffect(.degrees(motionTracker.horizonRollDegrees))
+                .animation(.interactiveSpring(response: 0.14, dampingFraction: 0.85), value: motionTracker.horizonRollDegrees)
+        }
+    }
+
+    private func distanceGuidanceView(direction: MoveDirection) -> some View {
+        let symbol = (direction == .closer) ? "plus.magnifyingglass" : "minus.magnifyingglass"
+        return ZStack {
+            Circle()
+                .fill(Color.black.opacity(0.24))
+                .frame(width: 72, height: 72)
+            Circle()
+                .strokeBorder(Color("AccentColor").opacity(0.8), lineWidth: 2.0)
+                .frame(width: 72, height: 72)
+            Image(systemName: symbol)
+                .font(.system(size: 28, weight: .bold))
+                .foregroundStyle(Color("AccentColor"))
+                .scaleEffect(arrowPulse ? 1.10 : 0.94)
+        }
+    }
+
+    private var alignedGuidanceView: some View {
+        ZStack {
+            Circle()
+                .fill(emerald.opacity(0.20))
+                .frame(width: 76, height: 76)
+            Circle()
+                .strokeBorder(emerald, lineWidth: 3.0)
+                .frame(width: 76, height: 76)
+            Image(systemName: "checkmark")
+                .font(.system(size: 28, weight: .bold))
+                .foregroundStyle(emerald)
+        }
+        .shadow(color: emerald.opacity(0.45), radius: 10)
+    }
+
+    private func guidanceCuePill(state: GuidanceAlignmentState) -> some View {
+        let aligned = state.visualStyle == .aligned || state.isAligned
+
+        return HStack(spacing: 8) {
+            if aligned {
+                Image(systemName: "checkmark.circle.fill")
+                    .font(.system(size: 16, weight: .bold))
+            }
+
+            Text(aligned ? "拍！" : state.liveShortLabel)
+                .font(.system(size: aligned ? 18 : 16, weight: .bold, design: .rounded))
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+
+            if let onDismissGuidance {
+                Button(action: onDismissGuidance) {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundStyle(aligned ? .black.opacity(0.65) : .white.opacity(0.70))
+                        .frame(width: 22, height: 22)
+                        .background(
+                            (aligned ? Color.black.opacity(0.12) : Color.white.opacity(0.14)),
+                            in: Circle()
+                        )
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("关闭引导")
+            }
+        }
+        .foregroundStyle(aligned ? .black : .white)
+        .padding(.leading, aligned ? 16 : 14)
+        .padding(.trailing, onDismissGuidance != nil ? 8 : (aligned ? 18 : 14))
+        .padding(.vertical, 7)
+        .background(
+            aligned ? emerald : Color.black.opacity(0.70),
+            in: Capsule()
+        )
+        .overlay(
+            Capsule().strokeBorder(
+                aligned ? Color.white.opacity(0.45) : Color("AccentColor").opacity(0.65),
+                lineWidth: 1.1
+            )
+        )
+        .shadow(color: (aligned ? emerald : Color.black).opacity(0.42), radius: 8, y: 3)
+    }
+
+    private struct DirectionalChevronSpec {
+        let symbolName: String
+        let baseOffset: CGSize
+        let pulseOffset: CGSize
+    }
+
+    private func directionalChevronSpec(for direction: MoveDirection) -> DirectionalChevronSpec {
+        let pulse: CGFloat = arrowPulse ? 7 : -1
         switch direction {
         case .left:
-            return ("arrow.left", CGSize(width: -pulseShift, height: 0))
+            return DirectionalChevronSpec(
+                symbolName: "chevron.left",
+                baseOffset: CGSize(width: -78, height: 0),
+                pulseOffset: CGSize(width: -pulse, height: 0)
+            )
         case .right:
-            return ("arrow.right", CGSize(width: pulseShift, height: 0))
+            return DirectionalChevronSpec(
+                symbolName: "chevron.right",
+                baseOffset: CGSize(width: 78, height: 0),
+                pulseOffset: CGSize(width: pulse, height: 0)
+            )
         case .up, .tiltUp:
-            return ("arrow.up", CGSize(width: 0, height: -pulseShift))
+            return DirectionalChevronSpec(
+                symbolName: "chevron.up",
+                baseOffset: CGSize(width: 0, height: -70),
+                pulseOffset: CGSize(width: 0, height: -pulse)
+            )
         case .down, .tiltDown:
-            return ("arrow.down", CGSize(width: 0, height: pulseShift))
-        case .levelLeft:
-            return ("arrow.counterclockwise", CGSize(width: 0, height: -pulseShift * 0.4))
-        case .levelRight:
-            return ("arrow.clockwise", CGSize(width: 0, height: -pulseShift * 0.4))
-        case .closer:
-            return ("chevron.up.2", CGSize(width: 0, height: -pulseShift))
-        case .back:
-            return ("chevron.down.2", CGSize(width: 0, height: pulseShift))
-        case .holdStill:
-            return ("", .zero)
+            return DirectionalChevronSpec(
+                symbolName: "chevron.down",
+                baseOffset: CGSize(width: 0, height: 70),
+                pulseOffset: CGSize(width: 0, height: pulse)
+            )
+        case .levelLeft, .levelRight, .closer, .back, .holdStill:
+            return DirectionalChevronSpec(symbolName: "", baseOffset: .zero, pulseOffset: .zero)
         }
     }
 
-    private func arrowPlacementOffset(for direction: MoveDirection) -> CGSize {
-        switch direction {
-        case .left: return CGSize(width: -84, height: 0)
-        case .right: return CGSize(width: 84, height: 0)
-        case .up, .tiltUp, .closer, .levelLeft, .levelRight: return CGSize(width: 0, height: -76)
-        case .down, .tiltDown, .back: return CGSize(width: 0, height: 76)
-        case .holdStill: return .zero
-        }
-    }
-
-    // MARK: - Read-Only Cinema Autopilot Dashboard Telemetry Bar
+    // MARK: - Single-Line Cinema Autopilot Dashboard Telemetry Bar (Zero Wrap on 375pt / 393pt!)
 
     private var cinemaAutopilotDashboard: some View {
-        let barContent = HStack(spacing: 5) {
-            // Live Cinema Autopilot breathing indicator
-            HStack(spacing: 4) {
+        let barContent = HStack(spacing: 4) {
+            HStack(spacing: 3) {
                 Circle()
                     .fill(isHardwareLockedByAI || !recentlyAIAdjustedFields.isEmpty ? Color("AccentColor") : emerald)
-                    .frame(width: 5.5, height: 5.5)
-                Text("AI AUTO")
+                    .frame(width: 5, height: 5)
+                Text("AI")
                     .font(.system(size: 9.5, weight: .bold, design: .monospaced))
-                    .foregroundStyle(.white.opacity(0.85))
+                    .foregroundStyle(.white.opacity(0.90))
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
             }
             .padding(.horizontal, 6)
             .padding(.vertical, 2)
-            .background(Color.white.opacity(0.10), in: Capsule())
+            .background(Color.white.opacity(0.11), in: Capsule())
+            .fixedSize(horizontal: true, vertical: false)
 
             telemetrySegment("\(telemetry.equivalentFocalLengthMM)mm", highlighted: recentlyAIAdjustedFields.contains(.zoom))
             dot
@@ -334,9 +403,12 @@ public struct DirectorHUDOverlay: View {
             dot
             telemetrySegment(formattedEV, highlighted: recentlyAIAdjustedFields.contains(.evBias))
         }
-        .font(.system(size: 10.5, weight: .medium, design: .monospaced))
-        .padding(.horizontal, 10)
-        .padding(.vertical, 6)
+        .font(.system(size: 10, weight: .medium, design: .monospaced))
+        .monospacedDigit()
+        .lineLimit(1)
+        .minimumScaleFactor(0.75)
+        .padding(.horizontal, 9)
+        .padding(.vertical, 5.5)
         .background(.black.opacity(0.56), in: Capsule())
         .overlay(
             Capsule().strokeBorder(
@@ -362,15 +434,18 @@ public struct DirectorHUDOverlay: View {
 
     private func telemetrySegment(_ text: String, highlighted: Bool) -> some View {
         Text(text)
+            .lineLimit(1)
+            .fixedSize(horizontal: true, vertical: false)
             .contentTransition(.numericText())
-            .foregroundStyle(highlighted ? Color("AccentColor") : .white.opacity(0.78))
+            .foregroundStyle(highlighted ? Color("AccentColor") : .white.opacity(0.80))
             .fontWeight(highlighted ? .bold : .medium)
-            .scaleEffect(highlighted ? 1.06 : 1.0)
     }
 
     private var dot: some View {
         Text("·")
             .foregroundStyle(.white.opacity(0.32))
+            .lineLimit(1)
+            .fixedSize(horizontal: true, vertical: false)
     }
 
     private var formattedAperture: String {

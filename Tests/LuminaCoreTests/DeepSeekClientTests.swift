@@ -1324,4 +1324,278 @@ final class DeepSeekClientTests: XCTestCase {
             }
         }
     }
+
+    // MARK: - 11. V2.1 DirectorSessionMemory & Anti-Flip-Flop Dampener
+
+    func testDirectorSessionContextInjectedWithoutDuplicateImages() async throws {
+        let capturedBodies = LockedBox<[Data]>([])
+        let callIndex = LockedBox<Int>(0)
+
+        let turn1JSON = """
+        {
+          "sceneType": "sunset_portrait",
+          "compositionScore": 72,
+          "tip": "往左移",
+          "guidance": {
+            "direction": "left",
+            "amount": "small",
+            "yawDeltaDegrees": -4.0,
+            "shortLabel": "往左移",
+            "isAligned": false
+          },
+          "hardware": { "mode": "autoWithBias", "evBias": -0.5, "whiteBalanceKelvin": 6100 }
+        }
+        """
+
+        let turn2JSON = """
+        {
+          "sceneType": "sunset_portrait",
+          "compositionScore": 75,
+          "tip": "举高点",
+          "guidance": {
+            "direction": "up",
+            "amount": "small",
+            "pitchDeltaDegrees": 3.5,
+            "shortLabel": "举高点",
+            "isAligned": false
+          },
+          "hardware": { "mode": "autoWithBias", "evBias": -0.5, "whiteBalanceKelvin": 6100 }
+        }
+        """
+
+        let (client, _) = makeMockClient { request, body in
+            var bodies = capturedBodies.get()
+            bodies.append(body)
+            capturedBodies.set(bodies)
+
+            let idx = callIndex.get()
+            callIndex.set(idx + 1)
+            return try Self.makeChatCompletionResponse(
+                content: idx == 0 ? turn1JSON : turn2JSON,
+                url: request.url!
+            )
+        }
+
+        let clock = LockedBox<Date>(Date(timeIntervalSince1970: 1_735_100_000))
+        let coordinator = DirectorRequestCoordinator(
+            client: client,
+            nowProvider: { clock.get() }
+        )
+
+        let img = try makeSyntheticPNGData(width: 400, height: 300)
+        let first = try await coordinator.requestAnalysis(
+            imageData: img,
+            telemetry: .neutral,
+            capabilities: .iPhone18ProMain,
+            userIntent: "拍暖一点，显腿长"
+        )
+        XCTAssertEqual(first.guidance?.direction, .left)
+
+        // Advance clock by 3 seconds and submit follow-up without repeating voice intent
+        clock.set(clock.get().addingTimeInterval(3.0))
+        let second = try await coordinator.requestAnalysis(
+            imageData: img,
+            telemetry: .neutral,
+            capabilities: .iPhone18ProMain,
+            userIntent: nil
+        )
+        XCTAssertEqual(second.guidance?.direction, .up)
+
+        let bodies = capturedBodies.get()
+        XCTAssertEqual(bodies.count, 2)
+
+        // Turn 2 payload must include text-only recentSession + activeUserPreference and ONLY 1 image_url
+        let decodedTurn2 = try JSONDecoder().decode(DeepSeekChatRequest.self, from: bodies[1])
+        XCTAssertEqual(decodedTurn2.messages.count, 2)
+        guard case .parts(let parts) = decodedTurn2.messages[1].content else {
+            return XCTFail("Expected multimodal parts for turn 2")
+        }
+        let imageParts = parts.filter {
+            if case .imageURL = $0 { return true }
+            return false
+        }
+        XCTAssertEqual(imageParts.count, 1, "Session memory must NEVER duplicate prior images")
+
+        if case .text(let promptText) = parts[0] {
+            XCTAssertTrue(promptText.contains("recentSession"))
+            XCTAssertTrue(promptText.contains("拍暖一点，显腿长"))
+            XCTAssertTrue(promptText.contains("direction=left"))
+            XCTAssertTrue(promptText.contains("3s ago"))
+        } else {
+            XCTFail("Expected text part first in turn 2")
+        }
+
+        XCTAssertTrue(PromptBuilder.directorSystemPrompt.contains("recentSession"))
+        XCTAssertTrue(PromptBuilder.directorSystemPrompt.contains("NEVER flip-flop"))
+    }
+
+    func testDirectorSessionMemoryExpirationAndSlidingWindow() {
+        var memory = DirectorSessionMemory()
+        let t0 = Date(timeIntervalSince1970: 1_735_200_000)
+
+        // Record 6 turns -> sliding window caps to latest 4
+        for idx in 0..<6 {
+            let decision = DirectorDecision(
+                sceneType: "scene_\(idx)",
+                compositionScore: 70 + idx,
+                tip: "往左移",
+                guidance: SpatialGuidance(direction: .left, amount: .small, yawDeltaDegrees: -4.0, shortLabel: "往左移", isAligned: false)
+            )
+            memory.record(
+                decision: decision,
+                userIntent: idx == 0 ? "暖色胶片" : nil,
+                now: t0.addingTimeInterval(Double(idx) * 2.0)
+            )
+        }
+
+        let snapAt12s = memory.snapshot(now: t0.addingTimeInterval(12.0))
+        XCTAssertEqual(snapAt12s.recentTurns.count, 4)
+        XCTAssertEqual(snapAt12s.recentTurns.first?.sceneType, "scene_2")
+        XCTAssertEqual(snapAt12s.recentTurns.last?.sceneType, "scene_5")
+        XCTAssertEqual(snapAt12s.activeUserPreference, "暖色胶片")
+
+        // At t0 + 95s: turns from t0+4s (91s old) expired, while t0+10s (85s old) remains; preference (95s < 180s) remains
+        let snapAt95s = memory.snapshot(now: t0.addingTimeInterval(95.0))
+        XCTAssertEqual(snapAt95s.recentTurns.map(\.sceneType), ["scene_3", "scene_4", "scene_5"])
+        XCTAssertEqual(snapAt95s.activeUserPreference, "暖色胶片")
+
+        // At t0 + 101s: all turns expired (>90s since t0+10s), preference still alive (101s < 180s)
+        let snapAt101s = memory.snapshot(now: t0.addingTimeInterval(101.0))
+        XCTAssertTrue(snapAt101s.recentTurns.isEmpty)
+        XCTAssertEqual(snapAt101s.activeUserPreference, "暖色胶片")
+
+        // At t0 + 181s: spoken preference also expired (>180s since t0)
+        let snapAt181s = memory.snapshot(now: t0.addingTimeInterval(181.0))
+        XCTAssertTrue(snapAt181s.isEmpty)
+    }
+
+    func testDirectorSessionFlipFlopDampenerAndGrossOvershootPassthrough() async throws {
+        var memory = DirectorSessionMemory()
+        let t0 = Date(timeIntervalSince1970: 1_735_300_000)
+
+        let leftDecision = DirectorDecision(
+            sceneType: "portrait",
+            compositionScore: 72,
+            tip: "往左移",
+            guidance: SpatialGuidance(direction: .left, amount: .small, yawDeltaDegrees: -4.0, shortLabel: "往左移", isAligned: false)
+        )
+        memory.record(decision: leftDecision, userIntent: nil, now: t0)
+
+        // 1) 2s later: opposite `.small` -> dampened to aligned "完美"
+        let rightSmall = DirectorDecision(
+            sceneType: "portrait",
+            compositionScore: 71,
+            tip: "往右移",
+            guidance: SpatialGuidance(direction: .right, amount: .small, yawDeltaDegrees: 3.5, shortLabel: "往右移", isAligned: false)
+        )
+        let dampenedSmall = memory.stabilize(decision: rightSmall, now: t0.addingTimeInterval(2.0))
+        XCTAssertEqual(dampenedSmall.guidance?.direction, .holdStill)
+        XCTAssertEqual(dampenedSmall.guidance?.amount, MoveAmount.none)
+        XCTAssertEqual(dampenedSmall.guidance?.isAligned, true)
+        XCTAssertEqual(dampenedSmall.guidance?.shortLabel, "完美")
+        XCTAssertEqual(dampenedSmall.tip, "完美")
+
+        // 2) 3s later: opposite `.medium` with decent score (>= 76) -> dampened to aligned "完美"
+        let rightMediumDecent = DirectorDecision(
+            sceneType: "portrait",
+            compositionScore: 78,
+            tip: "往右移",
+            guidance: SpatialGuidance(direction: .right, amount: .medium, yawDeltaDegrees: 6.0, shortLabel: "往右移", isAligned: false)
+        )
+        let dampenedMedium = memory.stabilize(decision: rightMediumDecent, now: t0.addingTimeInterval(3.0))
+        XCTAssertEqual(dampenedMedium.guidance?.direction, .holdStill)
+        XCTAssertEqual(dampenedMedium.guidance?.isAligned, true)
+
+        // 3) 2s later: opposite `.large` gross overshoot -> NOT dampened (still corrects)
+        let rightLarge = DirectorDecision(
+            sceneType: "portrait",
+            compositionScore: 52,
+            tip: "往右移",
+            guidance: SpatialGuidance(direction: .right, amount: .large, yawDeltaDegrees: 14.0, shortLabel: "往右移", isAligned: false)
+        )
+        let notDampenedLarge = memory.stabilize(decision: rightLarge, now: t0.addingTimeInterval(2.0))
+        XCTAssertEqual(notDampenedLarge.guidance?.direction, .right)
+        XCTAssertEqual(notDampenedLarge.guidance?.amount, .large)
+        XCTAssertEqual(notDampenedLarge.guidance?.isAligned, false)
+
+        // 4) 11s later (>= 10s window): opposite `.small` -> NOT dampened
+        let afterWindow = memory.stabilize(decision: rightSmall, now: t0.addingTimeInterval(11.0))
+        XCTAssertEqual(afterWindow.guidance?.direction, .right)
+        XCTAssertEqual(afterWindow.guidance?.isAligned, false)
+
+        // 5) Opposite pairs on vertical, roll, and distance axes
+        XCTAssertTrue(DirectorSessionMemory.areOppositeDirections(.up, .down))
+        XCTAssertTrue(DirectorSessionMemory.areOppositeDirections(.up, .tiltDown))
+        XCTAssertTrue(DirectorSessionMemory.areOppositeDirections(.tiltUp, .down))
+        XCTAssertTrue(DirectorSessionMemory.areOppositeDirections(.levelLeft, .levelRight))
+        XCTAssertTrue(DirectorSessionMemory.areOppositeDirections(.closer, .back))
+        XCTAssertFalse(DirectorSessionMemory.areOppositeDirections(.left, .up))
+
+        // 6) End-to-end inside DirectorRequestCoordinator: left -> 2s later right(.small) => snaps to "完美"
+        let turnCounter = LockedBox<Int>(0)
+        let (client, _) = makeMockClient { request, _ in
+            let idx = turnCounter.get()
+            turnCounter.set(idx + 1)
+            let payload: String
+            if idx == 0 {
+                payload = #"{"sceneType":"street","compositionScore":72,"tip":"往左移","guidance":{"direction":"left","amount":"small","yawDeltaDegrees":-4.0,"shortLabel":"往左移","isAligned":false},"hardware":{"mode":"autoWithBias"}}"#
+            } else {
+                payload = #"{"sceneType":"street","compositionScore":73,"tip":"往右移","guidance":{"direction":"right","amount":"small","yawDeltaDegrees":3.8,"shortLabel":"往右移","isAligned":false},"hardware":{"mode":"autoWithBias"}}"#
+            }
+            return try Self.makeChatCompletionResponse(content: payload, url: request.url!)
+        }
+
+        let clock = LockedBox<Date>(t0)
+        let coordinator = DirectorRequestCoordinator(client: client, nowProvider: { clock.get() })
+        let img = try makeSyntheticPNGData(width: 320, height: 240)
+
+        let d1 = try await coordinator.requestAnalysis(imageData: img, telemetry: .neutral, capabilities: .iPhone16Main)
+        XCTAssertEqual(d1.guidance?.direction, .left)
+
+        clock.set(t0.addingTimeInterval(2.0))
+        let d2 = try await coordinator.requestAnalysis(imageData: img, telemetry: .neutral, capabilities: .iPhone16Main)
+        XCTAssertEqual(d2.guidance?.direction, .holdStill)
+        XCTAssertEqual(d2.guidance?.isAligned, true)
+        XCTAssertEqual(d2.guidance?.shortLabel, "完美")
+        XCTAssertEqual(d2.tip, "完美")
+    }
+
+    func testDirectorSessionShutterCapturedAndResetLifecycle() async throws {
+        let clock = LockedBox<Date>(Date(timeIntervalSince1970: 1_735_400_000))
+        let (client, _) = makeMockClient { request, _ in
+            let payload = #"{"sceneType":"cafe","compositionScore":70,"tip":"往左移","guidance":{"direction":"left","amount":"small","yawDeltaDegrees":-4.0,"shortLabel":"往左移","isAligned":false},"hardware":{"mode":"autoWithBias"}}"#
+            return try Self.makeChatCompletionResponse(content: payload, url: request.url!)
+        }
+
+        let coordinator = DirectorRequestCoordinator(client: client, nowProvider: { clock.get() })
+        let img = try makeSyntheticPNGData(width: 320, height: 240)
+
+        _ = try await coordinator.requestAnalysis(
+            imageData: img,
+            telemetry: .neutral,
+            capabilities: .iPhone16Main,
+            userIntent: "复古暖色调"
+        )
+
+        let beforeShutter = await coordinator.currentSessionSnapshot()
+        XCTAssertEqual(beforeShutter.recentTurns.count, 1)
+        XCTAssertEqual(beforeShutter.activeUserPreference, "复古暖色调")
+
+        // Shutter captured: clears framing turns, retains spoken preference
+        await coordinator.recordShutterCaptured()
+        let afterShutter = await coordinator.currentSessionSnapshot()
+        XCTAssertTrue(afterShutter.recentTurns.isEmpty)
+        XCTAssertEqual(afterShutter.activeUserPreference, "复古暖色调")
+
+        // resetSession(preserveUserPreference: true) keeps preference
+        await coordinator.resetSession(preserveUserPreference: true)
+        let afterSoftReset = await coordinator.currentSessionSnapshot()
+        XCTAssertEqual(afterSoftReset.activeUserPreference, "复古暖色调")
+
+        // resetSession() clears everything
+        await coordinator.resetSession()
+        let afterFullReset = await coordinator.currentSessionSnapshot()
+        XCTAssertTrue(afterFullReset.isEmpty)
+        XCTAssertNil(afterFullReset.activeUserPreference)
+    }
 }

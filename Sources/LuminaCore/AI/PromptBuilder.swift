@@ -78,6 +78,12 @@ public enum PromptBuilder: Sendable {
     - AUTO-ALIGN THRESHOLD: If `compositionScore >= 82` OR angular deltas are tiny (`|pitchDeltaDegrees| < 2.5` AND `|rollDeltaDegrees| < 2.0` AND `|yawDeltaDegrees| < 3.0`), you MUST output:
       `direction: "holdStill"`, `amount: "none"`, `isAligned: true`, `shortLabel: "完美"`, `tip: "完美"`.
 
+    SHORT-TERM SESSION & ANTI-CONTRADICTION RULES:
+    - When `recentSession` is provided, review the user's recent cues and `activeUserPreference`.
+    - NEVER flip-flop opposite directions back-to-back (e.g., telling the user "往右移" seconds after telling them "往左移") unless they severely overshot the frame (`amount: "large"`).
+    - If the user followed the previous cue and framing is now reasonably balanced, reward them immediately with `direction: "holdStill"`, `amount: "none"`, `isAligned: true`, `shortLabel: "完美"`, `tip: "完美"`.
+    - Respect `activeUserPreference` consistently across consecutive calls without forcing the user to repeat themselves.
+
     SILENT AUTOPILOT HARDWARE RULES:
     1. Tune exposure, white balance, focus point, and variable aperture quietly in `hardware` so the photo looks effortlessly great without user intervention.
     2. AVOID jarring unsolicited zoom jumps: leave `hardware.zoomFactor` as `null` UNLESS the user explicitly asks to zoom in or zoom out. If zooming on user request, pick ONLY an exact value from `capabilities.availableZoomFactors`.
@@ -305,12 +311,14 @@ public enum PromptBuilder: Sendable {
         encodedImage: EncodedImageResult,
         telemetry: CameraTelemetry,
         capabilities: CameraCapabilityProfile,
-        userIntent: String?
+        userIntent: String?,
+        sessionContext: DirectorSessionSnapshot? = nil
     ) -> [DeepSeekChatMessage] {
-        let userText = formatDirectorUserPrompt(
+        let userText = buildDirectorUserPayload(
             telemetry: telemetry,
             capabilities: capabilities,
-            userIntent: userIntent
+            userIntent: userIntent,
+            sessionContext: sessionContext
         )
         let imagePart = DeepSeekContentPart.imageURL(
             DeepSeekImageURL(url: encodedImage.dataURI, detail: ImageEncodingPreset.viewfinder.detail)
@@ -405,14 +413,31 @@ public enum PromptBuilder: Sendable {
 
     // MARK: - User Prompt Text Formatters
 
+    public static func buildDirectorUserPayload(
+        telemetry: CameraTelemetry,
+        capabilities: CameraCapabilityProfile,
+        userIntent: String?,
+        sessionContext: DirectorSessionSnapshot? = nil
+    ) -> String {
+        formatDirectorUserPrompt(
+            telemetry: telemetry,
+            capabilities: capabilities,
+            userIntent: userIntent,
+            sessionContext: sessionContext
+        )
+    }
+
     public static func formatDirectorUserPrompt(
         telemetry: CameraTelemetry,
         capabilities: CameraCapabilityProfile,
-        userIntent: String?
+        userIntent: String?,
+        sessionContext: DirectorSessionSnapshot? = nil
     ) -> String {
         let intentLine: String
         if let trimmed = userIntent?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty {
             intentLine = "User intent: \(trimmed)"
+        } else if let activePref = sessionContext?.activeUserPreference {
+            intentLine = "User intent: Auto-guide framing while honoring active preference \"\(activePref)\" (leave zoomFactor null unless zooming is requested)."
         } else {
             intentLine = "User intent: Auto-guide framing with visual SpatialGuidance and silently optimize optical settings (leave zoomFactor null unless zooming is requested)."
         }
@@ -420,17 +445,18 @@ public enum PromptBuilder: Sendable {
         let capabilitiesJSON = encodeCompactJSON(capabilities)
         let telemetryJSON = encodeCompactJSON(telemetry)
 
-        return """
-        \(intentLine)
+        var sections: [String] = [
+            intentLine,
+            "CameraCapabilityProfile (strict hardware boundaries):\n\(capabilitiesJSON)",
+            "CameraTelemetry (live optical & histogram state):\n\(telemetryJSON)"
+        ]
 
-        CameraCapabilityProfile (strict hardware boundaries):
-        \(capabilitiesJSON)
+        if let sessionSummary = sessionContext?.formattedPromptSummary(), !sessionSummary.isEmpty {
+            sections.append("recentSession (short-term text memory — keep cues consistent and avoid flip-flopping):\n\(sessionSummary)")
+        }
 
-        CameraTelemetry (live optical & histogram state):
-        \(telemetryJSON)
-
-        Respond with a single valid DirectorDecision JSON object including `guidance` (with 2-4 Chinese char `shortLabel`, zero photography jargon).
-        """
+        sections.append("Respond with a single valid DirectorDecision JSON object including `guidance` (with 2-4 Chinese char `shortLabel`, zero photography jargon).")
+        return sections.joined(separator: "\n\n")
     }
 
     public static func formatDarkroomInitialUserPrompt(

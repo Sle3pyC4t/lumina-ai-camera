@@ -1061,6 +1061,266 @@ public enum AITestSuite {
                 }
             }
         }
+
+        await runner.runAsync("DeepSeekClientTests.directorSessionContextInjectedWithoutDuplicateImages") {
+            let capturedBodies = AILockedBox<[Data]>([])
+            let callIndex = AILockedBox<Int>(0)
+
+            let turn1JSON = """
+            {
+              "sceneType": "sunset_portrait",
+              "compositionScore": 72,
+              "tip": "往左移",
+              "guidance": {
+                "direction": "left",
+                "amount": "small",
+                "yawDeltaDegrees": -4.0,
+                "shortLabel": "往左移",
+                "isAligned": false
+              },
+              "hardware": { "mode": "autoWithBias", "evBias": -0.5, "whiteBalanceKelvin": 6100 }
+            }
+            """
+
+            let turn2JSON = """
+            {
+              "sceneType": "sunset_portrait",
+              "compositionScore": 75,
+              "tip": "举高点",
+              "guidance": {
+                "direction": "up",
+                "amount": "small",
+                "pitchDeltaDegrees": 3.5,
+                "shortLabel": "举高点",
+                "isAligned": false
+              },
+              "hardware": { "mode": "autoWithBias", "evBias": -0.5, "whiteBalanceKelvin": 6100 }
+            }
+            """
+
+            let (client, host, _) = makeMockClient { request, body in
+                var bodies = capturedBodies.get()
+                bodies.append(body)
+                capturedBodies.set(bodies)
+
+                let idx = callIndex.get()
+                callIndex.set(idx + 1)
+                return try makeChatCompletionResponse(
+                    content: idx == 0 ? turn1JSON : turn2JSON,
+                    url: request.url!
+                )
+            }
+            defer { AIMockURLProtocol.unregisterHandler(for: host) }
+
+            let clock = AILockedBox<Date>(Date(timeIntervalSince1970: 1_735_100_000))
+            let coordinator = DirectorRequestCoordinator(
+                client: client,
+                nowProvider: { clock.get() }
+            )
+
+            let img = try makeSyntheticPNGData(width: 400, height: 300)
+            let first = try await coordinator.requestAnalysis(
+                imageData: img,
+                telemetry: .neutral,
+                capabilities: .iPhone18ProMain,
+                userIntent: "拍暖一点，显腿长"
+            )
+            try assertEqual(first.guidance?.direction, .left)
+
+            clock.set(clock.get().addingTimeInterval(3.0))
+            let second = try await coordinator.requestAnalysis(
+                imageData: img,
+                telemetry: .neutral,
+                capabilities: .iPhone18ProMain,
+                userIntent: nil
+            )
+            try assertEqual(second.guidance?.direction, .up)
+
+            let bodies = capturedBodies.get()
+            try assertEqual(bodies.count, 2)
+
+            let decodedTurn2 = try JSONDecoder().decode(DeepSeekChatRequest.self, from: bodies[1])
+            try assertEqual(decodedTurn2.messages.count, 2)
+            guard case .parts(let parts) = decodedTurn2.messages[1].content else {
+                try fail("Expected multimodal parts for turn 2")
+            }
+            let imageParts = parts.filter {
+                if case .imageURL = $0 { return true }
+                return false
+            }
+            try assertEqual(imageParts.count, 1, "Session memory must NEVER duplicate prior images")
+
+            if case .text(let promptText) = parts[0] {
+                try assertTrue(promptText.contains("recentSession"))
+                try assertTrue(promptText.contains("拍暖一点，显腿长"))
+                try assertTrue(promptText.contains("direction=left"))
+                try assertTrue(promptText.contains("3s ago"))
+            } else {
+                try fail("Expected text part first in turn 2")
+            }
+
+            try assertTrue(PromptBuilder.directorSystemPrompt.contains("recentSession"))
+            try assertTrue(PromptBuilder.directorSystemPrompt.contains("NEVER flip-flop"))
+        }
+
+        runner.run("DeepSeekClientTests.directorSessionMemoryExpirationAndSlidingWindow") {
+            var memory = DirectorSessionMemory()
+            let t0 = Date(timeIntervalSince1970: 1_735_200_000)
+
+            for idx in 0..<6 {
+                let decision = DirectorDecision(
+                    sceneType: "scene_\(idx)",
+                    compositionScore: 70 + idx,
+                    tip: "往左移",
+                    guidance: SpatialGuidance(direction: .left, amount: .small, yawDeltaDegrees: -4.0, shortLabel: "往左移", isAligned: false)
+                )
+                memory.record(
+                    decision: decision,
+                    userIntent: idx == 0 ? "暖色胶片" : nil,
+                    now: t0.addingTimeInterval(Double(idx) * 2.0)
+                )
+            }
+
+            let snapAt12s = memory.snapshot(now: t0.addingTimeInterval(12.0))
+            try assertEqual(snapAt12s.recentTurns.count, 4)
+            try assertEqual(snapAt12s.recentTurns.first?.sceneType, "scene_2")
+            try assertEqual(snapAt12s.recentTurns.last?.sceneType, "scene_5")
+            try assertEqual(snapAt12s.activeUserPreference, "暖色胶片")
+
+            let snapAt95s = memory.snapshot(now: t0.addingTimeInterval(95.0))
+            try assertEqual(snapAt95s.recentTurns.map(\.sceneType), ["scene_3", "scene_4", "scene_5"])
+            try assertEqual(snapAt95s.activeUserPreference, "暖色胶片")
+
+            let snapAt101s = memory.snapshot(now: t0.addingTimeInterval(101.0))
+            try assertTrue(snapAt101s.recentTurns.isEmpty)
+            try assertEqual(snapAt101s.activeUserPreference, "暖色胶片")
+
+            let snapAt181s = memory.snapshot(now: t0.addingTimeInterval(181.0))
+            try assertTrue(snapAt181s.isEmpty)
+        }
+
+        await runner.runAsync("DeepSeekClientTests.directorSessionFlipFlopDampenerAndGrossOvershoot") {
+            var memory = DirectorSessionMemory()
+            let t0 = Date(timeIntervalSince1970: 1_735_300_000)
+
+            let leftDecision = DirectorDecision(
+                sceneType: "portrait",
+                compositionScore: 72,
+                tip: "往左移",
+                guidance: SpatialGuidance(direction: .left, amount: .small, yawDeltaDegrees: -4.0, shortLabel: "往左移", isAligned: false)
+            )
+            memory.record(decision: leftDecision, userIntent: nil, now: t0)
+
+            let rightSmall = DirectorDecision(
+                sceneType: "portrait",
+                compositionScore: 71,
+                tip: "往右移",
+                guidance: SpatialGuidance(direction: .right, amount: .small, yawDeltaDegrees: 3.5, shortLabel: "往右移", isAligned: false)
+            )
+            let dampenedSmall = memory.stabilize(decision: rightSmall, now: t0.addingTimeInterval(2.0))
+            try assertEqual(dampenedSmall.guidance?.direction, .holdStill)
+            try assertEqual(dampenedSmall.guidance?.amount, MoveAmount.none)
+            try assertEqual(dampenedSmall.guidance?.isAligned, true)
+            try assertEqual(dampenedSmall.guidance?.shortLabel, "完美")
+            try assertEqual(dampenedSmall.tip, "完美")
+
+            let rightMediumDecent = DirectorDecision(
+                sceneType: "portrait",
+                compositionScore: 78,
+                tip: "往右移",
+                guidance: SpatialGuidance(direction: .right, amount: .medium, yawDeltaDegrees: 6.0, shortLabel: "往右移", isAligned: false)
+            )
+            let dampenedMedium = memory.stabilize(decision: rightMediumDecent, now: t0.addingTimeInterval(3.0))
+            try assertEqual(dampenedMedium.guidance?.direction, .holdStill)
+            try assertEqual(dampenedMedium.guidance?.isAligned, true)
+
+            let rightLarge = DirectorDecision(
+                sceneType: "portrait",
+                compositionScore: 52,
+                tip: "往右移",
+                guidance: SpatialGuidance(direction: .right, amount: .large, yawDeltaDegrees: 14.0, shortLabel: "往右移", isAligned: false)
+            )
+            let notDampenedLarge = memory.stabilize(decision: rightLarge, now: t0.addingTimeInterval(2.0))
+            try assertEqual(notDampenedLarge.guidance?.direction, .right)
+            try assertEqual(notDampenedLarge.guidance?.amount, .large)
+            try assertEqual(notDampenedLarge.guidance?.isAligned, false)
+
+            let afterWindow = memory.stabilize(decision: rightSmall, now: t0.addingTimeInterval(11.0))
+            try assertEqual(afterWindow.guidance?.direction, .right)
+            try assertEqual(afterWindow.guidance?.isAligned, false)
+
+            try assertTrue(DirectorSessionMemory.areOppositeDirections(.up, .down))
+            try assertTrue(DirectorSessionMemory.areOppositeDirections(.up, .tiltDown))
+            try assertTrue(DirectorSessionMemory.areOppositeDirections(.tiltUp, .down))
+            try assertTrue(DirectorSessionMemory.areOppositeDirections(.levelLeft, .levelRight))
+            try assertTrue(DirectorSessionMemory.areOppositeDirections(.closer, .back))
+            try assertFalse(DirectorSessionMemory.areOppositeDirections(.left, .up))
+
+            let turnCounter = AILockedBox<Int>(0)
+            let (client, host, _) = makeMockClient { request, _ in
+                let idx = turnCounter.get()
+                turnCounter.set(idx + 1)
+                let payload: String
+                if idx == 0 {
+                    payload = #"{"sceneType":"street","compositionScore":72,"tip":"往左移","guidance":{"direction":"left","amount":"small","yawDeltaDegrees":-4.0,"shortLabel":"往左移","isAligned":false},"hardware":{"mode":"autoWithBias"}}"#
+                } else {
+                    payload = #"{"sceneType":"street","compositionScore":73,"tip":"往右移","guidance":{"direction":"right","amount":"small","yawDeltaDegrees":3.8,"shortLabel":"往右移","isAligned":false},"hardware":{"mode":"autoWithBias"}}"#
+                }
+                return try makeChatCompletionResponse(content: payload, url: request.url!)
+            }
+            defer { AIMockURLProtocol.unregisterHandler(for: host) }
+
+            let clock = AILockedBox<Date>(t0)
+            let coordinator = DirectorRequestCoordinator(client: client, nowProvider: { clock.get() })
+            let img = try makeSyntheticPNGData(width: 320, height: 240)
+
+            let d1 = try await coordinator.requestAnalysis(imageData: img, telemetry: .neutral, capabilities: .iPhone16Main)
+            try assertEqual(d1.guidance?.direction, .left)
+
+            clock.set(t0.addingTimeInterval(2.0))
+            let d2 = try await coordinator.requestAnalysis(imageData: img, telemetry: .neutral, capabilities: .iPhone16Main)
+            try assertEqual(d2.guidance?.direction, .holdStill)
+            try assertEqual(d2.guidance?.isAligned, true)
+            try assertEqual(d2.guidance?.shortLabel, "完美")
+            try assertEqual(d2.tip, "完美")
+        }
+
+        await runner.runAsync("DeepSeekClientTests.directorSessionShutterCapturedAndResetLifecycle") {
+            let clock = AILockedBox<Date>(Date(timeIntervalSince1970: 1_735_400_000))
+            let (client, host, _) = makeMockClient { request, _ in
+                let payload = #"{"sceneType":"cafe","compositionScore":70,"tip":"往左移","guidance":{"direction":"left","amount":"small","yawDeltaDegrees":-4.0,"shortLabel":"往左移","isAligned":false},"hardware":{"mode":"autoWithBias"}}"#
+                return try makeChatCompletionResponse(content: payload, url: request.url!)
+            }
+            defer { AIMockURLProtocol.unregisterHandler(for: host) }
+
+            let coordinator = DirectorRequestCoordinator(client: client, nowProvider: { clock.get() })
+            let img = try makeSyntheticPNGData(width: 320, height: 240)
+
+            _ = try await coordinator.requestAnalysis(
+                imageData: img,
+                telemetry: .neutral,
+                capabilities: .iPhone16Main,
+                userIntent: "复古暖色调"
+            )
+
+            let beforeShutter = await coordinator.currentSessionSnapshot()
+            try assertEqual(beforeShutter.recentTurns.count, 1)
+            try assertEqual(beforeShutter.activeUserPreference, "复古暖色调")
+
+            await coordinator.recordShutterCaptured()
+            let afterShutter = await coordinator.currentSessionSnapshot()
+            try assertTrue(afterShutter.recentTurns.isEmpty)
+            try assertEqual(afterShutter.activeUserPreference, "复古暖色调")
+
+            await coordinator.resetSession(preserveUserPreference: true)
+            let afterSoftReset = await coordinator.currentSessionSnapshot()
+            try assertEqual(afterSoftReset.activeUserPreference, "复古暖色调")
+
+            await coordinator.resetSession()
+            let afterFullReset = await coordinator.currentSessionSnapshot()
+            try assertTrue(afterFullReset.isEmpty)
+            try assertNil(afterFullReset.activeUserPreference)
+        }
     }
 
     // MARK: - Helpers

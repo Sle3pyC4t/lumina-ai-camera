@@ -271,18 +271,58 @@ public enum LuminaModelContainer {
         }.value
     }
 
-    /// Seeds `UserPresetDTO.builtInPresets` when the preset library is empty so offline viewfinder
-    /// film looks work immediately on first launch.
+    private static let builtInSchemaVersionKey = "lumina.presets.builtinSchemaVersion"
+    private static let currentBuiltInSchemaVersion = 2
+    private static let legacyV1BuiltInNames: Set<String> = [
+        "富士 Classic Chrome",
+        "日落暖金胶片",
+        "雨夜青橙电影"
+    ]
+
+    /// Seeds `UserPresetDTO.builtInPresets` on first launch and seamlessly migrates legacy V1
+    /// built-in presets (`富士 Classic Chrome` / `日落暖金胶片` / `雨夜青橙电影`) to V2's 6
+    /// everyday plain-Chinese looks while strictly preserving all user-created custom presets.
     public static func seedBuiltInPresetsIfNeeded(in container: ModelContainer) {
         let context = ModelContext(container)
-        let descriptor = FetchDescriptor<UserPresetEntity>()
-        let existingCount = (try? context.fetchCount(descriptor)) ?? 0
-        guard existingCount == 0 else { return }
-
-        for preset in UserPresetDTO.builtInPresets {
-            context.insert(UserPresetEntity.fromDTO(preset))
+        let existing: [UserPresetEntity] = (try? context.fetch(FetchDescriptor<UserPresetEntity>())) ?? []
+        var existingByID: [UUID: UserPresetEntity] = [:]
+        existingByID.reserveCapacity(existing.count)
+        for entity in existing {
+            existingByID[entity.id] = entity
         }
-        try? context.save()
+
+        let defaults = UserDefaults.standard
+        let storedVersion = defaults.integer(forKey: builtInSchemaVersionKey)
+        let hasLegacyV1Preset = existing.contains { legacyV1BuiltInNames.contains($0.name) }
+        let needsFullReconcile = existing.isEmpty || storedVersion < currentBuiltInSchemaVersion || hasLegacyV1Preset
+
+        var didMutate = false
+
+        if needsFullReconcile {
+            for builtIn in UserPresetDTO.builtInPresets {
+                if let entity = existingByID[builtIn.id] {
+                    entity.name = builtIn.name
+                    entity.recipe = builtIn.recipe
+                    entity.isPinnedToViewfinder = builtIn.isPinnedToViewfinder
+                    entity.createdAt = builtIn.createdAt
+                    entity.updatedAt = builtIn.updatedAt
+                    didMutate = true
+                } else {
+                    context.insert(UserPresetEntity.fromDTO(builtIn))
+                    didMutate = true
+                }
+            }
+            defaults.set(currentBuiltInSchemaVersion, forKey: builtInSchemaVersionKey)
+        } else if existingByID[UserPresetDTO.originalPresetID] == nil,
+                  let originalPreset = UserPresetDTO.builtInPresets.first(where: { $0.id == UserPresetDTO.originalPresetID }) {
+            // Always guarantee the pinned "原图" passthrough preset exists.
+            context.insert(UserPresetEntity.fromDTO(originalPreset))
+            didMutate = true
+        }
+
+        if didMutate {
+            try? context.save()
+        }
     }
 }
 
@@ -383,7 +423,7 @@ public final class LuminaPersistenceStore: ObservableObject {
 
     /// Deletes a saved preset by ID (protects the built-in `"原图"` identity preset from accidental deletion).
     public func deletePreset(id: UUID) {
-        guard id != UserPresetDTO.builtInPresets.first?.id else { return }
+        guard id != UserPresetDTO.originalPresetID else { return }
         guard let container = container else {
             pendingEarlyPresetUpserts.removeValue(forKey: id)
             pendingEarlyPresetDeletes.insert(id)
